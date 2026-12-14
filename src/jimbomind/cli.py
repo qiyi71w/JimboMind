@@ -8,6 +8,13 @@ from pathlib import Path
 from . import buckets, panel, records
 
 
+def _positive(text):
+    n = int(text)
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {n}")
+    return n
+
+
 def _write_or_print(text, out):
     if out:
         Path(out).write_text(text)
@@ -132,7 +139,7 @@ def main(argv=None):
     e.add_argument("--out", required=True, help="run directory; rerunning the command resumes it")
     e.add_argument("--panel", help="panel manifest (default: the packaged development panel v1)")
     e.add_argument("--per-deck", type=int, help="only the first N openings of each deck (a stratified subset)")
-    e.add_argument("--batch", type=int, default=256, help="games played at once")
+    e.add_argument("--batch", type=_positive, default=256, help="games played at once")
     e.add_argument("--device", default="auto")
     e.add_argument("--autocast", default="auto", choices=["auto", "bf16", "none"])
     e.add_argument("--salt", help="evaluation salt (hex); default: a random one, kept in run.json")

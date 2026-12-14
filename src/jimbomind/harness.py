@@ -176,7 +176,14 @@ def _binding(panel, openings, settings, run_version, per_deck):
 
 
 def _write_run(run_dir, run):
-    (Path(run_dir) / RUN_FILE).write_text(json.dumps(run, indent=1) + "\n")
+    """Writes run.json through a temporary file and a rename: an interrupted write leaves the old content whole."""
+    p = Path(run_dir) / RUN_FILE
+    tmp = p.with_name(f".{RUN_FILE}.tmp")
+    with open(tmp, "w") as f:
+        f.write(json.dumps(run, indent=1) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, p)
 
 
 def _open_run(run_dir, binding, salt):

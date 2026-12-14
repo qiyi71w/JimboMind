@@ -177,3 +177,38 @@ harness.evaluate({str(tmp_path / "run")!r}, p, p.openings, agent_cmd("stall"), E
     subprocess.run([sys.executable, "-c", script], timeout=60, check=True)
     recs = records.read(tmp_path / "run").by_id
     assert len(recs) == 2 and {r["fault"]["kind"] for r in recs.values()} == {"agent_failure"}
+
+
+def test_a_run_json_write_cut_short_leaves_the_previous_content_and_the_run_resumes(tmp_path, monkeypatch):
+    scenarios = {"a": {"end": "loss", "length": 4}, "b": {"end": "loss", "length": 4}}
+    p = make_panel(list(scenarios))
+    real_replace = harness.os.replace
+
+    def interrupted(src, dst):   # the process dies after writing the new content, before it takes the old's place
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(harness.os, "replace", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        harness.evaluate(tmp_path / "run", p, p.openings, agent_cmd("first-legal"), EvalSettings(), VERSION,
+                         env_factory=fake_env_factory(scenarios), log=lambda m: None)
+    monkeypatch.setattr(harness.os, "replace", real_replace)
+    assert not (tmp_path / "run" / harness.RUN_FILE).exists()
+    play(tmp_path / "run", scenarios)
+    first = json.loads((tmp_path / "run" / harness.RUN_FILE).read_text())
+    monkeypatch.setattr(harness.os, "replace", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        harness._write_run(tmp_path / "run", {**first, "agent": "changed"})
+    monkeypatch.setattr(harness.os, "replace", real_replace)
+    assert json.loads((tmp_path / "run" / harness.RUN_FILE).read_text()) == first
+    play(tmp_path / "run", scenarios)
+    assert len(records.read(tmp_path / "run").by_id) == 2
+
+
+@pytest.mark.parametrize("batch", ["0", "-3"])
+def test_eval_refuses_a_batch_that_is_not_positive_before_writing_anything(tmp_path, batch):
+    from jimbomind import cli
+
+    with pytest.raises(SystemExit) as e:
+        cli.main(["eval", "--checkpoint", "x.pt", "--sim-wheel", "x.whl", "--out", str(tmp_path / "run"),
+                  "--batch", batch])
+    assert e.value.code == 2 and not (tmp_path / "run").exists()

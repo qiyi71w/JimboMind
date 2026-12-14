@@ -1,0 +1,1003 @@
+"""The controller: runs the tasks of one Colab account's queue, one at a time on one runtime (C9 allows one task per
+account at a time; the two accounts' controllers run side by side and share the CU ledger and caps).
+
+For each task it holds a runtime of the task's GPU, prepares the environment from the archive (the code bundle and
+the simulator wheel, both checked by SHA-256 at both ends; nothing is built on the runtime), puts back the run
+directory from the server's mirror, and starts the training driver (`jimbomind.train`) or an evaluation. While it
+runs, the controller polls it, pulls the run directory to the mirror (each new checkpoint, and every `sync_minutes`),
+copies the mirror to Google Drive and checks every checkpoint's SHA-256 there, and removes old checkpoints only after
+every milestone and declared checkpoint is on Drive with a matching hash. It charges the session's compute units to
+the ledger and stops the training at the cap. A lost session is replaced and the run resumed from the mirror; two
+sessions in a row without a new checkpoint stop the controller for the developer. An idle runtime is released.
+
+Adapted from NeowMind's Colab controller (MIT License, Copyright (c) 2026 qiyi71w): the session, mirror and resume
+mechanics; runs, directories and the Drive target are this project's own.
+"""
+import fcntl
+import json
+import random
+import re
+import secrets
+import shlex
+import threading
+import time
+from pathlib import Path
+
+from .. import records
+from .. import runfiles as rf
+from . import ledger as L
+from .tools import AuthError, Colab, Connection, ControlError, Drive, RemoteError
+
+ROOT = "/content/jm"
+NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+DEFAULTS = {
+    "policy": "release", "idle_release_minutes": 60.0, "lanes": 2, "grab_period_seconds": 55.0, "grab_hours": 3.0,
+    "session_hours": 23.0, "sync_minutes": 10.0, "poll_seconds": 30.0, "usage_minutes": 5.0,
+    "reconnect_seconds": 120.0, "stop_timeout_minutes": 40.0, "cap_margin_minutes": 10.0, "loss_limit": 2,
+    "settle_seconds": 90.0, "rclone": "rclone", "python": "3.12", "torch": "torch==2.15.0+cu132",
+    "torch_index": "https://download.pytorch.org/whl/cu132",
+    # Assumed hourly rates (CU) while a session's own is not measured yet: high on purpose, for the cap.
+    "rate_guess": {"CPU": 0.2, "T4": 2.0, "L4": 2.5, "A100": 12.0, "G4": 12.0, "H100": 15.0, "default": 15.0},
+}
+REQUIRED = ("name", "account", "colab", "identity", "home", "drive")
+
+TOOLS_SCRIPT = r"""
+set -euo pipefail
+root=$1
+command -v rsync >/dev/null || { apt-get update -qq >/dev/null && apt-get install -y -qq rsync >/dev/null; }
+mkdir -p "$root/pkgs" "$root/runs" "$root/task" "$root/inputs" "$root/env"
+if command -v nvidia-smi >/dev/null; then
+  nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader | head -1 |
+    awk -F', ' '{print "gpu=" $1; print "gpu_driver=" $2; print "gpu_memory=" $3}'
+  echo "cuda=$(nvidia-smi | grep -o 'CUDA Version: [0-9.]*' | awk '{print $3}')"
+else
+  echo gpu=
+fi
+echo "image=$(tr '\0' '\n' < /proc/1/environ 2>/dev/null | sed -n 's/^COLAB_RELEASE_TAG=//p')"
+echo "cpus=$(nproc)"
+echo "memory_kb=$(awk '/MemTotal/ {print $2}' /proc/meminfo)"
+"""
+
+HAS_SCRIPT = r"""
+f=$1 h=$2
+[ -f "$f" ] && echo "$h  $f" | sha256sum -c --status && echo present || echo missing
+"""
+
+CHECK_SCRIPT = r"""
+f=$1 h=$2
+echo "$h  $f" | sha256sum -c --status || { rm -f "$f"; echo "$f: SHA-256 differs from the archive's" >&2; exit 1; }
+"""
+
+SETUP_SCRIPT = r"""
+set -euo pipefail
+root=$1 envdir=$2 bundle=$3 wheel=$4 py=$5 torch=$6 index=$7
+if [ ! -f "$envdir/.ready" ]; then
+  rm -rf "$envdir"
+  mkdir -p "$envdir"
+  tar -xzf "$root/pkgs/$bundle" -C "$envdir"
+  export PATH=$HOME/.local/bin:$PATH
+  command -v uv >/dev/null || pip install -q uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null
+  uv venv -q --python "$py" "$envdir/.venv"
+  P=$envdir/.venv/bin/python
+  uv pip install -q --python "$P" --index-strategy unsafe-best-match --extra-index-url "$index" \
+    "$torch" numpy pyyaml zstandard
+  uv pip install -q --python "$P" --no-deps "$root/pkgs/$wheel" "$envdir/agent" "$envdir/jimbomind"
+  touch "$envdir/.ready"
+fi
+"$envdir/.venv/bin/python" - <<'PY'
+import platform, torch
+print("python=" + platform.python_version())
+print("torch=" + torch.__version__)
+print("torch_cuda=" + str(torch.version.cuda))
+print("cuda_available=" + str(torch.cuda.is_available()))
+PY
+"""
+
+LAUNCH_SCRIPT = r"""
+set -euo pipefail
+root=$1 token=$2 log=$3
+shift 3
+t=$root/task
+mkdir -p "$t"
+rm -f "$t/exit" "$t/pid" "$t/runner"
+printf '%s' "$token" > "$t/token.tmp"
+mv "$t/token.tmp" "$t/token"
+cat > "$t/run.sh" <<'EOF'
+echo $$ > "$JM_TASK/runner"
+"$@" >> "$JM_LOG" 2>&1 &
+echo $! > "$JM_TASK/pid"
+wait $!
+echo $? > "$JM_TASK/exit.tmp"
+mv "$JM_TASK/exit.tmp" "$JM_TASK/exit"
+EOF
+JM_TASK=$t JM_LOG=$log setsid nohup bash "$t/run.sh" "$@" </dev/null >/dev/null 2>&1 &
+for _ in $(seq 300); do [ -s "$t/pid" ] && break; sleep 0.1; done
+cat "$t/pid"
+"""
+
+POLL_SCRIPT = r"""
+root=$1 run=$2 token=$3
+t=$root/task d=$root/runs/$run
+alive() { [ -s "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
+if [ "$(cat "$t/token" 2>/dev/null)" != "$token" ]; then echo status=absent
+elif [ -f "$t/exit" ]; then echo "status=exit $(cat "$t/exit")"
+elif alive "$t/pid" || alive "$t/runner"; then echo status=running
+elif [ -f "$t/exit" ]; then echo "status=exit $(cat "$t/exit")"
+else echo status=vanished
+fi
+echo "checkpoints=$(cat "$d/checkpoints.jsonl" 2>/dev/null | wc -l)"
+echo "segments=$(cat "$d/segments.jsonl" 2>/dev/null | wc -l)"
+echo "records=$(cat "$d/records.jsonl" 2>/dev/null | wc -l)"
+if command -v nvidia-smi >/dev/null; then
+  echo "gpu_mem=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)"
+fi
+"""
+
+# What the Drive copy of a run leaves out: the resume pointer and its link (the kept copy under ckpts/ is the same
+# checkpoint), a stop request, and an evaluation's raw records until they are packed.
+DRIVE_EXCLUDES = ("/ckpt.pt", "/last.pt", "/STOP", "/evals/*/records.jsonl")
+# The mirror leaves out temporary files and the trainer's resume pointer and its link (ckpt.pt, last.pt: hard links
+# to the newest kept copy, which is mirrored). Files are pulled one by one, without hard links: rsync -H links a
+# name to the wrong content when the runtime's link groups change between pulls.
+PULL_EXCLUDES = ("*.tmp", ".*.tmp", "/last.pt", "/ckpt.pt")
+
+
+def log(message: str) -> None:
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}", flush=True)
+
+
+def _kv(text: str) -> dict:
+    out = {}
+    for line in text.splitlines():
+        k, sep, v = line.partition("=")
+        if sep:
+            out[k.strip()] = v.strip()
+    return out
+
+
+class Config:
+    def __init__(self, data: dict, base: Path):
+        missing = [k for k in REQUIRED if k not in data]
+        if missing:
+            raise ControlError(f"config: missing {', '.join(missing)}")
+        merged = {**DEFAULTS, **data}
+        merged["rate_guess"] = {**DEFAULTS["rate_guess"], **data.get("rate_guess", {})}
+        for k, v in merged.items():
+            setattr(self, k, v)
+        if not NAME.match(self.name):
+            raise ControlError(f"config: name {self.name!r} cannot name a directory")
+        if self.policy not in ("release", "hold"):
+            raise ControlError("config: policy is release or hold")
+        self.home = (base / self.home).resolve()
+        self.identity = str((base / self.identity).resolve())
+
+    @classmethod
+    def load(cls, path) -> "Config":
+        path = Path(path).resolve()
+        return cls(json.loads(path.read_text()), path.parent)
+
+    @property
+    def control(self) -> Path:
+        return self.home / "controllers" / self.name
+
+    @property
+    def packages(self) -> Path:
+        return self.home / "packages"
+
+
+def check_task(task: dict, packages: dict) -> dict:
+    """Validates a task description against the archive's packages; returns it."""
+    def bad(msg):
+        raise ControlError(f"task {task.get('name')!r}: {msg}")
+
+    for k in ("name", "run"):
+        if not isinstance(task.get(k), str) or not NAME.match(task[k]):
+            bad(f"{k} must name a directory")
+    kind = task.get("kind")
+    if kind not in ("train", "eval"):
+        bad("kind is train or eval")
+    for k in ("bundle", "wheel"):
+        if task.get(k) not in packages:
+            bad(f"{k} {task.get(k)!r} is not in the archive")
+    if task.get("cap_pool") is None and task.get("cap_cu") is None:
+        bad("needs a cap_pool or a cap_cu")
+    if kind == "train":
+        t = task.get("train") or {}
+        if not isinstance(t.get("config"), str) or not isinstance(t.get("target_updates"), int):
+            bad("train needs config and an integer target_updates")
+    else:
+        e = task.get("eval") or {}
+        if e.get("checkpoint") not in packages:
+            bad("eval needs a checkpoint from the archive")
+    it = task.get("interrupt")
+    if it is not None and not (isinstance(it, dict) and (isinstance(it.get("after_update"), int)
+                                                       or isinstance(it.get("after_records"), int))):
+        bad("interrupt needs after_update (train) or after_records (eval)")
+    return task
+
+
+def _load_json(path: Path, default):
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return default
+
+
+def _save_json(path: Path, data) -> None:
+    rf.write_json_atomic(path, data)
+
+
+class Controller:
+    def __init__(self, cfg: Config, *, colab=None, drive=None, sleep=time.sleep, clock=time.time):
+        self.cfg = cfg
+        self.dir = cfg.control
+        for sub in ("queue", "done", "ssh", "sessions"):
+            (self.dir / sub).mkdir(parents=True, exist_ok=True)
+        self.colab = colab or Colab(cfg.colab)
+        self.drive = drive or Drive(cfg.rclone, cfg.drive)
+        self.ledger = L.Ledger(cfg.home / "ledger")
+        self.sleep, self.clock = sleep, clock
+        self.state_path = self.dir / "state.json"
+        self.state = _load_json(self.state_path, {})
+        self.state.setdefault("session", None)
+        self.state.setdefault("halted", None)
+        self.state.setdefault("losses", {"run": None, "count": 0})
+        self.state.setdefault("environment", None)
+        self.conn = None
+
+    # ---- state ------------------------------------------------------------------------------------------------------
+
+    def save(self):
+        _save_json(self.state_path, self.state)
+
+    def halt(self, reason: str) -> int:
+        log(f"HALT: {reason}")
+        self.state["halted"] = reason
+        self.save()
+        return 1
+
+    def packages(self) -> dict:
+        return _load_json(self.cfg.packages / "manifest.json", {})
+
+    def queue(self) -> list:
+        out = []
+        for p in sorted((self.dir / "queue").glob("*.json")):
+            try:
+                out.append((p, json.loads(p.read_text())))
+            except (OSError, json.JSONDecodeError):
+                continue
+        return out
+
+    def submit(self, task: dict) -> Path:
+        check_task(task, self.packages())
+        names = {t["name"] for _, t in self.queue()} | {p.stem for p in (self.dir / "done").glob("*.json")}
+        if task["name"] in names:
+            raise ControlError(f"a task named {task['name']} is queued or done already")
+        seq = max([int(p.name.split("-", 1)[0]) for p, _ in self.queue()] + [0]) + 1
+        p = self.dir / "queue" / f"{seq:04d}-{task['name']}.json"
+        _save_json(p, task)
+        return p
+
+    def run_dir(self, task) -> Path:
+        d = self.cfg.home / "runs" / task["run"]
+        (d / "mirror").mkdir(parents=True, exist_ok=True)
+        (d / "logs").mkdir(exist_ok=True)
+        return d
+
+    def results(self, task) -> dict:
+        return _load_json(self.run_dir(task) / "results.json", {"task": task["name"], "kind": task["kind"],
+                                                                 "gpu": task.get("gpu"), "events": []})
+
+    def save_results(self, task, res) -> None:
+        _save_json(self.run_dir(task) / "results.json", res)
+
+    def event(self, task, what: str, **data) -> None:
+        res = self.results(task)
+        res["events"].append({"time": round(self.clock(), 1), "what": what, **data})
+        self.save_results(task, res)
+        log(f"{task['name']}: {what} {json.dumps(data) if data else ''}")
+
+    # ---- the loop ---------------------------------------------------------------------------------------------------
+
+    def run(self) -> int:
+        with open(self.dir / "control.lock", "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                log(f"another controller {self.cfg.name} is running")
+                return 1
+            if self.state["halted"]:
+                log(f"halted: {self.state['halted']} (resume first)")
+                return 1
+            try:
+                return self._loop()
+            except ControlError as e:
+                if self.state["session"]:
+                    try:
+                        self.release(f"halted: {e}")
+                    except ControlError as again:
+                        log(str(again))
+                return self.halt(str(e))
+            finally:
+                if self.conn:
+                    self.conn.close()
+
+    def _loop(self) -> int:
+        while True:
+            q = self.queue()
+            if (self.dir / "stop-requested").exists():
+                (self.dir / "stop-requested").unlink()
+                if self.state["session"]:
+                    self.release("stop requested")
+                return self.halt("stop requested")
+            if not q:
+                return self.idle()
+            path, task = q[0]
+            check_task(task, self.packages())
+            outcome = self.do_task(task)
+            if outcome == "done":
+                path.rename(self.dir / "done" / f"{task['name']}.json")
+                continue
+            return 1
+
+    def idle(self) -> int:
+        """The queue is empty: release the runtime now (release), or after idle_release_minutes without a task."""
+        if not self.state["session"]:
+            log("queue empty, no runtime held")
+            return 0
+        if self.cfg.policy == "hold":
+            since = self.clock()
+            name = self.state["session"]["session"]
+            log(f"queue empty: holding {name} for up to {self.cfg.idle_release_minutes:g} minutes")
+            while self.clock() - since < self.cfg.idle_release_minutes * 60:
+                self.sleep(self.cfg.poll_seconds)
+                self.sample_usage()
+                if self.queue() or (self.dir / "stop-requested").exists():
+                    return self._loop()
+                listed = self.colab.sessions()
+                if listed is not None and name not in listed:
+                    self.session_gone("lost while idle")
+                    return 0
+            self.release(f"idle {self.cfg.idle_release_minutes:g} minutes")
+        else:
+            self.release("idle")
+        return 0
+
+    def do_task(self, task) -> str:
+        rd = self.run_dir(task)
+        with open(rd / "run.lock", "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                self.halt(f"run {task['run']} is held by another controller")
+                return "halt"
+            _save_json(rd / "task.json", task)
+            with self.ledger.locked() as data:
+                r = data["runs"].setdefault(task["run"], {"measurement": bool(task.get("measurement")),
+                                                          "source": task.get("source")})
+                r.setdefault("tasks", [])
+                if task["name"] not in r["tasks"]:
+                    r["tasks"].append(task["name"])
+            while True:
+                if self.state["session"] and self.state["session"]["gpu"] != task.get("gpu"):
+                    self.release("next task needs another GPU")
+                if not self.state["session"]:
+                    if not self.grab(task):
+                        self.halt(f"no {task.get('gpu') or 'CPU'} runtime within {self.cfg.grab_hours:g} hours"
+                                  if not (self.dir / "stop-requested").exists() else "stop requested")
+                        return "halt"
+                outcome, detail = self.on_session(task)
+                self.event(task, f"session {outcome}", detail=detail)
+                if outcome == "done":
+                    self.finish_task(task)
+                    return "done"
+                if outcome == "switch":
+                    self.release(detail)
+                    continue
+                if outcome == "lost":
+                    if self.count_loss(task):
+                        return "halt"
+                    continue
+                self.release(detail)
+                self.finish_task(task, ended=outcome)
+                self.halt(f"{task['name']}: {outcome}: {detail}")
+                return "halt"
+
+    # ---- sessions ---------------------------------------------------------------------------------------------------
+
+    def sample_usage(self, s=None):
+        u = self.colab.usage()
+        s = s or self.state["session"]
+        if u is not None and s:
+            with self.ledger.locked() as data:
+                try:
+                    L.observe(L.find(data, s["session"]), u)
+                except KeyError:
+                    pass
+        return u
+
+    def grab(self, task) -> bool:
+        """Staggered assignment requests in `lanes` lanes until one is granted; the others are stopped. The session
+        is entered in the ledger with the account's usage sampled just before its request."""
+        gpu, high_mem = task.get("gpu"), bool(task.get("high_mem"))
+        base = f"jimbomind-{self.cfg.name}-{secrets.token_hex(3)}"
+        won, finished, lock = [], threading.Event(), threading.Lock()
+        failures, auth = [], []
+
+        def lane(n):
+            if finished.wait((n - 1) * self.cfg.grab_period_seconds / self.cfg.lanes):
+                return
+            attempt = 0
+            while not finished.is_set():
+                attempt += 1
+                before = self.colab.usage()
+                began = time.monotonic()
+                name = f"{base}-{n}-{attempt}"
+                result, out = self.colab.new(name, gpu, high_mem)
+                with lock:
+                    if result == "ok":
+                        won.append((name, before, self.clock()))
+                        finished.set()
+                        return
+                    failures.append(result)
+                    if result == "auth":
+                        auth.append(out.strip()[-300:])
+                        finished.set()
+                        return
+                rest = self.cfg.grab_period_seconds - (time.monotonic() - began)
+                if finished.wait(max(0.0, rest + random.uniform(0, self.cfg.grab_period_seconds / 5))):
+                    return
+
+        started = self.clock()
+        log(f"grabbing a {gpu or 'CPU'} runtime ({base})")
+        lanes = [threading.Thread(target=lane, args=(n,), daemon=True) for n in range(1, self.cfg.lanes + 1)]
+        for t in lanes:
+            t.start()
+        while any(t.is_alive() for t in lanes):
+            if self.clock() - started > self.cfg.grab_hours * 3600 or (self.dir / "stop-requested").exists():
+                finished.set()
+            self.sleep(1)
+        if auth:
+            raise AuthError(f"Colab authorisation failed: {auth[0]}")
+        listed = self.colab.sessions()
+        if listed is None:
+            raise ControlError(f"cannot list sessions after grabbing ({base}); check Colab for runtimes still billed")
+        ours = [n for n in listed if n.startswith(f"{base}-")]
+        keep = won[0][0] if won and won[0][0] in ours else (ours[0] if ours else None)
+        for n in ours:
+            if n != keep:
+                self.colab.stop(n)
+        if keep is None:
+            return False
+        before = won[0][1] if won and won[0][0] == keep else None
+        if before is None:
+            raise ControlError(f"held {keep} without a usage sample before it: check its charge by hand")
+        assigned = won[0][2] if won else self.clock()
+        s = {"session": keep, "gpu": gpu, "assigned_at": assigned, "grab_seconds": round(assigned - started, 1),
+             "grab_failures": len(failures), "prepared": [], "task_start": {}}
+        self.state["session"] = s
+        self.save()
+        with self.ledger.locked() as data:
+            data["sessions"].append({"session": keep, "account": self.cfg.account, "controller": self.cfg.name,
+                                     "gpu": gpu, "assigned_at": assigned,
+                                     "before": {"balance": before.balance, "rate": before.rate,
+                                                "assignments": before.assignments}, "tasks": []})
+        log(f"holding {keep} after {assigned - started:.0f} s, {len(failures)} refusals")
+        self.sample_usage()
+        return True
+
+    def new_connection(self, session: str) -> Connection:
+        return Connection(self.cfg.colab, self.cfg.identity, session, self.dir / "ssh" / f"{session[-24:]}.sock",
+                          self.dir / "sessions" / session / "ssh.log")
+
+    def connect(self) -> bool:
+        """Opens the connection to the held runtime; False when the session is gone or no connection comes up
+        within reconnect_seconds (the session counts as lost)."""
+        s = self.state["session"]
+        self.conn = self.conn or self.new_connection(s["session"])
+        deadline, tries = time.monotonic() + self.cfg.reconnect_seconds, 0
+        while time.monotonic() < deadline:
+            listed = self.colab.sessions()
+            if listed is not None and s["session"] not in listed:
+                return False
+            if listed is not None and self.conn.open(min(60.0, max(1.0, deadline - time.monotonic())),
+                                                     force=tries > 0):
+                return True
+            tries += 1
+            self.sleep(5)
+        return False
+
+    def release(self, reason: str) -> None:
+        """Stops the held runtime, confirms it is gone, and fixes its charge from a usage sample taken after."""
+        s = self.state["session"]
+        if not s:
+            return
+        if self.conn:
+            self.conn.close()
+            self.conn = None
+        for _ in range(5):
+            self.colab.stop(s["session"])
+            listed = self.colab.sessions()
+            if listed is not None and s["session"] not in listed:
+                break
+            self.sleep(10)
+        else:
+            raise ControlError(f"{s['session']} did not stop: stop it in Colab, then resume")
+        self.session_gone(reason)
+
+    def session_gone(self, reason: str) -> None:
+        s = self.state["session"]
+        ended = self.clock()
+        self.sleep(self.cfg.settle_seconds)   # let the account's balance and rate settle
+        u = self.colab.usage()
+        with self.ledger.locked() as data:
+            try:
+                e = L.find(data, s["session"])
+                e["end_reason"] = reason
+                e["ended_at"] = ended
+                L.close(e, u, ended, self.cfg.rate_guess)
+                log(f"released {s['session']} ({reason}): {e['charge']} CU by {e['charge_method']}")
+            except KeyError:
+                pass
+        if self.conn:
+            self.conn.close()
+            self.conn = None
+        self.state["session"] = None
+        self.save()
+
+    def count_loss(self, task) -> bool:
+        """Records a lost session; True when the controller halts: `loss_limit` sessions in a row ended without a
+        new checkpoint (or, for an evaluation, new records)."""
+        s = self.state["session"]
+        start = s["task_start"].get(task["name"], 0) if s else 0
+        now_at = self.progress(task)
+        if s:
+            listed = self.colab.sessions()
+            if listed is not None and s["session"] in listed:
+                self.colab.stop(s["session"])   # unreachable but still held: do not pay for it
+            self.session_gone("lost")
+        losses = self.state["losses"]
+        if losses["run"] != task["run"] or now_at > start:
+            losses = {"run": task["run"], "count": 0}
+        if now_at <= start:
+            losses["count"] += 1
+        self.state["losses"] = losses
+        self.save()
+        res = self.results(task)
+        res.setdefault("pending_recovery", {"lost_at": self.clock(),
+                                            "segments": len(self.mirror_starts(task)), "records": now_at})
+        self.save_results(task, res)
+        self.event(task, "lost session", progress_before=start, progress_after=now_at,
+                   sessions_without_progress=losses["count"])
+        if losses["count"] >= self.cfg.loss_limit:
+            self.halt(f"{losses['count']} sessions in a row without progress on {task['run']} "
+                      f"(latest {'checkpoint update' if task['kind'] == 'train' else 'record count'} {now_at})")
+            return True
+        return False
+
+    # ---- one task on the held session ------------------------------------------------------------------------------
+
+    def progress(self, task) -> int:
+        m = self.run_dir(task) / "mirror"
+        if task["kind"] == "train":
+            entries = rf.read_jsonl(m / rf.CHECKPOINTS)
+            return max((int(e["update"]) for e in entries), default=0)
+        return len(rf.read_jsonl(m / "records.jsonl"))
+
+    def mirror_starts(self, task) -> list:
+        return [s for s in rf.read_jsonl(self.run_dir(task) / "mirror" / rf.SEGMENTS) if s.get("event") == "start"]
+
+    def on_session(self, task) -> tuple:
+        s = self.state["session"]
+        # Progress counts from where this session found the run (for the lost-session rule).
+        s["task_start"].setdefault(task["name"], self.progress(task))
+        self.save()
+        if not self.connect():
+            return "lost", "no connection"
+        try:
+            token = s.get("launched", {}).get(task["name"])
+            status = self.poll(task, token).get("status", "absent") if token else "absent"
+            if status == "running" or status.startswith("exit"):
+                log(f"{task['name']}: adopting the run already started on {s['session']}")
+            else:
+                token = self.prepare_and_launch(task)
+            return self.watch(task, token)
+        except RemoteError as e:
+            if self.conn and self.conn.alive():
+                return "error", str(e)
+            return "lost", str(e)
+
+    def prepare_and_launch(self, task) -> str:
+        s, c = self.state["session"], self.conn
+        t0 = self.clock()
+        if not s["prepared"]:
+            env = _kv(c.script(TOOLS_SCRIPT, ROOT, timeout=900))
+            changed = None
+            prev = self.state.get("environment")
+            if prev:
+                changed = {k: [prev.get(k), env.get(k)] for k in ("gpu", "gpu_driver", "cuda", "image")
+                           if prev.get(k) != env.get(k)}
+            s["environment"] = env
+            self.event(task, "runtime", session=s["session"], environment=env, environment_changed=changed or None)
+        pk = self.packages()
+        names = [task["bundle"], task["wheel"]] + ([task["eval"]["checkpoint"]] if task["kind"] == "eval" else [])
+        t_send = self.clock()
+        for name in names:
+            sha = pk[name]["sha256"]
+            local = self.cfg.packages / name
+            if rf.sha256_file(local) != sha:
+                raise ControlError(f"packages/{name} differs from the archive's SHA-256: fetch it again")
+            remote = f"{ROOT}/pkgs/{name}"
+            if c.script(HAS_SCRIPT, remote, sha).strip() != "present":
+                c.send(local, remote)
+                c.script(CHECK_SCRIPT, remote, sha)
+        t_setup = self.clock()
+        envdir = f"{ROOT}/env/{pk[task['bundle']]['sha256'][:16]}"
+        versions = self.setup_env(task, envdir)
+        if versions.get("cuda_available") != "True" and task.get("gpu"):
+            raise ControlError(f"torch sees no GPU on {s['session']}: {versions}")
+        if s.get("environment") is not None:
+            s["environment"].update(versions)
+            self.state["environment"] = s["environment"]
+        t_restore = self.clock()
+        self.restore(task)
+        token = secrets.token_hex(8)
+        cmd = self.command(task, envdir)
+        logname = f"{ROOT}/task/{task['name']}-{s['session'][-12:]}.log"
+        c.script(LAUNCH_SCRIPT, ROOT, token, logname, *cmd)
+        launched = self.clock()
+        s.setdefault("launched", {})[task["name"]] = token
+        if task["name"] not in s["prepared"]:
+            s["prepared"].append(task["name"])
+        self.save()
+        with self.ledger.locked() as data:
+            e = L.find(data, s["session"])
+            if not any(t["task"] == task["name"] for t in e["tasks"]):
+                e["tasks"].append({"task": task["name"], "run": task["run"], "start": t0,
+                                   "pool": task.get("cap_pool")})
+        self.event(task, "launched", session=s["session"], gpu=task.get("gpu"),
+                   seconds_since_assigned=round(launched - s["assigned_at"], 1), grab_seconds=s["grab_seconds"],
+                   send_seconds=round(t_setup - t_send, 1), setup_seconds=round(t_restore - t_setup, 1),
+                   restore_seconds=round(launched - t_restore, 1), versions=versions)
+        return token
+
+    def setup_env(self, task, envdir) -> dict:
+        """Unpacks the bundle and installs the environment (once per bundle on a runtime); the versions it has."""
+        return _kv(self.conn.script(SETUP_SCRIPT, ROOT, envdir, task["bundle"], task["wheel"], self.cfg.python,
+                                    self.cfg.torch, self.cfg.torch_index, timeout=3600))
+
+    def command(self, task, envdir) -> list:
+        """The task's command on the runtime: the training driver, or an evaluation of an archived checkpoint."""
+        if task["kind"] == "train":
+            spec = {**task["train"], "run": task["run"], "measurement": bool(task.get("measurement"))}
+            self.conn.run(f"cat > {ROOT}/task/spec.json", input=json.dumps(spec))
+            return [f"{envdir}/.venv/bin/python", "-m", "jimbomind.train", "--spec", f"{ROOT}/task/spec.json",
+                    "--runs", f"{ROOT}/runs", "--agent-dir", f"{envdir}/agent", "--sim-wheel",
+                    f"{ROOT}/pkgs/{task['wheel']}"]
+        ev = task["eval"]
+        cmd = [f"{envdir}/.venv/bin/python", "-m", "jimbomind.cli", "eval", "--checkpoint",
+               f"{ROOT}/pkgs/{ev['checkpoint']}", "--sim-wheel", f"{ROOT}/pkgs/{task['wheel']}", "--out",
+               f"{ROOT}/runs/{task['run']}", "--batch", str(int(ev.get("batch", 256)))]
+        if ev.get("per_deck"):
+            cmd += ["--per-deck", str(int(ev["per_deck"]))]
+        return cmd
+
+    def restore(self, task) -> None:
+        """Puts the server's mirror of the run back on a runtime that does not hold it yet."""
+        mirror = self.run_dir(task) / "mirror"
+        marker = f"{ROOT}/task/restored-{task['run']}"
+        if self.conn.run(f"[ -f {marker} ] && echo yes || echo no").strip() == "yes":
+            return
+        if any(mirror.iterdir()):
+            remote = f"{ROOT}/runs/{task['run']}"
+            self.conn.run(f"mkdir -p {remote}")
+            self.conn.rsync(f"{mirror}/", self.conn.remote(f"{remote}/"))
+            saved = [e for e in rf.latest_by_update(rf.read_jsonl(mirror / rf.CHECKPOINTS)).values()
+                     if (mirror / e["file"]).exists()]
+            if saved:   # the trainer resumes from ckpt.pt: the newest checkpoint mirrored
+                self.conn.run(f"ln -f {remote}/{saved[-1]['file']} {remote}/ckpt.pt")
+            log(f"{task['name']}: restored the mirror ({self.progress(task)}) on the runtime")
+        self.conn.run(f"touch {marker}")
+
+    def poll(self, task, token) -> dict:
+        return _kv(self.conn.script(POLL_SCRIPT, ROOT, task["run"], token, timeout=120))
+
+    def cap_reached(self, task) -> str | None:
+        """Why the task must stop for its cap: the pool's spending (both accounts) or the task's own, plus the
+        session's rate over the stop margin, reaches the cap."""
+        now = self.clock()
+        data = self.ledger.read()
+        s = self.state["session"]
+        try:
+            rate = L.session_rate(L.find(data, s["session"]), now, self.cfg.rate_guess)
+        except KeyError:
+            rate = self.cfg.rate_guess["default"]
+        margin = rate * self.cfg.cap_margin_minutes / 60
+        if task.get("cap_cu") is not None:
+            spent = L.spend(data, now, self.cfg.rate_guess, task=task["name"])
+            if spent + margin >= task["cap_cu"]:
+                return f"task cap {task['cap_cu']} CU: {spent:.2f} spent, {margin:.2f} margin"
+        pool = task.get("cap_pool")
+        if pool is not None:
+            caps = self.ledger.caps()
+            if pool not in caps:
+                return f"cap pool {pool} has no cap in caps.json"
+            spent = L.spend(data, now, self.cfg.rate_guess, pool=pool)
+            if spent + margin >= caps[pool]:
+                return f"pool {pool} cap {caps[pool]} CU: {spent:.2f} spent, {margin:.2f} margin"
+        return None
+
+    def watch(self, task, token) -> tuple:
+        s = self.state["session"]
+        last_sync = last_usage = 0.0
+        seen_ck = seen_seg = -1
+        stop_reason, stop_sent = None, None
+        gpu_mem_max = 0
+        res = self.results(task)
+        while True:
+            now = self.clock()
+            if now - last_usage >= self.cfg.usage_minutes * 60:
+                self.sample_usage()
+                last_usage = now
+            try:
+                st = self.poll(task, token)
+            except RemoteError:
+                if self.connect():
+                    continue
+                return "lost", "connection lost"
+            if "gpu_mem" in st and st["gpu_mem"].isdigit():
+                gpu_mem_max = max(gpu_mem_max, int(st["gpu_mem"]))
+                if gpu_mem_max > res.get("gpu_mem_used_max_mib", 0):
+                    res = self.results(task)
+                    res["gpu_mem_used_max_mib"] = gpu_mem_max
+                    self.save_results(task, res)
+            status = st.get("status", "absent")
+            if status in ("absent", "vanished"):
+                self.sync(task)
+                return "error", f"the task's process is {status}"
+            if stop_reason is None and status == "running":
+                if (self.dir / "stop-requested").exists():
+                    stop_reason = "stop requested"
+                elif now - s["assigned_at"] >= self.cfg.session_hours * 3600:
+                    stop_reason = "session hours"
+                else:
+                    stop_reason = self.cap_reached(task)
+                    if stop_reason:
+                        stop_reason = f"cap: {stop_reason}"
+                if stop_reason:
+                    self.request_stop(task)
+                    stop_sent = now
+                    self.event(task, "stop requested", reason=stop_reason)
+            elif stop_sent and status == "running" and now - stop_sent > self.cfg.stop_timeout_minutes * 60:
+                self.conn.run(f"kill -TERM $(cat {ROOT}/task/pid) 2>/dev/null || true")
+                stop_sent = now
+            ck, seg = int(st.get("checkpoints", 0)), int(st.get("segments", 0))
+            if ck != seen_ck or seg != seen_seg or now - last_sync >= self.cfg.sync_minutes * 60 \
+                    or status != "running":
+                self.sync(task)
+                seen_ck, seen_seg, last_sync = ck, seg, now
+                self.note_recovery(task)
+                drill = self.interrupt_due(task)
+                if drill:
+                    return drill
+            if status.startswith("exit"):
+                code = int(status.split()[1])
+                if code == 0:
+                    return "done", "finished"
+                if code == rf.EXIT_STOPPED and stop_reason:
+                    if stop_reason == "session hours":
+                        return "switch", "session hours"
+                    if stop_reason.startswith("cap"):
+                        return "cap", stop_reason
+                    return "stopped", stop_reason
+                if code == rf.EXIT_STOPPED:
+                    return "switch", "the driver stopped without a request"
+                return "error", f"exit code {code}; see logs/"
+            self.sleep(self.cfg.poll_seconds)
+
+    def request_stop(self, task) -> None:
+        if task["kind"] == "train":
+            self.conn.run(f"touch {ROOT}/runs/{task['run']}/{rf.STOP}")
+        else:
+            self.conn.run(f"kill -TERM $(cat {ROOT}/task/pid) 2>/dev/null || true")
+
+    def note_recovery(self, task) -> None:
+        """After a lost session: the time from the loss to the driver's start on a new runtime (train), or to the
+        first new record (eval)."""
+        res = self.results(task)
+        pend = res.get("pending_recovery")
+        if not pend:
+            return
+        if task["kind"] == "train":
+            starts = self.mirror_starts(task)
+            if len(starts) <= pend["segments"]:
+                return
+            back = float(starts[-1]["time"])
+            what = {"resumed_update": starts[-1]["update"], "next_seed": starts[-1]["next_seed"]}
+        else:
+            if self.progress(task) <= pend["records"]:
+                return
+            back = self.clock()
+            what = {"records_before": pend["records"]}
+        res.setdefault("recoveries", []).append({"lost_at": pend["lost_at"], "resumed_at": back,
+                                                 "seconds": round(back - pend["lost_at"], 1), **what})
+        del res["pending_recovery"]
+        self.save_results(task, res)
+        log(f"{task['name']}: recovered in {back - pend['lost_at']:.0f} s")
+
+    def interrupt_due(self, task):
+        """The controlled interruption: once the run has passed the given point and that is mirrored (and, for a
+        training, its checkpoints are on Drive), the runtime is stopped without warning; the run must resume on a
+        new one from the mirror."""
+        it = task.get("interrupt")
+        res = self.results(task)
+        if not it or res.get("interrupt"):
+            return None
+        if task["kind"] == "train":
+            p = self.progress(task)
+            if p < it["after_update"]:
+                return None
+            tr = _load_json(self.run_dir(task) / "transfers.json", {})
+            entries = rf.latest_by_update(rf.read_jsonl(self.run_dir(task) / "mirror" / rf.CHECKPOINTS))
+            if tr.get("verified", {}).get(entries[p]["file"]) != entries[p]["sha256"]:
+                return None
+        else:
+            p = self.progress(task)
+            if p < it["after_records"]:
+                return None
+        s = self.state["session"]
+        res["interrupt"] = {"at": self.clock(), "session": s["session"], "progress": p}
+        self.save_results(task, res)
+        self.event(task, "controlled interruption: stopping the runtime", progress=p)
+        self.conn.close()
+        self.conn = None
+        self.colab.stop(s["session"])
+        return "lost", "controlled interruption"
+
+    # ---- mirror, Drive, retention -----------------------------------------------------------------------------------
+
+    def sync(self, task) -> None:
+        rd = self.run_dir(task)
+        c = self.conn
+        excl = [x for e in PULL_EXCLUDES for x in ("--exclude", e)]
+        c.rsync("--delete", *excl, c.remote(f"{ROOT}/runs/{task['run']}/"), f"{rd / 'mirror'}/")
+        c.rsync("--include", f"{task['name']}-*.log", "--exclude", "*", c.remote(f"{ROOT}/task/"), f"{rd / 'logs'}/")
+        try:
+            self.upload(task)
+            if task["kind"] == "train":
+                self.retain(task)
+        except RemoteError as e:
+            log(f"{task['name']}: Drive: {e} (trying again at the next sync)")
+        if task["kind"] == "train":
+            rows = rf.learning_curve(rd / "mirror")
+            rf.write_curve_csv(rows, rd / "curve.csv")
+
+    def drive_run(self, task) -> str:
+        return f"runs/{task['run']}"
+
+    def upload(self, task) -> None:
+        """Copies the mirror to Drive (rclone checks sizes and hashes), then checks the SHA-256 Drive reports for
+        every checkpoint against the one the driver recorded."""
+        rd = self.run_dir(task)
+        self.drive.copy_tree(rd / "mirror", self.drive_run(task), DRIVE_EXCLUDES)
+        if task["kind"] != "train":
+            return
+        tr = _load_json(rd / "transfers.json", {"verified": {}})
+        entries = rf.latest_by_update(rf.read_jsonl(rd / "mirror" / rf.CHECKPOINTS))
+        todo = {e["file"]: e["sha256"] for e in entries.values()
+                if (rd / "mirror" / e["file"]).exists() and tr["verified"].get(e["file"]) != e["sha256"]}
+        if todo:
+            sums = self.drive.sha256(f"{self.drive_run(task)}/{rf.KEPT_DIR}")
+            for f, sha in todo.items():
+                got = sums.get(f.split("/", 1)[1])
+                if got == sha:
+                    tr["verified"][f] = sha
+                else:
+                    log(f"{task['name']}: {f} on Drive has SHA-256 {got}, the driver recorded {sha}")
+            _save_json(rd / "transfers.json", tr)
+        self.drive.copy_file(rd / "results.json", f"reports/{task['run']}/results.json")
+        if (rd / "curve.csv").exists():
+            self.drive.copy_file(rd / "curve.csv", f"reports/{task['run']}/curve.csv")
+
+    def retain(self, task) -> None:
+        """Removes kept checkpoints retention does not keep (the latest 3, milestones, declared and final ones stay),
+        from the runtime, the mirror and Drive; only once every milestone, declared and final checkpoint saved so far
+        is mirrored and on Drive with the SHA-256 the driver recorded."""
+        rd = self.run_dir(task)
+        m = rd / "mirror"
+        entries = rf.read_jsonl(m / rf.CHECKPOINTS)
+        present = [f"{rf.KEPT_DIR}/{p.name}" for p in (m / rf.KEPT_DIR).glob("*.pt")]
+        drop = rf.prunable(entries, present)
+        if not drop:
+            return
+        tr = _load_json(rd / "transfers.json", {"verified": {}})
+        need = rf.must_mirror(entries)
+        waiting = sorted(u for u, e in need.items() if tr["verified"].get(e["file"]) != e["sha256"])
+        if waiting:
+            log(f"{task['name']}: retention waits for updates {waiting} to be on Drive")
+            return
+        res = self.results(task)
+        for p in drop:
+            target = f"{ROOT}/runs/{task['run']}/{p}"
+            self.conn.run(f"rm -f {shlex.quote(target)}")
+            (m / p).unlink(missing_ok=True)
+            try:
+                self.drive.delete(f"{self.drive_run(task)}/{p}")
+            except RemoteError:
+                pass
+            tr["verified"].pop(p, None)
+            res.setdefault("prunes", []).append({"file": p, "time": round(self.clock(), 1),
+                                                 "kept_verified": {need[u]["file"]: need[u]["sha256"]
+                                                                   for u in sorted(need)}})
+            log(f"{task['name']}: removed {p}; on Drive and checked: {sorted(need)}")
+        _save_json(rd / "transfers.json", tr)
+        self.save_results(task, res)
+
+    # ---- the end of a task ------------------------------------------------------------------------------------------
+
+    def finish_task(self, task, ended="done") -> None:
+        rd = self.run_dir(task)
+        res = self.results(task)
+        res["outcome"] = ended
+        m = rd / "mirror"
+        if task["kind"] == "train":
+            cont = rf.check_continuity(m)
+            res["continuity"] = {"ok": cont.ok, "updates": cont.updates, "problems": cont.problems}
+            entries = rf.latest_by_update(rf.read_jsonl(m / rf.CHECKPOINTS))
+            starts = self.mirror_starts(task)
+            with self.ledger.locked() as data:
+                r = data["runs"][task["run"]]
+                r["start_steps"] = int(starts[0]["steps"]) if starts else 0
+                r["end_steps"] = int(list(entries.values())[-1]["steps"]) if entries else 0
+            if task.get("probe"):
+                res["probe"] = probe_summary(m, int(task["probe"].get("warmup", 20)))
+        else:
+            recs = records.read(m)
+            run = _load_json(m / "run.json", {})
+            res["records"] = {"count": len(recs.by_id), "duplicates": recs.duplicates, "malformed": recs.malformed,
+                              "expected": (run.get("openings") or {}).get("count")}
+        self.save_results(task, res)
+        now = self.clock()
+        res["lineage"] = L.lineage(self.ledger.read(), task["run"], now, self.cfg.rate_guess)
+        self.save_results(task, res)
+        try:
+            self.drive.copy_file(rd / "results.json", f"reports/{task['run']}/results.json")
+            if (rd / "curve.csv").exists():
+                self.drive.copy_file(rd / "curve.csv", f"reports/{task['run']}/curve.csv")
+        except RemoteError as e:
+            log(f"{task['name']}: Drive: {e}")
+        log(f"{task['name']}: {ended}; lineage {json.dumps(res['lineage'])}")
+
+
+def probe_summary(mirror: Path, warmup: int) -> dict:
+    """Throughput after the warm-up (environment steps per wall second, every update after `warmup` in the last
+    segment), the mean rollout and learning seconds of those updates, and the peak GPU memory the driver saw."""
+    prog = rf.progress_rows(mirror)
+    last_seg = prog[-1]["segment"] if prog else None
+    rows = [p for p in prog if p["segment"] == last_seg and p["update"] >= warmup]
+    out = {"warmup_updates": warmup, "measured_updates": max(0, len(rows) - 1)}
+    if len(rows) >= 2:
+        a, b = rows[0], rows[-1]
+        out["steps_per_second"] = round((b["steps"] - a["steps"]) / (b["time"] - a["time"]), 1)
+        out["seconds_per_update"] = round((b["time"] - a["time"]) / (b["update"] - a["update"]), 3)
+    try:
+        logs = rf.log_rows((mirror / rf.LOG).read_text())
+    except FileNotFoundError:
+        logs = []
+    sel = [r for r in logs if int(float(r["update"])) > warmup]
+    for k in ("t_rollout", "t_learn"):
+        vals = [float(r[k]) for r in sel if r.get(k) not in (None, "", "nan")]
+        if vals:
+            out[f"mean_{k}"] = round(sum(vals) / len(vals), 4)
+    mems = [s.get("gpu_memory") for s in rf.read_jsonl(mirror / rf.SEGMENTS) if s.get("gpu_memory")]
+    mems += [c.get("gpu_memory") for c in rf.read_jsonl(mirror / rf.CHECKPOINTS) if c.get("gpu_memory")]
+    if mems:
+        out["torch_allocated_peak_gib"] = round(max(m["allocated_peak"] for m in mems) / 2**30, 3)
+        out["torch_reserved_peak_gib"] = round(max(m["reserved_peak"] for m in mems) / 2**30, 3)
+    evals = rf.read_jsonl(mirror / rf.EVALS)
+    if evals:
+        out["evals"] = [{k: e.get(k) for k in ("update", "seconds", "games", "mean_actions", "all_deck_win_rate")}
+                        for e in evals]
+    return out
