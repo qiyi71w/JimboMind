@@ -1,0 +1,20 @@
+[package]
+name = "jimbomind-parity"
+version = "0.1.0"
+edition = "2024"
+description = "Admission parity of the AnteZero simulator against the vanilla game run headless, and wrapper diagnostics"
+license = "MIT"
+publish = false
+
+# The simulator under test and its oracle, from the pinned commit of the project's AnteZero fork. Moving to another
+# simulator version moves `rev` here and FORK_COMMIT in src/main.rs together.
+[dependencies]
+oracle = { git = "https://github.com/qiyi71w/antezero", rev = "1edc58493f11042a91d7c40895706ead19cd5bc6" }
+sim = { git = "https://github.com/qiyi71w/antezero", rev = "1edc58493f11042a91d7c40895706ead19cd5bc6", features = ["trace-keys"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+sha2 = "0.11.3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

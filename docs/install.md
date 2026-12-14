@@ -33,7 +33,24 @@ uv pip install --python .venv/bin/python -e ".[agent]"
 
 `jimbomind eval` 和 `jimbomind replay` 的 `--sim-wheel` 必须指向已安装的那份 wheel：框架逐文件核对后，才把它的哈希写进记录。
 
+## 原版对拍工具
+
+[原版对拍](parity.md)的 `jimbomind-parity` 是 Rust 程序，跑准入对拍要在 Windows x86_64 上构建，需要：
+
+- Rust stable 的 MSVC 工具链，以及 Visual Studio 生成工具的 C++ 组件（链接器）。依赖从 GitHub 取分叉的 `sim` 与 `oracle` crate，钉在上面的分叉提交。
+- 自己的 Balatro 1.0.1o 副本：游戏目录里的 `lua51.dll`，以及从 `Balatro.exe` 解出的游戏脚本（`Balatro.exe` 末尾附带一个 zip 包）。游戏文件留在本机，不进仓库。
+
+```powershell
+python -m zipfile -e "<Balatro 目录>\Balatro.exe" "<脚本目录>"
+$env:BALATRO_LUA51 = "<Balatro 目录>\lua51.dll"
+$env:BALATRO_SRC = "<脚本目录>"
+cargo build --release --locked --manifest-path parity/Cargo.toml
+parity\target\release\jimbomind-parity.exe version
+```
+
+`version` 输出可执行文件、`lua51.dll` 与游戏脚本的哈希，并试载无界面原版。`diagnose` 和 `report` 不需要游戏文件，在 Linux 上同样构建即可运行。
+
 ## 更新
 
-- 模拟器换版本（换提交或重新构建 wheel）：构建新 wheel，用 `uv pip install --reinstall` 装进环境，之后的评测用新的 `--sim-wheel`。运行目录绑定模拟器版本，换版本后要用新的运行目录，旧目录不能续跑；记录只能在它们自己的模拟器版本上重放。
+- 模拟器换版本（换提交或重新构建 wheel）：构建新 wheel，用 `uv pip install --reinstall` 装进环境，之后的评测用新的 `--sim-wheel`。运行目录绑定模拟器版本，换版本后要用新的运行目录，旧目录不能续跑；记录只能在它们自己的模拟器版本上重放。换提交时，`parity/Cargo.toml` 的 `rev` 与 `parity/src/main.rs` 的 `FORK_COMMIT` 一起改成新提交，重新构建 `jimbomind-parity`，再跑一遍准入对拍。
 - JimboMind 自身：拉取新代码后重新执行最后一条安装命令。
