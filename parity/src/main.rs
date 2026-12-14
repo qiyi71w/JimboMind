@@ -567,10 +567,31 @@ fn cmd_worker(a: &Args) -> Result<ExitCode, Box<dyn Error>> {
 fn write_report(out: &Path, games: &[PlannedGame]) -> Result<bool, Box<dyn Error>> {
 	let meta = read_meta(out)?;
 	let records = read_records(out)?;
-	let faults: Vec<Value> = records
+	let mut faults: Vec<Value> = records
 		.iter()
 		.flat_map(|r| r["faults"].as_array().cloned().unwrap_or_default())
 		.collect();
+	// A game given up after crashing its worker carries its crashes as faults; the others were replayed.
+	let given_up: BTreeSet<&str> = records
+		.iter()
+		.filter(|r| {
+			r["faults"]
+				.as_array()
+				.into_iter()
+				.flatten()
+				.any(|f| f["kind"] == "worker_crash")
+		})
+		.filter_map(|r| r["id"].as_str())
+		.collect();
+	for (id, statuses) in read_crashes(out)? {
+		if !given_up.contains(id.as_str()) {
+			faults.extend(
+				statuses
+					.into_iter()
+					.map(|s| json!({"kind": "worker_crash", "detail": s, "game": id})),
+			);
+		}
+	}
 	let rep = report::admission(&records, games, &meta, &faults);
 	fs::write(out.join("report.json"), serde_json::to_string_pretty(&rep)? + "\n")?;
 	let text = report::render_admission(&rep);
