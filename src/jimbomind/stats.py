@@ -3,8 +3,9 @@
 The unit is the opening. The all-deck Gold-stake win rate is the mean of the 15 per-deck win rates; its variance is
 estimated by stratifying on the deck: Var = sum_d s_d^2 / n_d / 15^2, with s_d^2 the sample variance (n_d - 1 in
 the denominator) of the 0/1 outcomes of deck d, which is p_d (1 - p_d) n_d / (n_d - 1). Two agents on the same
-openings are compared by the per-opening difference of their outcomes (-1, 0 or 1), stratified the same way. The
-intervals are normal-approximation 95% intervals and cover opening sampling error only.
+openings are compared by the per-opening difference of their outcomes (-1, 0 or 1), stratified the same way. These
+intervals are normal-approximation 95% intervals. A single deck's win rate gets the Wilson score 95% interval, which
+stays inside [0, 1] and keeps its width at 0 or n wins. All intervals cover opening sampling error only.
 """
 import math
 from dataclasses import dataclass
@@ -26,6 +27,14 @@ class Estimate:
     def as_dict(self):
         lo, hi = self.ci95
         return {"value": self.value, "se": self.se, "ci95": [lo, hi]}
+
+
+def wilson95(wins: int, n: int):
+    """The Wilson score 95% interval of `wins` successes in `n` trials (n >= 1)."""
+    p, z2 = wins / n, Z95 * Z95
+    centre = (p + z2 / (2 * n)) / (1 + z2 / n)
+    half = Z95 / (1 + z2 / n) * math.sqrt(p * (1 - p) / n + z2 / (4 * n * n))
+    return (centre - half, centre + half)
 
 
 def _stratified(groups):

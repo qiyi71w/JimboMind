@@ -1,5 +1,8 @@
 """Fault handling and resuming, with a scripted environment and real agent processes."""
 import json
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -11,11 +14,11 @@ from jimbomind.simenv import EvalSettings
 VERSION = {"simulator": "fake"}
 
 
-def play(run_dir, scenarios, agent=("first-legal",), batch=4, seeds=None):
-    p = make_panel(seeds or list(scenarios))
+def play(run_dir, scenarios, agent=("first-legal",), batch=4, panel=None, settings=None, salt=None):
+    p = panel or make_panel(list(scenarios))
     env = fake_env_factory(scenarios)
-    harness.evaluate(run_dir, p, p.openings, agent_cmd(*agent), EvalSettings(), VERSION, batch=batch,
-                     env_factory=env, log=lambda m: None)
+    harness.evaluate(run_dir, p, p.openings, agent_cmd(*agent), settings or EvalSettings(), VERSION, batch=batch,
+                     salt=salt, env_factory=env, log=lambda m: None)
     return records.read(run_dir).by_id, env
 
 
@@ -80,7 +83,7 @@ def test_resume_after_interruption_leaves_one_record_per_opening(run_dir):
     with pytest.raises(KeyboardInterrupt):
         play(run_dir, scenarios, batch=1)
     first = records.read(run_dir).by_id
-    assert len(first) == 6
+    assert f"b_red/{seeds[6]}" not in first
     # A write cut short by the stop leaves a partial line behind.
     with open(run_dir / records.RECORDS, "a") as f:
         f.write('{"record_format": "record-v1", "opening": {"id": "b_red/SEED00')
@@ -88,7 +91,7 @@ def test_resume_after_interruption_leaves_one_record_per_opening(run_dir):
     del scenarios[seeds[6]]["interrupt"]
     recs, env = play(run_dir, scenarios, batch=3)
     assert set(recs) == {f"b_red/{s}" for s in seeds}
-    assert all(env.attempts[s] == 1 for s in seeds[6:]) and not any(env.attempts[s] for s in seeds[:6])
+    assert all(env.attempts[s] == (f"b_red/{s}" not in first) for s in seeds)
     got = records.read(run_dir)
     assert got.duplicates == 0 and got.malformed == 0
     lines = (run_dir / records.RECORDS).read_text().splitlines()
@@ -115,3 +118,62 @@ def test_report_keeps_first_record_of_a_duplicated_opening(run_dir):
     records.append(run_dir, {**r, "won": False, "ending": records.LOST})
     rep = build_report(run_dir)
     assert rep["records"] == 1 and rep["duplicate_records"] == 1 and rep["decks"]["b_red"]["wins"] == 1
+
+
+def test_a_finished_run_refuses_a_different_agent(run_dir):
+    scenarios = {"AAAAAAAA": {"end": "win", "length": 3}}
+    play(run_dir, scenarios)
+    with pytest.raises(SystemExit, match="another agent"):
+        play(run_dir, scenarios, agent=("random-legal",))
+
+
+def test_simulator_panic_is_an_environment_fault(run_dir):
+    scenarios = {"PANICALL": {"end": "win", "length": 5, "crash_attempts": 99, "panic": True},
+                 "PANICONE": {"end": "win", "length": 5, "crash_attempts": 1, "panic": True},
+                 "PLAINWIN": {"end": "win", "length": 4}}
+    recs, env = play(run_dir, scenarios)
+    r = by_seed(recs)
+    assert env.attempts["PANICALL"] == 3 and r["PANICALL"]["ending"] == records.ENV_FAULT
+    assert "PanicException" in r["PANICALL"]["fault"]["message"]
+    assert r["PANICONE"]["ending"] == records.WON and r["PANICONE"]["replays"] == 1
+    assert r["PLAINWIN"]["won"]
+
+
+def test_a_replayed_opening_accounts_for_every_attempt(run_dir):
+    recs, _ = play(run_dir, {"CRASHONE": {"end": "win", "length": 5, "crash_attempts": 1, "reset_delay": 0.3}})
+    (r,) = recs.values()
+    assert r["n_actions"] == 5 and r["compute"]["decisions"] == 5
+    # The failed attempt took three decisions (the third raised), the replay five.
+    assert r["compute"]["all_attempts"]["decisions"] == 8
+    assert r["wall_seconds"] >= 0.6
+
+
+def test_play_order_is_a_salt_keyed_shuffle_of_the_openings(tmp_path):
+    seeds = [f"S{i:03d}" for i in range(30)]
+    scenarios = {s: {"end": "loss", "length": 2} for s in seeds}
+
+    def order(name, salt):
+        play(tmp_path / name, scenarios, batch=1, salt=salt)
+        return [json.loads(x)["opening"]["seed"] for x in (tmp_path / name / records.RECORDS).read_text().splitlines()]
+
+    a, a_again, b = order("a", "00" * 16), order("a2", "00" * 16), order("b", "11" * 16)
+    assert a == a_again and a != b and a != seeds and sorted(a) == seeds
+
+
+def test_a_stalled_agent_times_out_instead_of_hanging(tmp_path):
+    """An agent that stops reading its input: the harness must not block writing a large request to it."""
+    script = f"""
+import sys
+sys.path.insert(0, {str(Path(__file__).parent)!r})
+from conftest import agent_cmd, fake_env_factory, make_panel
+from jimbomind import harness
+from jimbomind.simenv import EvalSettings
+scenarios = {{"AAAAAAAA": {{"end": "win", "length": 3}}, "BBBBBBBB": {{"end": "win", "length": 3}}}}
+p = make_panel(list(scenarios))
+harness.evaluate({str(tmp_path / "run")!r}, p, p.openings, agent_cmd("stall"), EvalSettings(), {{"simulator": "fake"}},
+                 batch=1, env_factory=fake_env_factory(scenarios, obs_width=1_000_000), act_timeout=2,
+                 log=lambda m: None)
+"""
+    subprocess.run([sys.executable, "-c", script], timeout=60, check=True)
+    recs = records.read(tmp_path / "run").by_id
+    assert len(recs) == 2 and {r["fault"]["kind"] for r in recs.values()} == {"agent_failure"}

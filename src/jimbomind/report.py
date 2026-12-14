@@ -1,7 +1,9 @@
 """Reports of evaluation runs: per-deck and all-deck win rates with intervals, fault and action-limit counts, and the
 paired difference of two runs on the same openings.
 
-Every registered opening counts: an incomplete run gets no all-deck estimate, and faults are losses.
+Every registered opening counts: a deck with openings still unplayed gets no win rate, an incomplete run gets no
+all-deck estimate, and faults are losses. A run whose evaluation settings are not the standard ones (the game's own
+softlocks kept, 3,000-action limit) is marked as not a standard reading.
 """
 import json
 from collections import Counter
@@ -10,11 +12,16 @@ from pathlib import Path
 from . import records, stats
 from .harness import RUN_FILE
 from .panel import DECKS
+from .simenv import EvalSettings
 
 
 def _load(run_dir):
     run = json.loads((Path(run_dir) / RUN_FILE).read_text())
     return run, records.read(run_dir)
+
+
+def _standard(run) -> bool:
+    return run["eval_settings"] == EvalSettings().eval_settings()
 
 
 def build_report(run_dir) -> dict:
@@ -25,8 +32,10 @@ def build_report(run_dir) -> dict:
     decks = {}
     for d in DECKS:
         mine = [r for r in rs if r["opening"]["deck"] == d]
-        wins = sum(r["won"] for r in mine)
-        decks[d] = {"games": len(mine), "wins": wins, "win_rate": wins / len(mine) if mine else None}
+        n, wins, want = len(mine), sum(r["won"] for r in mine), run["openings"]["by_deck"].get(d, 0)
+        whole = n == want > 0
+        decks[d] = {"games": n, "expected": want, "wins": wins, "win_rate": wins / n if whole else None,
+                    "ci95": list(stats.wilson95(wins, n)) if whole else None}
     faults = Counter(r["fault"]["kind"] for r in rs if r["fault"] and r["fault"]["class"] == "agent")
     env_faults = [{"id": r["opening"]["id"], "messages": [*r["env_fault_messages"], r["fault"]["message"]]}
                   for r in rs if r["ending"] == records.ENV_FAULT]
@@ -41,7 +50,7 @@ def build_report(run_dir) -> dict:
     out = {
         "run": str(run_dir), "panel": run["panel"], "openings_expected": expected, "records": len(rs),
         "complete": complete, "duplicate_records": recs.duplicates, "malformed_lines": recs.malformed,
-        "all_deck_win_rate": estimate, "no_estimate_reason": why_not,
+        "all_deck_win_rate": estimate, "no_estimate_reason": why_not, "standard_settings": _standard(run),
         "decks": decks,
         "action_limit_exceeded": sum(r["action_limit_exceeded"] for r in rs),
         "agent_faults": dict(faults),
@@ -74,7 +83,11 @@ def paired_report(run_a, run_b) -> dict:
             "panel": ra["panel"], "openings": len(a), "difference_a_minus_b": diff.as_dict(),
             "decks": {d: {"games": per_deck[d][0], "mean_difference": per_deck[d][1]} for d in DECKS},
             "same_run_version": ra["run_version"] == rb["run_version"],
-            "same_eval_settings": ra["eval_settings"] == rb["eval_settings"] and ra["action_layer"] == rb["action_layer"]}
+            "same_eval_settings": ra["eval_settings"] == rb["eval_settings"] and ra["action_layer"] == rb["action_layer"],
+            "standard_settings": _standard(ra) and _standard(rb)}
+
+
+NOT_STANDARD = "not a standard reading (standard: the game's own softlocks kept, 3,000-action limit)"
 
 
 def _pct(x):
@@ -82,15 +95,20 @@ def _pct(x):
 
 
 def render(rep: dict) -> str:
-    lines = [f"run {rep['run']}  panel {rep['panel']['name']}  records {rep['records']}/{rep['openings_expected']}"]
+    es = rep["eval_settings"]
+    lines = [f"run {rep['run']}  panel {rep['panel']['name']}  records {rep['records']}/{rep['openings_expected']}",
+             f"settings: disable_softlocks={es['disable_softlocks']} action_limit={es['action_limit']} "
+             f"reorder_mask={rep['action_layer']['reorder_mask']}" + ("" if rep["standard_settings"]
+                                                                     else f"  -- {NOT_STANDARD}")]
     if rep["all_deck_win_rate"]:
         e = rep["all_deck_win_rate"]
         lines.append(f"all-deck win rate {_pct(e['value'])}  95% CI [{_pct(e['ci95'][0])}, {_pct(e['ci95'][1])}]")
     else:
         lines.append(f"no all-deck estimate: {rep['no_estimate_reason']}")
-    lines.append("deck          games  wins  win rate")
+    lines.append("deck          games  wins  win rate  95% CI")
     for d, v in rep["decks"].items():
-        lines.append(f"{d:<13} {v['games']:>5} {v['wins']:>5}  {_pct(v['win_rate']):>8}")
+        ci = f"[{_pct(v['ci95'][0])}, {_pct(v['ci95'][1])}]" if v["ci95"] else "-"
+        lines.append(f"{d:<13} {v['games']:>2}/{v['expected']:<3} {v['wins']:>4}  {_pct(v['win_rate']):>8}  {ci}")
     lines.append(f"action limit exceeded {rep['action_limit_exceeded']}  agent faults {rep['agent_faults'] or 0}  "
                  f"env faults {len(rep['env_faults'])}  softlocks {rep['softlocks']}  "
                  f"replayed {rep['replayed_games']}")
@@ -105,6 +123,8 @@ def render_paired(rep: dict) -> str:
              f"[{100 * e['ci95'][0]:+.1f}, {100 * e['ci95'][1]:+.1f}] pp"]
     if not rep["same_run_version"] or not rep["same_eval_settings"]:
         lines.append("warning: the runs differ in simulator version or evaluation settings")
+    if not rep["standard_settings"]:
+        lines.append(f"warning: {NOT_STANDARD}")
     for d, v in rep["decks"].items():
         lines.append(f"{d:<13} {v['games']:>5}  {100 * v['mean_difference']:+.1f} pp")
     return "\n".join(lines)

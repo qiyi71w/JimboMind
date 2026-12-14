@@ -38,21 +38,31 @@ class ProtocolError(Exception):
 
 
 class Channel:
-    """Frames over two raw file descriptors (blocking)."""
+    """Frames over two raw file descriptors. With a `timeout`, a send or receive raises ProtocolError once that many
+    seconds pass; a side that sends with a timeout makes its write descriptor non-blocking, so that a peer that stops
+    reading cannot hold a large write."""
 
     def __init__(self, rfd: int, wfd: int):
         self.rfd, self.wfd = rfd, wfd
 
-    def send(self, kind: bytes, *parts):
+    def send(self, kind: bytes, *parts, timeout=None):
+        deadline = None if timeout is None else time.monotonic() + timeout
         size = len(kind) + sum(memoryview(p).nbytes for p in parts)
-        self._write(_LEN.pack(size) + kind)
+        self._write(_LEN.pack(size) + kind, deadline)
         for p in parts:
-            self._write(memoryview(p).cast("B"))
+            self._write(memoryview(p).cast("B"), deadline)
 
-    def _write(self, buf):
+    def _write(self, buf, deadline):
         view = memoryview(buf)
         while view:
-            n = os.write(self.wfd, view)
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 0 or not select.select([], [self.wfd], [], left)[1]:
+                    raise ProtocolError("timed out writing to the peer")
+            try:
+                n = os.write(self.wfd, view)
+            except BlockingIOError:
+                continue
             view = view[n:]
 
     def recv(self, timeout=None):
@@ -79,16 +89,17 @@ class Channel:
         return buf
 
 
-def send_begin(ch: Channel, slot: int, agent_seed: int):
-    ch.send(BEGIN, _BEGIN.pack(slot, agent_seed))
+def send_begin(ch: Channel, slot: int, agent_seed: int, timeout=None):
+    ch.send(BEGIN, _BEGIN.pack(slot, agent_seed), timeout=timeout)
 
 
-def send_act(ch: Channel, slots, obs, sel, mask, specs, hctx):
+def send_act(ch: Channel, slots, obs, sel, mask, specs, hctx, timeout=None):
     n = len(slots)
     header = _ACT.pack(n, obs.shape[1], sel.shape[1], mask.shape[1], specs.shape[1], hctx.shape[1])
     ch.send(ACT, header, np.ascontiguousarray(slots, dtype=np.uint32), np.ascontiguousarray(obs, dtype=np.float32),
             np.ascontiguousarray(sel, dtype=np.float32), np.ascontiguousarray(mask, dtype=np.uint8),
-            np.ascontiguousarray(specs, dtype=np.int32), np.ascontiguousarray(hctx, dtype=np.int32))
+            np.ascontiguousarray(specs, dtype=np.int32), np.ascontiguousarray(hctx, dtype=np.int32),
+            timeout=timeout)
 
 
 def decode_begin(body):

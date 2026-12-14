@@ -5,10 +5,12 @@
     python scripted.py exit-after-one       # answers one ACT, then exits
     python scripted.py random-legal         # uniform over playable legal actions, seeded per game (real simulator)
     python scripted.py spy LOG random-legal # random-legal, logging argv, environment, cwd and every byte received
+    python scripted.py stall                # says HELLO, then stops reading its input
 """
 import json
 import os
 import sys
+import time
 
 import numpy as np
 
@@ -107,6 +109,9 @@ POLICIES = {"first-legal": FirstLegal, "illegal": Illegal, "exit-after-one": Exi
 
 if __name__ == "__main__":
     args = sys.argv[1:]
+    if args[0] == "stall":
+        protocol.send_hello(protocol.Channel(0, 1), {"agent": {"kind": "test-stall"}, "device": "cpu"})
+        time.sleep(3600)
     if args[0] == "spy":
         spy(args[1])
         args = args[2:]

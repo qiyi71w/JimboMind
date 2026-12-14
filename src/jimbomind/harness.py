@@ -67,6 +67,8 @@ class AgentProcess:
         env = {k: os.environ[k] for k in AGENT_ENV if k in os.environ}
         self.proc = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=self._tmp.name,
                                      env=env, close_fds=True)
+        # Writes wait under a deadline (Channel.send) instead of blocking on an agent that stopped reading.
+        os.set_blocking(self.proc.stdin.fileno(), False)
         self.ch = protocol.Channel(self.proc.stdout.fileno(), self.proc.stdin.fileno())
         kind, body = self._recv(self.hello_timeout)
         if kind != protocol.HELLO:
@@ -85,14 +87,14 @@ class AgentProcess:
 
     def begin(self, slot, seed):
         try:
-            protocol.send_begin(self.ch, slot, seed)
-        except OSError as e:
+            protocol.send_begin(self.ch, slot, seed, timeout=self.act_timeout)
+        except (OSError, protocol.ProtocolError) as e:
             raise AgentFailure(f"cannot write to the agent: {e}") from e
 
     def act(self, slots, obs, sel, mask, specs, hctx):
         try:
-            protocol.send_act(self.ch, slots, obs, sel, mask, specs, hctx)
-        except OSError as e:
+            protocol.send_act(self.ch, slots, obs, sel, mask, specs, hctx, timeout=self.act_timeout)
+        except (OSError, protocol.ProtocolError) as e:
             raise AgentFailure(f"cannot write to the agent: {e}") from e
         kind, body = self._recv(self.act_timeout)
         if kind != protocol.REPLY:
@@ -106,10 +108,10 @@ class AgentProcess:
         if self.proc is None:
             return
         try:
-            self.ch.send(protocol.QUIT)
+            self.ch.send(protocol.QUIT, timeout=5.0)
             self.proc.stdin.close()
             self.proc.wait(10)
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, protocol.ProtocolError, subprocess.TimeoutExpired):
             self.proc.kill()
             self.proc.wait()
         self.proc.stdout.close()
@@ -121,15 +123,27 @@ class AgentProcess:
 class Game:
     opening: object
     env_faults: list = field(default_factory=list)   # messages of the failed attempts so far
+    spent_decisions: int = 0                          # decisions of the failed attempts
+    spent_seconds: float = 0.0                        # and their wall time
     judge: Judge = None
     actions: list = field(default_factory=list)
     t0: float = 0.0
 
 
+def play_order(salt: bytes, openings):
+    """The order games are started in: a permutation of the openings keyed by the evaluation salt, so the position
+    of a game in the run tells nothing about which published opening it is."""
+    return sorted(openings, key=lambda o: hmac.new(salt, f"order/{o.index}".encode(), hashlib.sha256).digest())
+
+
 def _binding(panel, openings, settings, run_version, per_deck):
     ids = "\n".join(o.id for o in openings).encode()
+    by_deck = {}
+    for o in openings:
+        by_deck[o.deck] = by_deck.get(o.deck, 0) + 1
     return {"run_format": RUN_FORMAT, "panel": {"name": panel.name, "sha256": panel.sha256},
-            "openings": {"per_deck": per_deck, "count": len(openings), "ids_sha256": hashlib.sha256(ids).hexdigest()},
+            "openings": {"per_deck": per_deck, "count": len(openings), "by_deck": by_deck,
+                         "ids_sha256": hashlib.sha256(ids).hexdigest()},
             "run_version": run_version, "action_layer": settings.action_layer(),
             "eval_settings": settings.eval_settings(), "judge": JUDGE_VERSION, "record_format": records.RECORD_FORMAT}
 
@@ -165,7 +179,8 @@ def _check_agent(run_dir, run, hello):
 def evaluate(run_dir, panel, openings, agent_cmd, settings: EvalSettings, run_version, *, per_deck=None, salt=None,
              batch=256, env_factory=SimEnv, hello_timeout=600.0, act_timeout=300.0, log=None):
     """Plays every opening of `openings` (from `panel`) without a record in `run_dir`, appending a record per game.
-    Returns the number of games recorded."""
+    The agent is started, and its identity checked against the run's, even when nothing is left to play. Returns the
+    number of games recorded."""
     log = log or (lambda msg: print(msg, file=sys.stderr, flush=True))
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -173,12 +188,24 @@ def evaluate(run_dir, panel, openings, agent_cmd, settings: EvalSettings, run_ve
     salt_b = bytes.fromhex(run["salt"])
     records.drop_partial_tail(run_dir)
     done = records.read(run_dir).by_id
-    pending = deque(Game(o) for o in openings if o.id not in done)
-    if not pending:
-        log(f"{run_dir}: all {len(openings)} openings have a record")
-        return 0
-    log(f"{run_dir}: {len(pending)} of {len(openings)} openings to play")
+    pending = deque(Game(o) for o in play_order(salt_b, openings) if o.id not in done)
+    agent = AgentProcess(agent_cmd, hello_timeout, act_timeout)
+    try:
+        _check_agent(run_dir, run, agent.start())
+        if not pending:
+            log(f"{run_dir}: all {len(openings)} openings have a record")
+            return 0
+        return _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env_factory, log)
+    finally:
+        agent.close()
 
+
+_STOP = (KeyboardInterrupt, SystemExit)
+
+
+def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env_factory, log):
+    log(f"{run_dir}: {len(pending)} of {run['openings']['count']} openings to play")
+    salt_b = bytes.fromhex(run["salt"])
     k = min(batch, len(pending))
     dims = env_factory.dims()
     obs = np.zeros((k, dims[0]), np.float32)
@@ -189,7 +216,6 @@ def evaluate(run_dir, panel, openings, agent_cmd, settings: EvalSettings, run_ve
     rows = lambda s: (obs[s], sel[s], mask[s], specs[s], hctx[s])   # noqa: E731
     envs = [env_factory(settings) for _ in range(k)]
     slots = [None] * k
-    agent = AgentProcess(agent_cmd, hello_timeout, act_timeout)
     played, t_start = 0, time.monotonic()
 
     def finish(s, ending, *, final_ante, won=False, softlock=False, fault=None):
@@ -205,9 +231,11 @@ def evaluate(run_dir, panel, openings, agent_cmd, settings: EvalSettings, run_ve
             "action_limit_exceeded": bool(fault and fault["kind"] == "action_limit"),
             "n_actions": len(g.actions), "actions": g.actions,
             # Pure model: one network forward per decision, outside any budget; the agent has no budgeted primitive.
+            # `decisions` are the recorded game's; `all_attempts` adds those of attempts lost to environment faults.
             "compute": {"decisions": len(g.actions), "first_forwards": len(g.actions),
-                        "budgeted": {"network_samples": 0, "simulator_calls": 0}},
-            "wall_seconds": round(time.monotonic() - g.t0, 3),
+                        "budgeted": {"network_samples": 0, "simulator_calls": 0},
+                        "all_attempts": {"decisions": g.spent_decisions + len(g.actions)}},
+            "wall_seconds": round(g.spent_seconds + time.monotonic() - g.t0, 3),
             "agent": run["agent"], "gpu": agent.hello["device"] if agent.hello else None,
             "agent_seed": agent_seed(salt_b, g.opening.index),
             "run_version": run_version, "action_layer": settings.action_layer(),
@@ -218,72 +246,75 @@ def evaluate(run_dir, panel, openings, agent_cmd, settings: EvalSettings, run_ve
         if played % 100 == 0:
             log(f"{played} games recorded ({time.monotonic() - t_start:.0f} s)")
 
-    def env_fault(s, g, err):
-        """An attempt failed in the simulator: replay from the start, or record the loss after MAX_REPLAYS replays."""
+    def env_fault(s, g, err, decided):
+        """An attempt failed in the simulator (`decided`: after the agent chose an action): replay from the start, or
+        record the loss after MAX_REPLAYS replays."""
         envs[s] = env_factory(settings)
         msg = f"{type(err).__name__}: {err}"
         if len(g.env_faults) < MAX_REPLAYS:
             slots[s] = None
-            pending.appendleft(Game(g.opening, [*g.env_faults, msg]))
+            pending.appendleft(Game(g.opening, [*g.env_faults, msg], g.spent_decisions + len(g.actions) + decided,
+                                    g.spent_seconds + time.monotonic() - g.t0))
         else:
+            g.spent_decisions += decided
             finish(s, records.ENV_FAULT, final_ante=g.judge.ante if g.judge else 0,
                    fault={"class": "env", "kind": "simulator_error", "message": msg})
 
-    try:
-        _check_agent(run_dir, run, agent.start())
-        while pending or any(slots):
-            try:
-                for s in range(k):
-                    while slots[s] is None and pending:
-                        g = slots[s] = pending.popleft()
-                        g.t0 = time.monotonic()
-                        try:
-                            g.judge = Judge(envs[s].reset(g.opening.deck, g.opening.seed, rows(s)))
-                        except Exception as e:   # noqa: BLE001 -- any simulator error is an environment fault
-                            env_fault(s, g, e)
-                            continue
-                        agent.begin(s, agent_seed(salt_b, g.opening.index))
-                live = [s for s in range(k) if slots[s] is not None]
-                if not live:
-                    continue
-                reply = agent.act(np.asarray(live), obs[live], sel[live], mask[live], specs[live], hctx[live])
-            except AgentFailure as e:
-                live = [s for s in range(k) if slots[s] is not None]
-                log(f"agent failure: {e}; {len(live)} games in progress count as agent faults")
-                for s in live:
-                    finish(s, records.AGENT_FAULT, final_ante=slots[s].judge.ante,
-                           fault={"class": "agent", "kind": "agent_failure", "message": str(e)})
-                agent.close()
-                if pending:
-                    _check_agent(run_dir, run, agent.start())
+    while pending or any(slots):
+        try:
+            for s in range(k):
+                while slots[s] is None and pending:
+                    g = slots[s] = pending.popleft()
+                    g.t0 = time.monotonic()
+                    try:
+                        g.judge = Judge(envs[s].reset(g.opening.deck, g.opening.seed, rows(s)))
+                    except _STOP:
+                        raise
+                    except BaseException as e:   # noqa: BLE001 -- Rust panics arrive as PyO3's PanicException
+                        env_fault(s, g, e, decided=False)
+                        continue
+                    agent.begin(s, agent_seed(salt_b, g.opening.index))
+            live = [s for s in range(k) if slots[s] is not None]
+            if not live:
                 continue
-            for s, row in zip(live, reply):
-                g = slots[s]
-                a = int(row[0])
-                picks = []
-                for p in row[1:]:
-                    if p < 0:
-                        break
-                    picks.append(int(p))
-                try:
-                    info = envs[s].step(a, picks, rows(s))
-                except Exception as e:   # noqa: BLE001 -- any simulator error is an environment fault
-                    env_fault(s, g, e)
-                    continue
-                g.actions.append([a, *picks])
-                ante = int(info["ante"])
-                if info["illegal"]:
-                    finish(s, records.AGENT_FAULT, final_ante=ante,
-                           fault={"class": "agent", "kind": "illegal_action", "message": f"action {[a, *picks]}"})
-                elif g.judge.observe(ante, int(info["blinds"])):
-                    finish(s, records.WON, won=True, final_ante=ante)
-                elif info["terminated"]:
-                    finish(s, records.LOST, final_ante=ante, softlock=bool(info["softlock"]))
-                elif info["truncated"] or len(g.actions) >= settings.action_limit:
-                    finish(s, records.AGENT_FAULT, final_ante=ante,
-                           fault={"class": "agent", "kind": "action_limit",
-                                  "message": f"not over after {len(g.actions)} actions"})
-    finally:
-        agent.close()
+            reply = agent.act(np.asarray(live), obs[live], sel[live], mask[live], specs[live], hctx[live])
+        except AgentFailure as e:
+            live = [s for s in range(k) if slots[s] is not None]
+            log(f"agent failure: {e}; {len(live)} games in progress count as agent faults")
+            for s in live:
+                finish(s, records.AGENT_FAULT, final_ante=slots[s].judge.ante,
+                       fault={"class": "agent", "kind": "agent_failure", "message": str(e)})
+            agent.close()
+            if pending:
+                _check_agent(run_dir, run, agent.start())
+            continue
+        for s, row in zip(live, reply):
+            g = slots[s]
+            a = int(row[0])
+            picks = []
+            for p in row[1:]:
+                if p < 0:
+                    break
+                picks.append(int(p))
+            try:
+                info = envs[s].step(a, picks, rows(s))
+            except _STOP:
+                raise
+            except BaseException as e:   # noqa: BLE001 -- Rust panics arrive as PyO3's PanicException
+                env_fault(s, g, e, decided=True)
+                continue
+            g.actions.append([a, *picks])
+            ante = int(info["ante"])
+            if info["illegal"]:
+                finish(s, records.AGENT_FAULT, final_ante=ante,
+                       fault={"class": "agent", "kind": "illegal_action", "message": f"action {[a, *picks]}"})
+            elif g.judge.observe(ante, int(info["blinds"])):
+                finish(s, records.WON, won=True, final_ante=ante)
+            elif info["terminated"]:
+                finish(s, records.LOST, final_ante=ante, softlock=bool(info["softlock"]))
+            elif info["truncated"] or len(g.actions) >= settings.action_limit:
+                finish(s, records.AGENT_FAULT, final_ante=ante,
+                       fault={"class": "agent", "kind": "action_limit",
+                              "message": f"not over after {len(g.actions)} actions"})
     log(f"{played} games recorded in {time.monotonic() - t_start:.0f} s")
     return played
