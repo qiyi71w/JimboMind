@@ -1,0 +1,32 @@
+[project]
+name = "jimbomind"
+version = "0.1.0"
+description = "Gold-stake evaluation harness for Balatro agents that see only player-visible information"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+# The simulator (antezero-sim, a locally built wheel) and the AnteZero agent code are installed separately,
+# pinned to upstream 4475dad; see docs/development.md.
+dependencies = [
+    "numpy>=2.0",
+]
+
+[project.optional-dependencies]
+# The agent process: the AnteZero network runs on torch.
+agent = ["torch>=2.9"]
+
+[project.scripts]
+jimbomind = "jimbomind.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8.0"]
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/jimbomind"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

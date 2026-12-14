@@ -1,0 +1,49 @@
+"""The simulator version a run uses (C3): the source commit and the SHA-256 of the wheel that is installed.
+
+Before the project's fork exists the simulator is unmodified AnteZero at UPSTREAM_COMMIT, built locally into an abi3
+wheel. `simulator_version(wheel)` hashes the wheel and checks, file by file, that the installed `antezero_sim`
+package is that wheel's, so the recorded hash names the code that actually ran.
+"""
+import hashlib
+import zipfile
+from pathlib import Path
+
+UPSTREAM_REPO = "https://github.com/namecallfilter/antezero"
+UPSTREAM_COMMIT = "4475dadcdebca50653143f1a6d8185f82c69ddc3"
+PACKAGE = "antezero_sim"
+
+
+def sha256_file(path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def installed_package_dir() -> Path:
+    import antezero_sim
+
+    return Path(antezero_sim.__file__).resolve().parent
+
+
+def check_installed(wheel, package_dir=None):
+    """Raises RuntimeError unless every file of the wheel's package is installed with the same bytes."""
+    package_dir = Path(package_dir) if package_dir else installed_package_dir()
+    with zipfile.ZipFile(wheel) as z:
+        members = [n for n in z.namelist() if n.startswith(f"{PACKAGE}/") and not n.endswith("/")]
+        if not members:
+            raise RuntimeError(f"{wheel} holds no {PACKAGE} package")
+        for name in members:
+            installed = package_dir.parent / name
+            if not installed.is_file():
+                raise RuntimeError(f"{name} of {wheel} is not installed (looked in {package_dir})")
+            if hashlib.sha256(z.read(name)).hexdigest() != sha256_file(installed):
+                raise RuntimeError(f"the installed {installed} differs from {name} in {wheel}")
+
+
+def simulator_version(wheel) -> dict:
+    """The C3 version of the installed simulator, after checking it is `wheel`'s build."""
+    check_installed(wheel)
+    return {"simulator": "antezero", "source": UPSTREAM_REPO, "commit": UPSTREAM_COMMIT, "fork": False,
+            "wheel_sha256": sha256_file(wheel)}

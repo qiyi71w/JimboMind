@@ -1,0 +1,271 @@
+{
+ "bucket_version": "buckets-v1",
+ "rule": "reserved when the first byte of SHA-256(seed as UTF-8 bytes) is below 0x10, else train",
+ "vectors": [
+  {
+   "seed": "SQI3FE9I",
+   "sha256": "0548b3c0bbd971b3623c82ff6084cd8192aee83936884b7581380fccdcbd32e1",
+   "bucket": "reserved"
+  },
+  {
+   "seed": "LPCR61WQ",
+   "sha256": "02302fdcf41b790d31ac34eee46203ea086264a3bd2c32eb0dadfd5ca1f54bcd",
+   "bucket": "reserved"
+  },
+  {
+   "seed": "H25WUETN",
+   "sha256": "0a30081bc09b4a1d8647740da00f008f642b3034dc97cbba0a0b56c99121dbbf",
+   "bucket": "reserved"
+  },
+  {
+   "seed": "CDKKZFG8",
+   "sha256": "046d9d87db696cc1503d1654787bf683293743c42597daa9b2947e4b8d3a2656",
+   "bucket": "reserved"
+  },
+  {
+   "seed": "KJ18J2NY",
+   "sha256": "06a189327d444f16bd8c0f1188127b6e478c2059e695e2b4c833fd8e57b0eb3e",
+   "bucket": "reserved"
+  },
+  {
+   "seed": "MV5F8Z3B",
+   "sha256": "0af901605e1b2d030bba31c68686b21df10ca85e42b6a50e740bbf224186e191",
+   "bucket": "reserved"
+  },
+  {
+   "seed": "I5M4AC7P",
+   "sha256": "0d996c32fbd3cf1e7a250f55114ec1c2b81374e4f682140299f27a4adc20a297",
+   "bucket": "reserved"
+  },
+  {
+   "seed": "JY3WQJ1F",
+   "sha256": "0b746537e9df95f4bb045731fb376b9b884c04b09e1079c8fe97e7b483251046",
+   "bucket": "reserved"
+  },
+  {
+   "seed": "W97XI5K7",
+   "sha256": "0d883a5dbf05314187fac89287dbc40d3e7e16fde4dc9556438ec129198c7441",
+   "bucket": "reserved"
+  },
+  {
+   "seed": "BSLAZKDA",
+   "sha256": "0d44f42536e15073c7e9686fca8de7fb6d7a84836d7b094c3c6b1a58a430e15e",
+   "bucket": "reserved"
+  },
+  {
+   "seed": "8TH98KK8",
+   "sha256": "097fefa2c9d99688eadb3d9569b6c9466bba8ff7a8cbd3993efe000ab32e372a",
+   "bucket": "reserved"
+  },
+  {
+   "seed": "H61KSEVT",
+   "sha256": "0d3608d1d2d77eaea8f37971bc64b4fdb334280ebc1a9810bceab39f8808414e",
+   "bucket": "reserved"
+  },
+  {
+   "seed": "LZXFHXTF",
+   "sha256": "02e2966c564127ad8aad1d7fa44c8de31fc9bfd1e2734dbde6fc967992355d8b",
+   "bucket": "reserved"
+  },
+  {
+   "seed": "M3ST33X6",
+   "sha256": "0bdf2697e4bd93c8ad30c4cb18f60cbd515209c530467a0359d4adf7bc28f4cb",
+   "bucket": "reserved"
+  },
+  {
+   "seed": "UMJDYZ8M",
+   "sha256": "038af6a477bd77ff6fc39bd5a2f386f106ea16f5d0476465fc7baf7e9c8947c8",
+   "bucket": "reserved"
+  },
+  {
+   "seed": "LAUPGR1D",
+   "sha256": "011a307629c3f70e75b5af00abc1b25a746664408ee19cf300c74c11879de534",
+   "bucket": "reserved"
+  },
+  {
+   "seed": "NI1DK5ZI",
+   "sha256": "001309deaf031adebe0880b842654583762aa2066615b9d5aba532699ebadf07",
+   "bucket": "reserved"
+  },
+  {
+   "seed": "5IHBA1QI",
+   "sha256": "026ae841fe8dea76626bf860607ed7d23278d0185826f07d1b5a872f7840fd6b",
+   "bucket": "reserved"
+  },
+  {
+   "seed": "VEXTTZ68",
+   "sha256": "0a8db47830473d3ffd4f9bb037107c90c86887d7de166613a1c01f04c1631ea8",
+   "bucket": "reserved"
+  },
+  {
+   "seed": "ZIVCIPRN",
+   "sha256": "0d67fa34c81566e6a6b1e6a260fdfc64a70fb1f479520e610fe0ffe64b66a150",
+   "bucket": "reserved"
+  },
+  {
+   "seed": "FAT5NT7R",
+   "sha256": "09768fcf38d071113c4d2329afbb1c324ace16dbd75daf570f0718878862c996",
+   "bucket": "reserved"
+  },
+  {
+   "seed": "U6WMAHZ2",
+   "sha256": "0127c2695413d56557597f50caa5a1b9eb462129cc14237bb4ccc40100f9394f",
+   "bucket": "reserved"
+  },
+  {
+   "seed": "BRZY1PXZ",
+   "sha256": "06cbacef523a428384c701ee34e15c81699b85d00b8ef9324111c3c501966497",
+   "bucket": "reserved"
+  },
+  {
+   "seed": "6TTM8AZZ",
+   "sha256": "0ebc0b04c7c93b7179a5eac30dc48fd5c09cdc055ee6a129671b42cea6ae7fac",
+   "bucket": "reserved"
+  },
+  {
+   "seed": "F4AWMN15",
+   "sha256": "77d97e98c2e9c1052dfe456f917bf33e10601df06dfaa3981675f58512c97524",
+   "bucket": "train"
+  },
+  {
+   "seed": "J4838MPD",
+   "sha256": "8168e48bf821626515cc28ed0a183d9df252566f00e902948f26d0e2b44737e8",
+   "bucket": "train"
+  },
+  {
+   "seed": "WRZIFNFM",
+   "sha256": "206ae34bfc659e0e5d1dd99c0bd0986b73227da6271a37b243f3a8e21748e5f8",
+   "bucket": "train"
+  },
+  {
+   "seed": "PGL2E55L",
+   "sha256": "6e15b9c706d3a41371e4f98da6ac42274e83bbcf90ab5bb520196cffd0944ff3",
+   "bucket": "train"
+  },
+  {
+   "seed": "6S6CDJU5",
+   "sha256": "914253bbff85848ebdeb8f3a802d143ce70bf5647b5fd523e431617ea28cbda1",
+   "bucket": "train"
+  },
+  {
+   "seed": "K6DV1GQG",
+   "sha256": "ce8bf92f3a45cbe663a7f9cabad30d7ccada6a89d57a3436762399cdeb7627e4",
+   "bucket": "train"
+  },
+  {
+   "seed": "W3TM5Y94",
+   "sha256": "5cc1f03db87c8d26d4a31295d4150e9520011eb0dfc59892c0ca79bb31933d75",
+   "bucket": "train"
+  },
+  {
+   "seed": "C1A7A2XV",
+   "sha256": "44627bdb6f457502493be2510c3a552af4a9f79227ad83c502b96416537fa324",
+   "bucket": "train"
+  },
+  {
+   "seed": "T8UI628Z",
+   "sha256": "1b4ab9571c971a8fe297f4bde89419c2eb84dcde565a8c1d0ab88cde48cf429a",
+   "bucket": "train"
+  },
+  {
+   "seed": "P6LDCLKT",
+   "sha256": "3ceacc6a5710e75ccd94708a2af783e9e406cb970338b151c14843486e9dffb8",
+   "bucket": "train"
+  },
+  {
+   "seed": "Q6BDLRX1",
+   "sha256": "169097ef085bc1b32919c313262c2cd3eb9fbb08e44b877a8e6412d2c9c9a272",
+   "bucket": "train"
+  },
+  {
+   "seed": "95LP1GVH",
+   "sha256": "cfca088a12296cab866d259826af1a6598cbaf64ff083622cf259b28387cdabe",
+   "bucket": "train"
+  },
+  {
+   "seed": "ZLWXSEUC",
+   "sha256": "2f7974985ea50b6013b905653094bb0d68dbfced158f573ab163051a7f439757",
+   "bucket": "train"
+  },
+  {
+   "seed": "K6DC54S3",
+   "sha256": "834ff85a00f27496b2ac0575c322757eeebb0b9d837bb3e769951515b19df5f6",
+   "bucket": "train"
+  },
+  {
+   "seed": "2IKPCMTW",
+   "sha256": "7be61c0d9e4abd260c63f3d575b6cb53dfb7d7e8124a54ffdd0e6867006026b8",
+   "bucket": "train"
+  },
+  {
+   "seed": "TSNHD3MP",
+   "sha256": "387f1dee815cc448a4b5af7eead2351b4e7eccb3fd2661faf786d296ac8fe864",
+   "bucket": "train"
+  },
+  {
+   "seed": "RA1YAF11",
+   "sha256": "72d819aa54c0e1ed84c591381124d072cfd0dbb37d290f8859885c42f4058911",
+   "bucket": "train"
+  },
+  {
+   "seed": "K2QID259",
+   "sha256": "76e86bf3e6bdd287844d778e693572baa9b4b3a824da77ffb6290fbbb3fa4ce3",
+   "bucket": "train"
+  },
+  {
+   "seed": "LB1AD3MR",
+   "sha256": "51a2f6789b5b95f677e3d3f6c72b2fca61de5a247444654363b47a9ed6f06361",
+   "bucket": "train"
+  },
+  {
+   "seed": "76GYIHWT",
+   "sha256": "bbd7b0088f2b73f4a8146f68007e26b853c7310579fbda8531fcab515c2a26d4",
+   "bucket": "train"
+  },
+  {
+   "seed": "VLGMNA3J",
+   "sha256": "e6b205597ef8f4dbbf673ddc77d21c5e5830c6589772ea338da17bcefe16e57c",
+   "bucket": "train"
+  },
+  {
+   "seed": "1SZZ1R2H",
+   "sha256": "331294c016af55ce9f05a3517ce61f345c5e0268821230dfe93f7bad53755996",
+   "bucket": "train"
+  },
+  {
+   "seed": "FK1BR8SU",
+   "sha256": "bcfabf548f3076c9195fdbbc0fbd8e35f62a7e71914c9bac6d1f098836147fc9",
+   "bucket": "train"
+  },
+  {
+   "seed": "P5UGLBBW",
+   "sha256": "89f4641c69765dc9622bd3059ff5964b8571a38915f99d6007aef6ba93f106bc",
+   "bucket": "train"
+  },
+  {
+   "seed": "",
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "bucket": "train"
+  },
+  {
+   "seed": "a",
+   "sha256": "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+   "bucket": "train"
+  },
+  {
+   "seed": "11111111",
+   "sha256": "ee79976c9380d5e337fc1c095ece8c8f22f91f306ceeb161fa51fecede2c4ba1",
+   "bucket": "train"
+  },
+  {
+   "seed": "种子",
+   "sha256": "5e20fc223736c86a5b3a81f4587e61ae8a55a6553b091db2b3eefc132e8c7d3c",
+   "bucket": "train"
+  },
+  {
+   "seed": "Ünïcödé seed",
+   "sha256": "62cbff7fc9f333f3ada8c611b6df180c3d5ea3217e71c185beb3ee421927722b",
+   "bucket": "train"
+  }
+ ]
+}
