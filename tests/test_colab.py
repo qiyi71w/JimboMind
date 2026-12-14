@@ -515,7 +515,46 @@ def test_an_evaluation_without_its_packed_records_counts_as_not_done(tmp_path):
     assert train.evaluated(tmp_path) == set()
     (tmp_path / rf.eval_name(4)).mkdir(parents=True)
     (tmp_path / rf.eval_name(4) / train.RECORDS_PACKED).write_bytes(b"packed")
-    assert train.evaluated(tmp_path) == {4}
+    assert train.evaluated(tmp_path) == {(4, None)}
+
+
+def test_the_softlocks_on_reading_follows_the_routine_one_at_the_target_only():
+    s = rf.Schedule.from_spec({"target_updates": 8, "eval": {"every": 4, "softlocks_on_at_end": True}})
+    assert [s.evals_due(u) for u in (3, 4, 8)] == [[], [None], [None, rf.SOFTLOCKS_ON]]
+    assert rf.Schedule.from_spec({"target_updates": 8, "eval": {"every": 4}}).evals_due(8) == [None]
+
+
+def test_the_softlocks_on_reading_plays_its_own_directory_with_softlocks_disabled(tmp_path):
+    from jimbomind import train
+    routine = train.eval_command(tmp_path, {}, 8, tmp_path / "sim.whl")
+    on = train.eval_command(tmp_path, {}, 8, tmp_path / "sim.whl", rf.SOFTLOCKS_ON)
+    assert "--disable-softlocks" not in routine and "--disable-softlocks" in on
+    assert on[on.index("--out") + 1] == str(tmp_path / "evals/u00008-softlocks-on")
+    assert routine[routine.index("--out") + 1] == str(tmp_path / "evals/u00008")
+
+
+def test_a_resume_after_the_routine_target_reading_owes_only_the_softlocks_on_one(tmp_path):
+    from jimbomind import train
+    s = rf.Schedule.from_spec({"target_updates": 8, "eval": {"every": 4, "softlocks_on_at_end": True}})
+    for u in (4, 8):
+        rf.append_jsonl(tmp_path / rf.CHECKPOINTS, {"update": u, "next_seed": u})
+        (tmp_path / rf.eval_name(u)).mkdir(parents=True)
+        (tmp_path / rf.eval_name(u) / train.RECORDS_PACKED).write_bytes(b"packed")
+        rf.append_jsonl(tmp_path / rf.EVALS, {"update": u, "variant": None, "dir": rf.eval_name(u)})
+    assert train.pending_evals(tmp_path, s, 8) == [(8, rf.SOFTLOCKS_ON)]
+
+
+def test_the_curve_keeps_the_routine_reading_and_the_start_pool_columns(tmp_path):
+    (tmp_path / rf.PROGRESS).write_text("update,steps,time,segment\n1,10,1001.0,0\n2,20,1002.0,0\n")
+    (tmp_path / rf.LOG).write_text("update,steps,win,win_unweighted,start_win,start_share\n"
+                                   "1,10,0.01,0.02,0.3,0.2\n2,20,0.03,0.04,0.5,0.25\n")
+    rf.append_jsonl(tmp_path / rf.SEGMENTS, {"event": "start", "segment": 0, "time": 1000.0, "update": 0,
+                                            "next_seed": 0})
+    rf.append_jsonl(tmp_path / rf.EVALS, {"update": 2, "variant": None, "all_deck_win_rate": {"value": 0.25}})
+    rf.append_jsonl(tmp_path / rf.EVALS, {"update": 2, "variant": rf.SOFTLOCKS_ON,
+                                         "all_deck_win_rate": {"value": 0.27}})
+    last = rf.learning_curve(tmp_path)[-1]
+    assert (last["dev_panel_win"], last["train_start_win"], last["train_start_share"]) == (0.25, 0.5, 0.25)
 
 
 def test_a_stop_during_the_in_session_evaluation_ends_it(tmp_path, monkeypatch):

@@ -1088,6 +1088,7 @@ def probe_summary(mirror: Path, warmup: int) -> dict:
         out["torch_reserved_peak_gib"] = round(max(m["reserved_peak"] for m in mems) / 2**30, 3)
     evals = rf.read_jsonl(mirror / rf.EVALS)
     if evals:
-        out["evals"] = [{k: e.get(k) for k in ("update", "seconds", "games", "mean_actions", "all_deck_win_rate")}
+        out["evals"] = [{k: e.get(k) for k in ("update", "variant", "seconds", "games", "mean_actions",
+                                                 "all_deck_win_rate")}
                         for e in evals]
     return out

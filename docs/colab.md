@@ -52,12 +52,14 @@ python -m jimbomind.train --spec run.json --runs <目录> --agent-dir <分叉>/a
 | `declared_updates` | 无 | 运行配置中声明要保留的参数点，例如 `[8800, 8900, 9000]` |
 | `eval.every`、`eval.at_end` | 1000、是 | 在这些更新和终点做开发面板评测，两者重合时只做一次；要评测的更新没有别的保存原因时也存一个检查点 |
 | `eval.per_deck`、`eval.batch` | 全面板、256 | 评测用的分层子集和批大小 |
+| `eval.softlocks_on_at_end` | 否 | 终点的例行评测之后，用同一检查点打开 `disable_softlocks` 再测一遍（首段放行用的对照读数） |
 
 - 检查点即训练器的 `ckpt.pt`：模型、优化器、算法状态（学习率与 KL 调节）、计数器、环境的下一个开局种子（`next_seed`）、课程与完成表。每次保存另硬链接一份到 `ckpts/ckpt_uNNNNN.pt`，并在 `checkpoints.jsonl` 记下更新数、步数、`next_seed`、SHA-256、保存原因和日志偏移（当时 `log.csv` 的行数与字节数）。
 - 训练器自带的贪心评测、留存副本和 W&B 都关掉；学习率与起始池退火仍按配置的完整排程（基线为 20,000 次更新）计算，驱动到目标更新数就停。
 - 续训：同一条命令重跑即从 `ckpt.pt` 续训，训练器丢掉 `log.csv` 中检查点之后的行。每次启动在 `segments.jsonl` 记一条起点（更新数、`next_seed`、日志行数、GPU、torch），正常停下时记一条终点（原因、显存峰值）；`progress.csv` 记每次更新的时刻。
 - 停下：运行目录里出现 `STOP` 文件，或进程收到 SIGTERM，驱动在当前这次更新后保存并以退出码 143 结束；正在做的开发面板评测也停掉，下次启动补完。到达目标退出码为 0。
 - 开发面板评测：保存后以子进程调用 `jimbomind eval`（纯模型贪心，[评测](evaluation.md)），写在 `evals/uNNNNN/`。完成后逐局记录用 zstd 打包成 `records.jsonl.zst`（读回核对后删掉原文件），读数和耗时记入 `evals.jsonl`。续训时先补做已保存检查点上还没完成的评测（`evals.jsonl` 没有记录，或打包文件不在），只补缺失的局。
+- 打开 `disable_softlocks` 的对照读数写在 `evals/uNNNNN-softlocks-on/`，`evals.jsonl` 中这一行的 `variant` 为 `softlocks-on`、`disable_softlocks` 为真；它不是标准读数，不进学习曲线。
 
 ## 控制端
 
@@ -99,7 +101,9 @@ python3 -m jimbomind.colab status|stop|resume|ledger --config <控制端配置>
 
 ### 学习曲线
 
-每次同步后控制端从镜像生成 `curve.csv`，并传到 Drive 的 `reports/<运行名>/`：横轴为环境步数，另列更新数、训练 GPU 小时（驱动各段运行时间之和，含丢失会话里白跑的部分）、墙钟小时（自第一次启动起）、训练胜率（抽样，含起始池），以及做过开发面板评测处的全牌组读数和区间。丢失会话在最后一个检查点之后跑的那段更新，续训时被丢掉，不进曲线。
+每次同步后控制端从镜像生成 `curve.csv`，并传到 Drive 的 `reports/<运行名>/`：横轴为环境步数，另列更新数、训练 GPU 小时（驱动各段运行时间之和，含丢失会话里白跑的部分）、墙钟小时（自第一次启动起）、训练胜率，以及做过开发面板例行评测处的全牌组读数和区间。丢失会话在最后一个检查点之后跑的那段更新，续训时被丢掉，不进曲线。
+
+训练胜率取自 AnteZero 的 `log.csv`，都是抽样动作下的胜率：`train_win` 为最近 2,000 局新开局（不含起始池局，按训练的牌组权重）；`train_win_unweighted` 为每副牌组最近 500 局新开局等权；`train_start_win` 与 `train_start_share` 为最近 2,000 局已结束对局中起始池局的胜率和占比。含起始池的合计胜率约为 `train_start_share × train_start_win + (1 − train_start_share) × train_win`。
 
 ## 服务器上要准备的
 

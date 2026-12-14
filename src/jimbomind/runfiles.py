@@ -13,7 +13,8 @@ holds:
 - `segments.jsonl`: one `start` line each time the driver starts (resumed update, next seed, log rows, GPU, torch)
   and one `end` line when it stops normally (update reached, why, peak GPU memory).
 - `progress.csv`: update, steps, unix time and segment of every update, for the learning curve's time axes.
-- `evals.jsonl`: one line per finished development-panel evaluation (`evals/uNNNNN/`), with its timing and reading.
+- `evals.jsonl`: one line per finished development-panel evaluation (`evals/uNNNNN/`), with its timing and reading;
+  a variant of the routine evaluation (`variant`, e.g. `softlocks-on`) has its own directory `evals/uNNNNN-<variant>/`.
 
 Appended lines are synced as they are written; a reader skips a last line an interrupted write left unfinished.
 """
@@ -39,6 +40,9 @@ KEEP_LATEST = 3
 # Exit code of a driver that stopped on request (AnteZero's trainer uses the same) with a checkpoint written.
 EXIT_STOPPED = 143
 
+# The development panel at the target played again with `disable_softlocks` on (the routine reading keeps it off).
+SOFTLOCKS_ON = "softlocks-on"
+
 # Why a checkpoint was saved.
 ROLLING, MILESTONE, DECLARED, FINAL, STOPPED = "rolling", "milestone", "declared", "final", "stopped"
 KEPT_KINDS = (MILESTONE, DECLARED, FINAL)
@@ -51,8 +55,8 @@ def kept_name(update: int) -> str:
     return f"{KEPT_DIR}/ckpt_u{update:05d}.pt"
 
 
-def eval_name(update: int) -> str:
-    return f"{EVAL_DIR}/u{update:05d}"
+def eval_name(update: int, variant: str | None = None) -> str:
+    return f"{EVAL_DIR}/u{update:05d}" + (f"-{variant}" if variant else "")
 
 
 def sha256_file(path) -> str:
@@ -112,13 +116,15 @@ class Schedule:
     A checkpoint is saved when `checkpoint_minutes` of wall time have passed since the last save (rolling), at every
     multiple of `milestone_every` updates, at each declared update, at the target (final) and when the run is told to
     stop. The evaluation runs after the checkpoints at every multiple of `eval_every` and at the target; once when
-    both fall on the same update."""
+    both fall on the same update. With `softlocks_on_at_end` the target's checkpoint is also played with
+    `disable_softlocks` on, after its routine evaluation."""
     target_updates: int
     checkpoint_minutes: float = 30.0
     milestone_every: int = 1000
     declared: tuple = ()
     eval_every: int = 1000
     eval_at_end: bool = True
+    softlocks_on_at_end: bool = False
 
     @classmethod
     def from_spec(cls, spec: dict) -> "Schedule":
@@ -127,7 +133,8 @@ class Schedule:
                    checkpoint_minutes=float(spec.get("checkpoint_minutes", 30.0)),
                    milestone_every=int(spec.get("milestone_every", 1000)),
                    declared=tuple(sorted(int(u) for u in spec.get("declared_updates", ()))),
-                   eval_every=int(ev.get("every", 1000)), eval_at_end=bool(ev.get("at_end", True)))
+                   eval_every=int(ev.get("every", 1000)), eval_at_end=bool(ev.get("at_end", True)),
+                   softlocks_on_at_end=bool(ev.get("softlocks_on_at_end", False)))
 
     def kinds(self, update: int, minutes_since_save: float, stopping: bool = False) -> list:
         out = []
@@ -148,6 +155,14 @@ class Schedule:
             return False
         return bool(self.eval_every and update % self.eval_every == 0) or (self.eval_at_end
                                                                            and update == self.target_updates)
+
+    def evals_due(self, update: int) -> list:
+        """The evaluations of the checkpoint of `update`, in the order they run: the routine one (variant None) and,
+        at the target with `softlocks_on_at_end`, the `SOFTLOCKS_ON` one."""
+        out = [None] if self.eval_due(update) else []
+        if self.softlocks_on_at_end and update == self.target_updates:
+            out.append(SOFTLOCKS_ON)
+        return out
 
 
 def latest_by_update(entries) -> dict:
@@ -262,7 +277,10 @@ def progress_rows(run_dir) -> list:
 def learning_curve(run_dir) -> list:
     """The learning curve: per update, the environment steps (the x axis), training GPU hours and wall-clock hours
     (time spent by the driver, counting work that a lost session threw away, and time since the first start), the
-    training win rate of the sampled games and, where the development panel was played, its all-deck reading."""
+    training win rates as AnteZero logs them (`win`: the last 2,000 new runs as sampled, start-pool games left out;
+    `win_unweighted`: every deck's last 500 new runs alike; `start_win` and `start_share`: the start-pool games among
+    the last 2,000 finished games and their share) and, where the development panel was played, its routine
+    all-deck reading."""
     run_dir = Path(run_dir)
     try:
         logs = {int(float(r["update"])): r for r in log_rows((run_dir / LOG).read_text(encoding="utf-8"))}
@@ -274,7 +292,7 @@ def learning_curve(run_dir) -> list:
     last_seen = {}
     for r in _all_progress(run_dir):
         last_seen[r["segment"]] = max(last_seen.get(r["segment"], 0.0), r["time"])
-    evals = {int(e["update"]): e for e in read_jsonl(run_dir / EVALS)}
+    evals = {int(e["update"]): e for e in read_jsonl(run_dir / EVALS) if not e.get("variant")}
     t0 = min(starts.values()) if starts else None
     out = []
     for p in prog:
@@ -287,6 +305,8 @@ def learning_curve(run_dir) -> list:
         out.append({"update": p["update"], "steps": p["steps"], "gpu_hours": round(gpu / 3600, 4),
                     "wall_hours": round((p["time"] - t0) / 3600, 4) if t0 is not None else None,
                     "train_win": _float(log.get("win")), "train_win_unweighted": _float(log.get("win_unweighted")),
+                    "train_start_win": _float(log.get("start_win")),
+                    "train_start_share": _float(log.get("start_share")),
                     "dev_panel_win": rate.get("value"), "dev_panel_ci95": rate.get("ci95")})
     return out
 
@@ -307,8 +327,8 @@ def _float(v):
 
 
 def write_curve_csv(rows, path):
-    cols = ["update", "steps", "gpu_hours", "wall_hours", "train_win", "train_win_unweighted", "dev_panel_win",
-            "dev_panel_ci95"]
+    cols = ["update", "steps", "gpu_hours", "wall_hours", "train_win", "train_win_unweighted", "train_start_win",
+            "train_start_share", "dev_panel_win", "dev_panel_ci95"]
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(cols)

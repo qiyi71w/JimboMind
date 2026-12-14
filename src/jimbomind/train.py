@@ -8,10 +8,11 @@ The specification (JSON) names the run, AnteZero's config file (relative to --ag
 key=value overrides, the target update, and the schedule (`runfiles.Schedule`): a checkpoint every
 `checkpoint_minutes` of wall time, at every `milestone_every` updates, at the declared updates and at the target; the
 development-panel evaluation (`jimbomind eval`, pure-model greedy) after the checkpoint of every `eval.every` updates
-and of the target. The run lives in <runs>/<run>; rerunning the same command resumes it from ckpt.pt (model,
-optimizer, the learning-rate and KL controller state, counters, the envs' next game seed, curriculum and completion
-tables), and AnteZero's logger drops log.csv rows past the checkpoint. A pending evaluation of a saved checkpoint
-runs first on a resume, playing only the openings without a record.
+and of the target, and with `eval.softlocks_on_at_end` once more at the target with `disable_softlocks` on. The run
+lives in <runs>/<run>; rerunning the same command resumes it from ckpt.pt (model, optimizer, the learning-rate and KL
+controller state, counters, the envs' next game seed, curriculum and completion tables), and AnteZero's logger drops
+log.csv rows past the checkpoint. A pending evaluation of a saved checkpoint runs first on a resume, playing only the
+openings without a record.
 
 A STOP file in the run directory, or SIGTERM, ends the run after the current update with a checkpoint (exit 143); an
 evaluation under way is stopped too (the next start finishes it). The target reached exits 0. The trainer's own greedy
@@ -66,29 +67,43 @@ def pack_records(out: Path) -> str:
 
 
 def evaluated(run_dir: Path) -> set:
-    """The updates whose evaluation is done: on record in evals.jsonl, with its packed records present."""
-    return {int(e["update"]) for e in rf.read_jsonl(run_dir / rf.EVALS)
+    """The (update, variant) evaluations that are done: on record in evals.jsonl, with their packed records present."""
+    return {(int(e["update"]), e.get("variant")) for e in rf.read_jsonl(run_dir / rf.EVALS)
             if (run_dir / e["dir"] / e.get("records", RECORDS_PACKED)).exists()}
 
 
-def eval_command(run_dir: Path, spec: dict, update: int, wheel: Path) -> list:
+def pending_evals(run_dir: Path, sched: rf.Schedule, update: int) -> list:
+    """The (update, variant) evaluations of the saved checkpoints up to `update` that are due and not done yet, in
+    the order they run."""
+    done = evaluated(run_dir)
+    return [(u, v) for u in rf.latest_by_update(rf.read_jsonl(run_dir / rf.CHECKPOINTS)) if u <= update
+            for v in sched.evals_due(u) if (u, v) not in done]
+
+
+def eval_command(run_dir: Path, spec: dict, update: int, wheel: Path, variant: str | None = None) -> list:
     ev = spec.get("eval") or {}
     cmd = [sys.executable, "-m", "jimbomind.cli", "eval", "--checkpoint", str(run_dir / rf.kept_name(update)),
-           "--sim-wheel", str(wheel), "--out", str(run_dir / rf.eval_name(update)),
+           "--sim-wheel", str(wheel), "--out", str(run_dir / rf.eval_name(update, variant)),
            "--batch", str(int(ev.get("batch", 256)))]
     if ev.get("per_deck"):
         cmd += ["--per-deck", str(int(ev["per_deck"]))]
+    if variant == rf.SOFTLOCKS_ON:
+        cmd.append("--disable-softlocks")
+    elif variant is not None:
+        raise ValueError(f"unknown evaluation variant {variant!r}")
     return cmd
 
 
-def run_eval(run_dir: Path, spec: dict, update: int, wheel: Path, log=print, should_stop=lambda: False):
+def run_eval(run_dir: Path, spec: dict, update: int, wheel: Path, variant: str | None = None, log=print,
+             should_stop=lambda: False):
     """Plays the development panel (or its per-deck prefix) with the kept checkpoint of `update`: `jimbomind eval`
     in a subprocess, which resumes a directory left unfinished. Packs the records and appends the reading to
     evals.jsonl. None when `should_stop` turns true first: the evaluation is stopped, to be resumed later."""
-    out = run_dir / rf.eval_name(update)
-    log(f"development-panel evaluation of update {update}: {out}", flush=True)
+    name = rf.eval_name(update, variant)
+    out = run_dir / name
+    log(f"development-panel evaluation of update {update}{f' ({variant})' if variant else ''}: {out}", flush=True)
     t0 = time.time()
-    proc = subprocess.Popen(eval_command(run_dir, spec, update, wheel), start_new_session=True)
+    proc = subprocess.Popen(eval_command(run_dir, spec, update, wheel, variant), start_new_session=True)
     while proc.poll() is None:
         if should_stop():
             log(f"stopping the evaluation of update {update}", flush=True)
@@ -104,11 +119,12 @@ def run_eval(run_dir: Path, spec: dict, update: int, wheel: Path, log=print, sho
         raise SystemExit(f"the evaluation of update {update} failed")
     t1 = time.time()
     rep = json.loads((out / "report.json").read_text())
-    line = {"update": update, "dir": rf.eval_name(update), "started": t0, "finished": t1,
+    line = {"update": update, "variant": variant, "dir": name, "started": t0, "finished": t1,
             "seconds": round(t1 - t0, 3), "games": rep["records"], "complete": rep["complete"],
             "all_deck_win_rate": rep["all_deck_win_rate"], "mean_actions": rep["mean_actions"],
             "max_actions": rep["max_actions"], "action_limit_exceeded": rep["action_limit_exceeded"],
-            "gpu": rep["gpu"], "records": RECORDS_PACKED, "records_sha256": pack_records(out)}
+            "disable_softlocks": rep["eval_settings"]["disable_softlocks"], "gpu": rep["gpu"],
+            "records": RECORDS_PACKED, "records_sha256": pack_records(out)}
     rf.append_jsonl(run_dir / rf.EVALS, line)
     (out / RECORDS_RAW).unlink()
     return line
@@ -206,15 +222,12 @@ def main(argv=None):
           f"target {sched.target_updates}", flush=True)
 
     reason = "target"
-    done = evaluated(run_dir)
-    for c in rf.latest_by_update(rf.read_jsonl(run_dir / rf.CHECKPOINTS)).values():
-        u = int(c["update"])
-        if u <= state.update and sched.eval_due(u) and u not in done:
-            line = run_eval(run_dir, spec, u, wheel, should_stop=run.should_stop)
-            if line is None:
-                reason = "stopped"
-                break
-            log.last_time += line["seconds"]
+    for u, v in pending_evals(run_dir, sched, state.update):
+        line = run_eval(run_dir, spec, u, wheel, v, should_stop=run.should_stop)
+        if line is None:
+            reason = "stopped"
+            break
+        log.last_time += line["seconds"]
     progress = run_dir / rf.PROGRESS
     if not progress.exists():
         progress.write_text("update,steps,time,segment\n")
@@ -240,8 +253,8 @@ def main(argv=None):
         if stopping:
             reason = "stopped"
             break
-        if sched.eval_due(state.update):
-            line = run_eval(run_dir, spec, state.update, wheel, should_stop=run.should_stop)
+        for variant in sched.evals_due(state.update):
+            line = run_eval(run_dir, spec, state.update, wheel, variant, should_stop=run.should_stop)
             if line is None:
                 reason = "stopped"
                 break
