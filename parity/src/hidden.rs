@@ -101,8 +101,9 @@ fn obs_group(i: usize) -> String {
 	"?".into()
 }
 
-/// A wrapper at `game`, under the evaluation settings.
-/// A wrapper at `game`, under the evaluation settings (with `hide_face_down` as given).
+/// A wrapper at `game`, under the evaluation settings (with `hide_face_down` as given). It starts a new episode,
+/// so it has not reordered the jokers yet: where the episode being played has, its reorder action is simply
+/// refused, and the fresh wrapper instead offers or masks it by the game, a reading that resamples can change.
 fn wrapper_at(game: &Game, back: Back, reorder_mask: bool, hide_face_down: bool) -> BalEnv {
 	let mut cfg = eval_config(back, reorder_mask, i32::MAX, false);
 	cfg.hide_face_down = hide_face_down;

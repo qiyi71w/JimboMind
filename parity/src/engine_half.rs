@@ -26,6 +26,8 @@ pub fn play(v: &mut Vanilla, pg: &PlannedGame, opts: &Opts) -> Played {
 	let result: Result<&str, Stop> = (|| {
 		loop {
 			if duo.sim_judge.won {
+				// The winning round's evaluation is a decision point too; the game stops there.
+				duo.vanilla_legal()?;
 				return Ok("won");
 			}
 			if duo.over() {
@@ -45,10 +47,7 @@ pub fn play(v: &mut Vanilla, pg: &PlannedGame, opts: &Opts) -> Played {
 	rec.insert("commands".into(), json!(duo.commands));
 	rec.insert("max_ante".into(), json!(duo.max_ante));
 	rec.insert("judges".into(), duo.judges_json());
-	rec.insert(
-		"timeline".into(),
-		json!({"timed": duo.timed, "frame_offsets": duo.frame_offsets}),
-	);
+	rec.insert("timeline".into(), duo.timeline_json());
 	rec.insert("legal".into(), duo.legal.to_json());
 	let (end, stop) = match result {
 		Ok(end) => (end, None),

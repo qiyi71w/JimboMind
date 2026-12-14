@@ -3,8 +3,8 @@
 //! and the wrapper diagnostics, on admission parity (vanilla reference) or on an evaluation run (engine proxy).
 //!
 //! ```text
-//! jimbomind-parity admission --out DIR [--per-deck 100] [--workers 8] [--max-steps 3000] [--inject-rate 0.15]
-//!                            [--resamples 2] [--wheel PATH] [--only ID ...]
+//! jimbomind-parity admission --out DIR --wheel PATH [--per-deck 100] [--workers 8] [--max-steps 3000]
+//!                            [--inject-rate 0.15] [--resamples 2] [--only ID ...]
 //! jimbomind-parity report --out DIR
 //! jimbomind-parity diagnose --run RUN_DIR [--json]
 //! jimbomind-parity version
@@ -25,10 +25,10 @@ mod vanilla;
 mod wrapper;
 mod wrapper_half;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -45,7 +45,8 @@ use crate::vanilla::Vanilla;
 pub const FORK_REPO: &str = "https://github.com/qiyi71w/antezero";
 pub const FORK_COMMIT: &str = "1edc58493f11042a91d7c40895706ead19cd5bc6";
 
-/// A game that ends in an environment fault is replayed from the start at most twice.
+/// A game that ends in an environment fault, or crashes its worker process, is replayed from the start at most
+/// twice.
 const MAX_ATTEMPTS: usize = 3;
 
 /// The settings of an admission run.
@@ -212,6 +213,7 @@ fn run_game(vanilla: &mut Option<Vanilla>, pg: &PlannedGame, opts: &Opts, out: &
 			}),
 		);
 		let (outcome, divergence) = match &played.stop {
+			None if rec.get("end").and_then(Value::as_str) == Some("step_limit") => ("truncated", Value::Null),
 			None => ("completed", Value::Null),
 			Some(Stop::Diverged { kind, detail }) => {
 				let path = history_path(out, &pg.id);
@@ -349,7 +351,7 @@ fn cmd_admission(a: &Args) -> Result<ExitCode, Box<dyn Error>> {
 		inject_rate: a.parsed("--inject-rate", 0.15)?,
 		resamples: a.parsed("--resamples", 2)?,
 	};
-	let per_deck: usize = a.parsed("--per-deck", 100)?;
+	let per_deck: usize = a.parsed("--per-deck", plan::ADMISSION_PER_DECK)?;
 	if per_deck == 0 || !per_deck.is_multiple_of(2) {
 		return Err(format!("--per-deck must be a positive even number, got {per_deck}").into());
 	}
@@ -357,16 +359,33 @@ fn cmd_admission(a: &Args) -> Result<ExitCode, Box<dyn Error>> {
 	if workers == 0 {
 		return Err("--workers must be at least 1".into());
 	}
+	let wheel = a
+		.value("--wheel")
+		.map(PathBuf::from)
+		.ok_or("--wheel PATH (the simulator wheel under test) is required")?;
+	let current = identity(Some(&wheel))?;
 	let meta_path = out.join("meta.json");
 	let meta = if meta_path.exists() {
 		let meta = read_meta(&out)?;
 		if meta["per_deck"] != json!(per_deck) || meta["settings"] != opts.to_json() {
 			return Err(format!("{} was started with other settings: {meta}", out.display()).into());
 		}
+		for (part, then, now) in [
+			("simulator", &meta["simulator"], &current["simulator"]),
+			("vanilla game", &meta["vanilla"], &current["vanilla"]),
+			(
+				"tool commit",
+				&meta["tool"]["jimbomind_commit"],
+				&current["tool"]["jimbomind_commit"],
+			),
+		] {
+			if then != now {
+				return Err(format!("{} was started on another {part}: {then} (now {now})", out.display()).into());
+			}
+		}
 		meta
 	} else {
-		let wheel = a.value("--wheel").map(PathBuf::from);
-		let mut meta = identity(wheel.as_deref())?;
+		let mut meta = current;
 		meta["plan"] = Value::from(PLAN_VERSION);
 		meta["per_deck"] = json!(per_deck);
 		meta["settings"] = opts.to_json();
@@ -374,67 +393,161 @@ fn cmd_admission(a: &Args) -> Result<ExitCode, Box<dyn Error>> {
 		meta
 	};
 	let games = planned(&meta)?;
-	let done: BTreeSet<String> = read_records(&out)?
-		.iter()
-		.filter_map(|r| r["id"].as_str().map(String::from))
-		.collect();
 	let only = a.values("--only");
-	let pending: Vec<&PlannedGame> = games
-		.iter()
-		.filter(|g| !done.contains(&g.id) && (only.is_empty() || only.contains(&g.id.as_str())))
-		.collect();
-	println!(
-		"{} planned, {} recorded, {} to play with {workers} workers",
-		games.len(),
-		done.len(),
-		pending.len()
-	);
 	let exe = std::env::current_exe()?;
-	let mut children = Vec::new();
-	for k in 0..workers.min(pending.len()) {
-		let ids: Vec<&str> = pending.iter().skip(k).step_by(workers).map(|g| g.id.as_str()).collect();
-		let assign = out.join(format!("assign-{k}.txt"));
-		fs::write(&assign, ids.join("\n") + "\n")?;
-		let child = Command::new(&exe)
-			.args(["worker", "--out"])
-			.arg(&out)
-			.args(["--shard", &k.to_string()])
-			.spawn()?;
-		children.push((k, child));
-	}
-	let mut failed = 0;
-	for (k, mut c) in children {
-		let status = c.wait()?;
-		if !status.success() {
-			eprintln!("worker {k} exited with {status}");
-			failed += 1;
+	loop {
+		give_up_crashed(&out, &games)?;
+		let done: BTreeSet<String> = read_records(&out)?
+			.iter()
+			.filter_map(|r| r["id"].as_str().map(String::from))
+			.collect();
+		let pending: Vec<&PlannedGame> = games
+			.iter()
+			.filter(|g| !done.contains(&g.id) && (only.is_empty() || only.contains(&g.id.as_str())))
+			.collect();
+		println!(
+			"{} planned, {} recorded, {} to play with {workers} workers",
+			games.len(),
+			done.len(),
+			pending.len()
+		);
+		if pending.is_empty() {
+			break;
+		}
+		let mut children = Vec::new();
+		for k in 0..workers.min(pending.len()) {
+			let ids: Vec<&str> = pending.iter().skip(k).step_by(workers).map(|g| g.id.as_str()).collect();
+			fs::write(out.join(format!("assign-{k}.txt")), ids.join("\n") + "\n")?;
+			fs::write(out.join(format!("started-{k}.txt")), "")?;
+			let child = Command::new(&exe)
+				.args(["worker", "--out"])
+				.arg(&out)
+				.args(["--shard", &k.to_string()])
+				.spawn()?;
+			children.push((k, child));
+		}
+		let mut crashed = false;
+		for (k, mut c) in children {
+			let status = c.wait()?;
+			if !status.success() {
+				eprintln!("worker {k} exited with {status}");
+				record_crash(&out, k, &status.to_string())?;
+				crashed = true;
+			}
+		}
+		if !crashed {
+			break;
 		}
 	}
 	let ok = write_report(&out, &games)?;
-	Ok(if failed == 0 && ok {
-		ExitCode::SUCCESS
-	} else {
-		ExitCode::FAILURE
-	})
+	Ok(if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+/// The worker crashes so far: each crashed game's id with the exit statuses (`crashes.jsonl`).
+fn read_crashes(out: &Path) -> Result<BTreeMap<String, Vec<String>>, String> {
+	let mut crashes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+	let Ok(text) = fs::read_to_string(out.join("crashes.jsonl")) else {
+		return Ok(crashes);
+	};
+	for line in text.lines().filter(|l| !l.is_empty()) {
+		let c: Value = serde_json::from_str(line).map_err(|e| format!("crashes.jsonl: {e}"))?;
+		let id = c["id"].as_str().ok_or("crashes.jsonl: a crash without an id")?;
+		crashes
+			.entry(id.to_string())
+			.or_default()
+			.push(c["status"].as_str().unwrap_or("?").to_string());
+	}
+	Ok(crashes)
+}
+
+/// Records that worker `shard` crashed (exit `status`) in the game it started last without recording it.
+fn record_crash(out: &Path, shard: usize, status: &str) -> Result<(), Box<dyn Error>> {
+	let done: BTreeSet<String> = read_records(out)?
+		.iter()
+		.filter_map(|r| r["id"].as_str().map(String::from))
+		.collect();
+	let started = fs::read_to_string(out.join(format!("started-{shard}.txt")))?;
+	let id = started
+		.lines()
+		.rfind(|id| !id.is_empty() && !done.contains(*id))
+		.ok_or_else(|| format!("worker {shard} exited with {status} outside a game"))?;
+	let mut f = OpenOptions::new()
+		.create(true)
+		.append(true)
+		.open(out.join("crashes.jsonl"))?;
+	writeln!(f, "{}", json!({"id": id, "status": status}))?;
+	f.sync_data()?;
+	Ok(())
+}
+
+/// Records each game that crashed its worker [`MAX_ATTEMPTS`] times as an environment fault.
+fn give_up_crashed(out: &Path, games: &[PlannedGame]) -> Result<(), Box<dyn Error>> {
+	let done: BTreeSet<String> = read_records(out)?
+		.iter()
+		.filter_map(|r| r["id"].as_str().map(String::from))
+		.collect();
+	for (id, statuses) in read_crashes(out)? {
+		if statuses.len() < MAX_ATTEMPTS || done.contains(&id) {
+			continue;
+		}
+		let pg = games
+			.iter()
+			.find(|g| g.id == id)
+			.ok_or_else(|| format!("{id} is not planned"))?;
+		let faults: Vec<Value> = statuses
+			.iter()
+			.enumerate()
+			.map(|(i, s)| json!({"attempt": i + 1, "kind": "worker_crash", "detail": s}))
+			.collect();
+		let mut rec = Map::new();
+		rec.insert("outcome".into(), Value::from("env_fault"));
+		rec.insert("end".into(), Value::from("fault"));
+		rec.insert("attempts".into(), json!(statuses.len()));
+		rec.insert("faults".into(), Value::Array(faults));
+		let mut f = open_records(&out.join("games-crashed.jsonl"))?;
+		writeln!(f, "{}", serde_json::to_string(&base_record(pg, rec))?)?;
+		f.sync_data()?;
+	}
+	Ok(())
+}
+
+/// Opens a records file for appending, first ending a line an interrupted append left unfinished.
+fn open_records(path: &Path) -> io::Result<File> {
+	let mut f = OpenOptions::new().create(true).read(true).append(true).open(path)?;
+	if f.metadata()?.len() > 0 {
+		f.seek(SeekFrom::End(-1))?;
+		let mut last = [0u8];
+		f.read_exact(&mut last)?;
+		if last[0] != b'\n' {
+			f.write_all(b"\n")?;
+		}
+	}
+	Ok(f)
 }
 
 fn cmd_worker(a: &Args) -> Result<ExitCode, Box<dyn Error>> {
 	let out = a.out()?;
 	let shard: usize = a.parsed("--shard", 0)?;
 	let meta = read_meta(&out)?;
+	let commit = &meta["simulator"]["commit"];
+	if *commit != FORK_COMMIT {
+		return Err(format!("the run is of simulator {commit}, this build of {FORK_COMMIT}").into());
+	}
 	let opts = Opts::from_json(&meta["settings"])?;
 	let games = planned(&meta)?;
 	let ids = fs::read_to_string(out.join(format!("assign-{shard}.txt")))?;
-	let mut file = OpenOptions::new()
-		.create(true)
+	let mut file = open_records(&out.join(format!("games-{shard}.jsonl")))?;
+	let mut started = OpenOptions::new()
 		.append(true)
-		.open(out.join(format!("games-{shard}.jsonl")))?;
+		.open(out.join(format!("started-{shard}.txt")))?;
 	let mut vanilla = None;
 	for id in ids.lines().filter(|l| !l.is_empty()) {
 		let pg = games
 			.iter()
 			.find(|g| g.id == id)
 			.ok_or_else(|| format!("{id} is not planned"))?;
+		writeln!(started, "{id}")?;
+		started.sync_data()?;
 		let rec = run_game(&mut vanilla, pg, &opts, &out);
 		writeln!(file, "{}", serde_json::to_string(&rec)?)?;
 		file.sync_data()?;
@@ -452,30 +565,18 @@ fn cmd_worker(a: &Args) -> Result<ExitCode, Box<dyn Error>> {
 
 /// Writes report.json and report.txt; returns whether every check passed.
 fn write_report(out: &Path, games: &[PlannedGame]) -> Result<bool, Box<dyn Error>> {
+	let meta = read_meta(out)?;
 	let records = read_records(out)?;
 	let faults: Vec<Value> = records
 		.iter()
 		.flat_map(|r| r["faults"].as_array().cloned().unwrap_or_default())
 		.collect();
-	let rep = report::admission(&records, games.len(), &faults);
+	let rep = report::admission(&records, games, &meta, &faults);
 	fs::write(out.join("report.json"), serde_json::to_string_pretty(&rep)? + "\n")?;
 	let text = report::render_admission(&rep);
 	fs::write(out.join("report.txt"), &text)?;
 	print!("{text}");
-	let c = &rep["checks"];
-	let zero = |k: &str| c[k].as_u64() == Some(0);
-	Ok(c["all_planned_games_recorded"] == true
-		&& [
-			"diverged_games",
-			"env_fault_games",
-			"legal_set_mismatches",
-			"judge_disagreements",
-			"wrapper_offers_outside_vanilla",
-			"wrapper_mapping_mismatches",
-			"hidden_information_diffs",
-		]
-		.iter()
-		.all(|k| zero(k)))
+	Ok(rep["passed"] == true)
 }
 
 fn cmd_report(a: &Args) -> Result<ExitCode, Box<dyn Error>> {
@@ -496,10 +597,10 @@ fn cmd_diagnose(a: &Args) -> Result<ExitCode, Box<dyn Error>> {
 	} else {
 		let mut text = String::new();
 		text.push_str(&format!(
-			"{}\n{} games replayed, {} not naturally ended skipped, {} replay failures\n",
+			"{}\n{} games replayed (records by ending {}), {} replay failures\n",
 			proxy::PROXY_NOTE,
 			rep["games"],
-			rep["skipped_not_natural"],
+			rep["records_by_ending"],
 			rep["replay_failures"].as_array().map_or(0, Vec::len)
 		));
 		report::render_diag(&rep["diagnostics"], &mut text);
@@ -519,8 +620,8 @@ fn cmd_version(a: &Args) -> Result<ExitCode, Box<dyn Error>> {
 	Ok(ExitCode::SUCCESS)
 }
 
-const USAGE: &str = "usage: jimbomind-parity admission --out DIR [--per-deck 100] [--workers 8] [--max-steps 3000] \
-	[--inject-rate 0.15] [--resamples 2] [--wheel PATH] [--only ID ...]
+const USAGE: &str = "usage: jimbomind-parity admission --out DIR --wheel PATH [--per-deck 100] [--workers 8] \
+	[--max-steps 3000] [--inject-rate 0.15] [--resamples 2] [--only ID ...]
        jimbomind-parity report --out DIR
        jimbomind-parity diagnose --run RUN_DIR [--json]
        jimbomind-parity version [--wheel PATH]";

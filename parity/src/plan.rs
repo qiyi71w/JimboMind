@@ -15,6 +15,9 @@ use sim::data::Back;
 /// Version of the plan's derivation: the labels, seeds and policy seeds below.
 pub const PLAN_VERSION: &str = "admission-v1";
 
+/// Games per deck of an admission run (half in each half); smaller runs are smoke runs and never admit a version.
+pub const ADMISSION_PER_DECK: usize = 100;
+
 /// The 15 decks, in the development panel's order.
 pub const DECKS: [&str; 15] = [
 	"b_red",

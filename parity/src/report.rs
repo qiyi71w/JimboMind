@@ -1,12 +1,12 @@
 //! Reports: the admission parity report over a run directory's game records, and the wrapper diagnostics summary
 //! shared with the development-panel proxy.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use serde_json::{Value, json};
 
-use crate::plan::DECKS;
+use crate::plan::{ADMISSION_PER_DECK, DECKS, PLAN_VERSION, PlannedGame};
 
 fn n(v: &Value) -> usize {
 	v.as_u64().map_or(0, |x| usize::try_from(x).unwrap_or(usize::MAX))
@@ -46,9 +46,11 @@ struct DiagTally {
 	/// state -> category -> decision points
 	by_state: BTreeMap<String, BTreeMap<String, usize>>,
 	dead_end_games: usize,
-	/// dead ends where the reference still had legal actions, by state, and by deck
+	/// dead ends where the engine still had legal actions, by state, and by deck
 	dead_end_with_actions: BTreeMap<String, usize>,
 	dead_end_with_actions_by_deck: BTreeMap<String, usize>,
+	/// games with an inexpressible action or a dead end with engine actions left
+	affected_games: usize,
 	reorder: [usize; 3],
 	offered_outside: usize,
 	unmapped: usize,
@@ -66,8 +68,13 @@ impl DiagTally {
 				self.examples.push(json!({"game": id, "inexpressible": e}));
 			}
 		}
-		if d["dead_end"]["reference_has_actions"] == true && self.examples.len() < SUMMARY_EXAMPLES {
+		let dead_with_actions = d["dead_end"]["engine_has_actions"] == true;
+		if dead_with_actions && self.examples.len() < SUMMARY_EXAMPLES {
 			self.examples.push(json!({"game": id, "dead_end": d["dead_end"]}));
+		}
+		let inexpressible = d["inexpressible"].as_object().is_some_and(|m| !m.is_empty());
+		if inexpressible || dead_with_actions {
+			self.affected_games += 1;
 		}
 		if let Some(m) = d["inexpressible"].as_object() {
 			for (cat, c) in m {
@@ -96,7 +103,7 @@ impl DiagTally {
 		}
 		if d["dead_end"].is_object() {
 			self.dead_end_games += 1;
-			if d["dead_end"]["reference_has_actions"].as_bool() == Some(true) {
+			if dead_with_actions {
 				let state = d["dead_end"]["state"].as_str().unwrap_or("?").to_string();
 				*self.dead_end_with_actions.entry(state).or_default() += 1;
 				*self.dead_end_with_actions_by_deck.entry(deck.into()).or_default() += 1;
@@ -133,10 +140,12 @@ impl DiagTally {
 		json!({
 			"games": self.games,
 			"decision_points": self.decisions,
+			"affected_games": self.affected_games,
+			"affected_game_share": share(self.affected_games, self.games),
 			"inexpressible": categories,
 			"inexpressible_games_by_deck": self.by_deck,
 			"inexpressible_points_by_state": self.by_state,
-			"dead_end": {"games": self.dead_end_games, "with_reference_actions": dead_with,
+			"dead_end": {"games": self.dead_end_games, "with_engine_actions": dead_with,
 				"game_share": share(dead_with, self.games), "by_state": self.dead_end_with_actions,
 				"by_deck": self.dead_end_with_actions_by_deck},
 			"reorder": {"points": self.reorder[0], "offered": self.reorder[1], "masked": self.reorder[2],
@@ -159,6 +168,12 @@ pub fn diag_summary<'a>(games: impl IntoIterator<Item = (&'a str, &'a str, &'a V
 
 pub fn render_diag(d: &Value, out: &mut String) {
 	let _ = writeln!(out, "  games {}, decision points {}", d["games"], d["decision_points"]);
+	let _ = writeln!(
+		out,
+		"  games with an inexpressible action or a dead end: {} ({:.2}%)",
+		d["affected_games"],
+		100.0 * f(&d["affected_game_share"])
+	);
 	if let Some(m) = d["inexpressible"].as_object() {
 		if m.is_empty() {
 			let _ = writeln!(out, "  inexpressible: none");
@@ -181,9 +196,9 @@ pub fn render_diag(d: &Value, out: &mut String) {
 	let de = &d["dead_end"];
 	let _ = writeln!(
 		out,
-		"  dead ends: {} games, {} with reference actions left ({:.2}%) {}",
+		"  dead ends: {} games, {} with engine actions left ({:.2}%) {}",
 		de["games"],
-		de["with_reference_actions"],
+		de["with_engine_actions"],
 		100.0 * f(&de["game_share"]),
 		de["by_state"]
 	);
@@ -205,6 +220,8 @@ const HIDDEN_SETTINGS: [&str; 3] = ["reorder_mask_off", "reorder_mask_on", "cont
 struct HalfTally {
 	games: usize,
 	completed: usize,
+	/// stopped at the step limit before the game ended
+	truncated: usize,
 	diverged: BTreeMap<String, usize>,
 	env_fault: usize,
 	ends: BTreeMap<String, usize>,
@@ -213,6 +230,7 @@ struct HalfTally {
 	commands: usize,
 	timed: usize,
 	frame_offsets: usize,
+	untimed_game_over: usize,
 	legal_checks: usize,
 	legal_mismatches: usize,
 	mapping_checked: usize,
@@ -230,6 +248,7 @@ impl HalfTally {
 		self.games += 1;
 		match r["outcome"].as_str() {
 			Some("completed") => self.completed += 1,
+			Some("truncated") => self.truncated += 1,
 			Some("diverged") => {
 				let kind = r["divergence"]["kind"].as_str().unwrap_or("?").to_string();
 				*self.diverged.entry(kind).or_default() += 1;
@@ -249,6 +268,7 @@ impl HalfTally {
 		self.commands += n(&r["commands"]);
 		self.timed += n(&r["timeline"]["timed"]);
 		self.frame_offsets += n(&r["timeline"]["frame_offsets"]);
+		self.untimed_game_over += n(&r["timeline"]["untimed_game_over"]);
 		self.legal_checks += n(&r["legal"]["checks"]);
 		self.legal_mismatches += n(&r["legal"]["mismatches"]);
 		self.mapping_checked += n(&r["mapping"]["checked"]);
@@ -276,10 +296,11 @@ impl HalfTally {
 
 	fn to_json(&self) -> Value {
 		json!({
-			"games": self.games, "completed": self.completed, "diverged": self.diverged, "env_fault": self.env_fault,
-			"retried": self.retried, "ends": self.ends, "judges_agree": self.judges_agree,
+			"games": self.games, "completed": self.completed, "truncated": self.truncated, "diverged": self.diverged,
+			"env_fault": self.env_fault, "retried": self.retried, "ends": self.ends, "judges_agree": self.judges_agree,
 			"vanilla_wins": self.vanilla_wins, "commands": self.commands,
-			"timeline": {"timed": self.timed, "frame_offsets": self.frame_offsets},
+			"timeline": {"timed": self.timed, "frame_offsets": self.frame_offsets,
+				"untimed_game_over": self.untimed_game_over},
 			"legal": {"checks": self.legal_checks, "mismatches": self.legal_mismatches},
 			"mapping": {"checked": self.mapping_checked, "mismatches": self.mapping_mismatches},
 			"hidden": HIDDEN_SETTINGS.iter().enumerate().map(|(k, s)| ((*s).to_string(),
@@ -293,8 +314,10 @@ impl HalfTally {
 	}
 }
 
-/// The admission report over the game records (one per planned game; `planned` is the plan's size).
-pub fn admission(records: &[Value], planned: usize, faults: &[Value]) -> Value {
+/// The admission report over the game records of a run of `games` (with the run's `meta.json`). It passes when the
+/// run is a full admission plan, every planned game is recorded and ran to its end, the hidden-information check
+/// resampled, and nothing differs; a divergence is a rule deviation to classify (`docs/parity.md`).
+pub fn admission(records: &[Value], games: &[PlannedGame], meta: &Value, faults: &[Value]) -> Value {
 	let mut halves: BTreeMap<&str, HalfTally> = BTreeMap::new();
 	let mut by_deck: BTreeMap<(String, String), HalfTally> = BTreeMap::new();
 	for r in records {
@@ -326,25 +349,40 @@ pub fn admission(records: &[Value], planned: usize, faults: &[Value]) -> Value {
 	let get = |h: &str| halves.get(h);
 	let unresolved_diverged: usize = halves.values().map(|t| t.diverged.values().sum::<usize>()).sum();
 	let env_faults: usize = halves.values().map(|t| t.env_fault).sum();
+	let truncated: usize = halves.values().map(|t| t.truncated).sum();
 	let legal_mismatches: usize = halves.values().map(|t| t.legal_mismatches).sum();
 	let judge_disagree: usize = halves.values().map(|t| t.completed - t.judges_agree).sum();
 	let offered_outside = n(&wrapper_diag["offered_outside_reference"]);
 	let mapping = get("wrapper").map_or(0, |t| t.mapping_mismatches);
 	let hidden_diffs = get("wrapper").map_or(0, |t| t.hidden[0][2] + t.hidden[1][2]);
-	let complete = records.len() == planned;
+	let hidden_resampled = get("wrapper").is_some_and(|t| t.hidden[0][1] > 0 && t.hidden[1][1] > 0);
+	let planned: BTreeSet<&str> = games.iter().map(|g| g.id.as_str()).collect();
+	let recorded: BTreeSet<&str> = records.iter().filter_map(|r| r["id"].as_str()).collect();
+	let full_plan = meta["plan"] == PLAN_VERSION && meta["per_deck"] == json!(ADMISSION_PER_DECK);
+	let checks = json!({
+		"full_admission_plan": full_plan,
+		"hidden_check_resampled": hidden_resampled,
+		"missing_games": planned.difference(&recorded).count(),
+		"unplanned_records": recorded.difference(&planned).count(),
+		"diverged_games": unresolved_diverged,
+		"env_fault_games": env_faults,
+		"truncated_games": truncated,
+		"legal_set_mismatches": legal_mismatches,
+		"judge_disagreements": judge_disagree,
+		"wrapper_offers_outside_vanilla": offered_outside,
+		"wrapper_mapping_mismatches": mapping,
+		"hidden_information_diffs": hidden_diffs,
+	});
+	let passed = checks
+		.as_object()
+		.into_iter()
+		.flatten()
+		.all(|(_, v)| *v == true || v.as_u64() == Some(0));
 	json!({
-		"planned": planned,
+		"planned": planned.len(),
 		"recorded": records.len(),
-		"checks": {
-			"all_planned_games_recorded": complete,
-			"diverged_games": unresolved_diverged,
-			"env_fault_games": env_faults,
-			"legal_set_mismatches": legal_mismatches,
-			"judge_disagreements": judge_disagree,
-			"wrapper_offers_outside_vanilla": offered_outside,
-			"wrapper_mapping_mismatches": mapping,
-			"hidden_information_diffs": hidden_diffs,
-		},
+		"passed": passed,
+		"checks": checks,
 		"halves": halves_json,
 		"by_deck": decks,
 		"wrapper_diagnostics": wrapper_diag,
@@ -359,19 +397,28 @@ pub fn render_admission(r: &Value) -> String {
 		"admission parity: {} of {} planned games recorded",
 		r["recorded"], r["planned"]
 	);
+	let result = if r["passed"] == true {
+		"every check passed"
+	} else {
+		"not every check passed: a run smaller than the admission plan, a missing, faulted or truncated game, or \
+		 a deviation to classify as substantive or not"
+	};
+	let _ = writeln!(out, "result: {result}");
 	let _ = writeln!(out, "checks: {}", r["checks"]);
 	for (h, t) in r["halves"].as_object().into_iter().flatten() {
 		let _ = writeln!(
 			out,
-			"{h}: {} games, {} completed, diverged {}, env faults {} (retried {}), ends {}",
-			t["games"], t["completed"], t["diverged"], t["env_fault"], t["retried"], t["ends"]
+			"{h}: {} games, {} completed, {} truncated, diverged {}, env faults {} (retried {}), ends {}",
+			t["games"], t["completed"], t["truncated"], t["diverged"], t["env_fault"], t["retried"], t["ends"]
 		);
 		let _ = writeln!(
 			out,
-			"  commands {}, timeline {} compared, {} with a frame offset; legal sets {} compared, {} differ; judges agree {}; vanilla wins {}",
+			"  commands {}, timeline {} compared, {} with a frame offset, {} game-ending not compared; legal sets {} \
+			 compared, {} differ; judges agree {}; vanilla wins {}",
 			t["commands"],
 			t["timeline"]["timed"],
 			t["timeline"]["frame_offsets"],
+			t["timeline"]["untimed_game_over"],
 			t["legal"]["checks"],
 			t["legal"]["mismatches"],
 			t["judges_agree"],

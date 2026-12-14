@@ -182,9 +182,6 @@ pub fn play(v: &mut Vanilla, pg: &PlannedGame, opts: &Opts) -> Played {
 		sync(&env, &mut offset, &mut duo)?;
 		same_game(&duo.g, env.game())?;
 		loop {
-			if duo.sim_judge.won {
-				return Ok("won");
-			}
 			let reading = Reading::of(&mut env);
 			let vanilla = duo.vanilla_legal()?;
 			let opts_now = options(&env, &reading.mask, &reading.specs);
@@ -215,6 +212,8 @@ pub fn play(v: &mut Vanilla, pg: &PlannedGame, opts: &Opts) -> Played {
 			}
 			same_game(&duo.g, env.game())?;
 			if duo.sim_judge.won {
+				// The winning round's evaluation is a decision point too; the game stops there.
+				duo.vanilla_legal()?;
 				return Ok("won");
 			}
 			if info.dead_end {
@@ -241,10 +240,7 @@ pub fn play(v: &mut Vanilla, pg: &PlannedGame, opts: &Opts) -> Played {
 	rec.insert("commands".into(), json!(duo.commands));
 	rec.insert("max_ante".into(), json!(duo.max_ante));
 	rec.insert("judges".into(), duo.judges_json());
-	rec.insert(
-		"timeline".into(),
-		json!({"timed": duo.timed, "frame_offsets": duo.frame_offsets}),
-	);
+	rec.insert("timeline".into(), duo.timeline_json());
 	rec.insert("legal".into(), duo.legal.to_json());
 	rec.insert("diag".into(), diag.to_json());
 	rec.insert("hidden".into(), hidden.to_json());

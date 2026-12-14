@@ -1,8 +1,10 @@
 //! The wrapper diagnostics on a JimboMind evaluation run (`jimbomind eval`, for example on the development panel):
-//! each naturally ended game is replayed from its record on the wrapper under the record's settings, and at every
-//! decision point the engine's legal actions stand in for vanilla's. That stand-in is checked only on admission
-//! parity positions, so the result is labelled a proxy.
+//! each game is replayed from its record on the wrapper under the record's settings, whatever its ending (an
+//! agent or environment fault replays its actions up to the fault), and at every decision point the engine's legal
+//! actions stand in for vanilla's. That stand-in is checked only on admission parity positions, so the result is
+//! labelled a proxy.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -41,6 +43,8 @@ fn replay(rec: &Value) -> Result<Value, String> {
 	env.reset(seed);
 	let mut diag = Diag::default();
 	let actions = rec["actions"].as_array().ok_or("no actions")?;
+	// An illegal action ends its game as an agent fault and is the record's last action.
+	let illegal_last = rec["fault"]["kind"] == "illegal_action";
 	for (i, step) in actions.iter().enumerate() {
 		let step = step.as_array().ok_or("an action is not a list")?;
 		let (a, picks) = step.split_first().ok_or("an empty action")?;
@@ -55,6 +59,9 @@ fn replay(rec: &Value) -> Result<Value, String> {
 		diag.observe(&engine, &opts, &env, reorder_mask, i);
 		let info = env.step_select(a, &picks);
 		if info.illegal {
+			if illegal_last && i + 1 == actions.len() {
+				break;
+			}
 			return Err(format!("action {} ({a} {picks:?}) is illegal on replay", i + 1));
 		}
 		if info.dead_end {
@@ -67,8 +74,9 @@ fn replay(rec: &Value) -> Result<Value, String> {
 /// The diagnostics of the run in `run_dir`.
 pub fn diagnose(run_dir: &Path) -> Result<Value, String> {
 	let text = fs::read_to_string(run_dir.join("records.jsonl")).map_err(|e| format!("records.jsonl: {e}"))?;
-	let mut seen = std::collections::BTreeSet::new();
-	let (mut games, mut skipped, mut failed) = (Vec::new(), 0usize, Vec::new());
+	let mut seen = BTreeSet::new();
+	let mut endings: BTreeMap<String, usize> = BTreeMap::new();
+	let (mut games, mut failed) = (Vec::new(), Vec::new());
 	for line in text.lines() {
 		let Ok(rec) = serde_json::from_str::<Value>(line) else {
 			continue;
@@ -85,10 +93,9 @@ pub fn diagnose(run_dir: &Path) -> Result<Value, String> {
 				"{id} was played on simulator commit {commit}; this build is {FORK_COMMIT}"
 			));
 		}
-		if !matches!(rec["ending"].as_str(), Some("won" | "lost")) {
-			skipped += 1;
-			continue;
-		}
+		*endings
+			.entry(rec["ending"].as_str().unwrap_or("?").to_string())
+			.or_default() += 1;
 		match replay(&rec) {
 			Ok(d) => games.push((
 				id.to_string(),
@@ -103,7 +110,7 @@ pub fn diagnose(run_dir: &Path) -> Result<Value, String> {
 		"reference": PROXY_NOTE,
 		"simulator_commit": FORK_COMMIT,
 		"games": games.len(),
-		"skipped_not_natural": skipped,
+		"records_by_ending": endings,
 		"replay_failures": failed,
 		"diagnostics": summary,
 	}))

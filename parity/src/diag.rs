@@ -111,13 +111,13 @@ impl Diag {
 	}
 
 	/// The wrapper ended the game `g` as a dead end; `engine` and `vanilla` are the legal action counts there
-	/// (`vanilla` is `None` without a vanilla side).
+	/// (`vanilla` is `None` without a vanilla side). A dead end counts when the engine still has legal actions.
 	pub fn end_dead(&mut self, g: &Game, engine: usize, vanilla: Option<usize>) {
 		self.dead_end = Some(json!({
 			"state": state_name(g),
 			"engine_legal": engine,
 			"vanilla_legal": vanilla,
-			"reference_has_actions": vanilla.unwrap_or(engine) > 0,
+			"engine_has_actions": engine > 0,
 		}));
 	}
 

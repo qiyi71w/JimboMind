@@ -103,7 +103,8 @@ local function buy_space(card)
   return false
 end
 
--- Card:check_use refuses Ankh without a free joker slot.
+-- Card:check_use refuses Ankh without a free joker slot when G.FUNCS.use_card starts, before anything happens to a
+-- held or pack card. Buying and using at once passes: G.FUNCS.buy_from_shop takes the card and its price first.
 local function refused_on_use(card)
   return card.ability.name == 'Ankh' and #G.jokers.cards >= G.jokers.config.card_limit
 end
@@ -112,7 +113,6 @@ end
 -- hand cards (the selection does not matter to it), else each selection the predicate accepts.
 local function use_masks(card, predicate)
   local out = {}
-  if refused_on_use(card) then return out end
   local cons = card.ability.consumeable
   local takes_cards = type(cons) == 'table' and ((cons.max_highlighted or 0) > 0) or card.ability.name == 'Aura'
   if not takes_cards then
@@ -123,6 +123,12 @@ local function use_masks(card, predicate)
     if with_selection(m, function() return enabled(predicate, card) end) then out[#out+1] = m end
   end
   return out
+end
+
+-- use_masks for using a held or pack card, which Card:check_use can refuse.
+local function checked_use_masks(card, predicate)
+  if refused_on_use(card) then return {} end
+  return use_masks(card, predicate)
 end
 
 function JM_LEGAL_CODES()
@@ -164,7 +170,7 @@ function JM_LEGAL_CODES()
   elseif PACK[st] then
     for i, c in ipairs(G.pack_cards.cards) do
       if c.ability.consumeable then
-        for _, m in ipairs(use_masks(c, 'can_use_consumeable')) do add('pick ' .. (i - 1) .. ' ' .. mask_str(m)) end
+        for _, m in ipairs(checked_use_masks(c, 'can_use_consumeable')) do add('pick ' .. (i - 1) .. ' ' .. mask_str(m)) end
       elseif enabled('can_select_card', c) then
         add('pick ' .. (i - 1) .. ' 0')
       end
@@ -176,7 +182,7 @@ function JM_LEGAL_CODES()
     error('JM_LEGAL: not a decision point (state ' .. tostring(st) .. ')')
   end
   for i, c in ipairs(G.consumeables.cards) do
-    for _, m in ipairs(use_masks(c, 'can_use_consumeable')) do add('use ' .. (i - 1) .. ' ' .. mask_str(m)) end
+    for _, m in ipairs(checked_use_masks(c, 'can_use_consumeable')) do add('use ' .. (i - 1) .. ' ' .. mask_str(m)) end
   end
   for i, c in ipairs(G.jokers.cards) do
     if enabled('can_sell_card', c) then add('sell_joker ' .. (i - 1)) end

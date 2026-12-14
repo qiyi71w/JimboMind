@@ -79,9 +79,12 @@ pub struct Duo<'v> {
 	/// The start's code, then each command's: a history the fork's `replay` reads.
 	pub codes: Vec<String>,
 	pub commands: usize,
-	/// Commands whose timeline was compared, and of those, ones with an entry on another frame.
+	/// Commands whose timeline was compared, and of those, ones with an entry on another frame. The fork's
+	/// comparison skips the timeline of a command that ends the game (the game pauses there): those are counted
+	/// apart, their canonical state still compared.
 	pub timed: usize,
 	pub frame_offsets: usize,
+	pub untimed_game_over: usize,
 	pub max_ante: i32,
 	pub legal: LegalStats,
 }
@@ -101,13 +104,15 @@ impl<'v> Duo<'v> {
 			commands: 0,
 			timed: 0,
 			frame_offsets: 0,
+			untimed_game_over: 0,
 			legal: LegalStats::default(),
 		};
 		d.compare()?;
 		Ok(d)
 	}
 
-	/// Performs `cmd` in both engines and compares them.
+	/// Performs `cmd` in both engines and compares them. Each judge sees its side's new state first, so a game
+	/// that ends differently on the two sides is recorded with both results.
 	pub fn apply(&mut self, cmd: Command) -> Result<(), Stop> {
 		self.codes.push(cmd.to_string());
 		self.commands += 1;
@@ -116,17 +121,17 @@ impl<'v> Duo<'v> {
 			detail: format!("the simulator refused {cmd} ({e})"),
 		})?;
 		self.dump = self.v.command(&cmd.to_lua())?;
-		self.compare()?;
 		self.max_ante = self.max_ante.max(self.g.run.ante);
 		self.sim_judge
 			.observe(self.g.run.ante, self.g.flow.state == State::RoundEval);
 		let (ante, state) = (dump_ante(&self.dump), dump_state(&self.dump) == "ROUND_EVAL");
 		self.vanilla_judge.observe(ante, state);
-		Ok(())
+		self.compare()
 	}
 
 	fn compare(&mut self) -> Result<(), Stop> {
 		match difftest::compare(&self.g, &self.dump, Checks::Timeline) {
+			Comparison::Match if dump_state(&self.dump) == "GAME_OVER" => self.untimed_game_over += 1,
 			Comparison::Match => self.timed += 1,
 			Comparison::FrameOffset(_) => {
 				self.timed += 1;
@@ -176,5 +181,10 @@ impl<'v> Duo<'v> {
 			"vanilla": {"won": self.vanilla_judge.won, "final_ante": self.vanilla_judge.ante()},
 			"agree": self.sim_judge == self.vanilla_judge,
 		})
+	}
+
+	/// The timeline comparison counts.
+	pub fn timeline_json(&self) -> Value {
+		json!({"timed": self.timed, "frame_offsets": self.frame_offsets, "untimed_game_over": self.untimed_game_over})
 	}
 }
