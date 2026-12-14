@@ -13,13 +13,15 @@ optimizer, the learning-rate and KL controller state, counters, the envs' next g
 tables), and AnteZero's logger drops log.csv rows past the checkpoint. A pending evaluation of a saved checkpoint
 runs first on a resume, playing only the openings without a record.
 
-A STOP file in the run directory, or SIGTERM, ends the run after the current update with a checkpoint (exit 143); the
-target reached exits 0. The trainer's own greedy evaluation, kept copies and W&B are off: the driver keeps its own
-copies (ckpts/) and evaluates on the development panel. See `runfiles` for the files it writes.
+A STOP file in the run directory, or SIGTERM, ends the run after the current update with a checkpoint (exit 143); an
+evaluation under way is stopped too (the next start finishes it). The target reached exits 0. The trainer's own greedy
+evaluation, kept copies and W&B are off: the driver keeps its own copies (ckpts/) and evaluates on the development
+panel. See `runfiles` for the files it writes.
 """
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -64,22 +66,41 @@ def pack_records(out: Path) -> str:
 
 
 def evaluated(run_dir: Path) -> set:
-    return {int(e["update"]) for e in rf.read_jsonl(run_dir / rf.EVALS)}
+    """The updates whose evaluation is done: on record in evals.jsonl, with its packed records present."""
+    return {int(e["update"]) for e in rf.read_jsonl(run_dir / rf.EVALS)
+            if (run_dir / e["dir"] / e.get("records", RECORDS_PACKED)).exists()}
 
 
-def run_eval(run_dir: Path, spec: dict, update: int, wheel: Path, log=print) -> dict:
-    """Plays the development panel (or its per-deck prefix) with the kept checkpoint of `update`: `jimbomind eval`
-    in a subprocess, which resumes a directory left unfinished. Packs the records and appends the reading to
-    evals.jsonl."""
+def eval_command(run_dir: Path, spec: dict, update: int, wheel: Path) -> list:
     ev = spec.get("eval") or {}
-    out = run_dir / rf.eval_name(update)
     cmd = [sys.executable, "-m", "jimbomind.cli", "eval", "--checkpoint", str(run_dir / rf.kept_name(update)),
-           "--sim-wheel", str(wheel), "--out", str(out), "--batch", str(int(ev.get("batch", 256)))]
+           "--sim-wheel", str(wheel), "--out", str(run_dir / rf.eval_name(update)),
+           "--batch", str(int(ev.get("batch", 256)))]
     if ev.get("per_deck"):
         cmd += ["--per-deck", str(int(ev["per_deck"]))]
+    return cmd
+
+
+def run_eval(run_dir: Path, spec: dict, update: int, wheel: Path, log=print, should_stop=lambda: False):
+    """Plays the development panel (or its per-deck prefix) with the kept checkpoint of `update`: `jimbomind eval`
+    in a subprocess, which resumes a directory left unfinished. Packs the records and appends the reading to
+    evals.jsonl. None when `should_stop` turns true first: the evaluation is stopped, to be resumed later."""
+    out = run_dir / rf.eval_name(update)
     log(f"development-panel evaluation of update {update}: {out}", flush=True)
     t0 = time.time()
-    if subprocess.run(cmd).returncode != 0:
+    proc = subprocess.Popen(eval_command(run_dir, spec, update, wheel), start_new_session=True)
+    while proc.poll() is None:
+        if should_stop():
+            log(f"stopping the evaluation of update {update}", flush=True)
+            os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(60)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            return None
+        time.sleep(2)
+    if proc.returncode != 0:
         raise SystemExit(f"the evaluation of update {update} failed")
     t1 = time.time()
     rep = json.loads((out / "report.json").read_text())
@@ -184,17 +205,21 @@ def main(argv=None):
     print(f"{cfg.name}: segment {segment} from update {state.update} ({params / 1e6:.2f}M params on {device}), "
           f"target {sched.target_updates}", flush=True)
 
+    reason = "target"
     done = evaluated(run_dir)
     for c in rf.latest_by_update(rf.read_jsonl(run_dir / rf.CHECKPOINTS)).values():
         u = int(c["update"])
         if u <= state.update and sched.eval_due(u) and u not in done:
-            log.last_time += run_eval(run_dir, spec, u, wheel)["seconds"]
+            line = run_eval(run_dir, spec, u, wheel, should_stop=run.should_stop)
+            if line is None:
+                reason = "stopped"
+                break
+            log.last_time += line["seconds"]
     progress = run_dir / rf.PROGRESS
     if not progress.exists():
         progress.write_text("update,steps,time,segment\n")
     last_save = time.monotonic()
-    reason = "target"
-    while state.update < sched.target_updates:
+    while reason != "stopped" and state.update < sched.target_updates:
         plan.set_update(state.update)
         algo.begin_update(state)
         t0 = time.perf_counter()
@@ -216,7 +241,11 @@ def main(argv=None):
             reason = "stopped"
             break
         if sched.eval_due(state.update):
-            log.last_time += run_eval(run_dir, spec, state.update, wheel)["seconds"]
+            line = run_eval(run_dir, spec, state.update, wheel, should_stop=run.should_stop)
+            if line is None:
+                reason = "stopped"
+                break
+            log.last_time += line["seconds"]
     rf.append_jsonl(run_dir / rf.SEGMENTS, {
         "event": "end", "segment": segment, "time": time.time(), "update": state.update, "steps": state.steps,
         "reason": reason, "gpu_memory": _gpu_memory(torch)})

@@ -36,7 +36,8 @@ DEFAULTS = {
     "policy": "release", "idle_release_minutes": 60.0, "lanes": 2, "grab_period_seconds": 55.0, "grab_hours": 3.0,
     "session_hours": 23.0, "sync_minutes": 10.0, "poll_seconds": 30.0, "usage_minutes": 5.0,
     "reconnect_seconds": 120.0, "stop_timeout_minutes": 40.0, "cap_margin_minutes": 10.0, "loss_limit": 2,
-    "settle_seconds": 90.0, "rclone": "rclone", "python": "3.12", "torch": "torch==2.15.0+cu132",
+    "settle_seconds": 90.0, "upload_tries": 3, "upload_retry_seconds": 60.0, "rclone": "rclone", "python": "3.12",
+    "torch": "torch==2.15.0+cu132",
     "torch_index": "https://download.pytorch.org/whl/cu132",
     # Assumed hourly rates (CU) while a session's own is not measured yet: high on purpose, for the cap.
     "rate_guess": {"CPU": 0.2, "T4": 2.0, "L4": 2.5, "A100": 12.0, "G4": 12.0, "H100": 15.0, "default": 15.0},
@@ -208,6 +209,8 @@ def check_task(task: dict, packages: dict) -> dict:
         t = task.get("train") or {}
         if not isinstance(t.get("config"), str) or not isinstance(t.get("target_updates"), int):
             bad("train needs config and an integer target_updates")
+        if task.get("source") is not None:
+            bad("source: a training cannot start from another run's checkpoint yet")
     else:
         e = task.get("eval") or {}
         if e.get("checkpoint") not in packages:
@@ -385,6 +388,10 @@ class Controller:
                 if self.state["session"] and self.state["session"]["gpu"] != task.get("gpu"):
                     self.release("next task needs another GPU")
                 if not self.state["session"]:
+                    reason = self.cap_reached(task)
+                    if reason:
+                        self.halt(f"{task['name']}: cap: {reason}")
+                        return "halt"
                     if not self.grab(task):
                         self.halt(f"no {task.get('gpu') or 'CPU'} runtime within {self.cfg.grab_hours:g} hours"
                                   if not (self.dir / "stop-requested").exists() else "stop requested")
@@ -474,17 +481,21 @@ class Controller:
             return False
         before = won[0][1] if won and won[0][0] == keep else None
         if before is None:
-            raise ControlError(f"held {keep} without a usage sample before it: check its charge by hand")
+            self.colab.stop(keep)
+            raise ControlError(f"held {keep} without a usage sample before it, so its charge cannot be measured: "
+                               f"stopped it; check its charge by hand")
         assigned = won[0][2] if won else self.clock()
         s = {"session": keep, "gpu": gpu, "assigned_at": assigned, "grab_seconds": round(assigned - started, 1),
              "grab_failures": len(failures), "prepared": [], "task_start": {}}
         self.state["session"] = s
         self.save()
-        with self.ledger.locked() as data:
+        with self.ledger.locked() as data:   # charged to the task from the assignment, setup included
             data["sessions"].append({"session": keep, "account": self.cfg.account, "controller": self.cfg.name,
                                      "gpu": gpu, "assigned_at": assigned,
                                      "before": {"balance": before.balance, "rate": before.rate,
-                                                "assignments": before.assignments}, "tasks": []})
+                                                "assignments": before.assignments},
+                                     "tasks": [{"task": task["name"], "run": task["run"], "start": assigned,
+                                                "pool": task.get("cap_pool")}]})
         log(f"holding {keep} after {assigned - started:.0f} s, {len(failures)} refusals")
         self.sample_usage()
         return True
@@ -533,12 +544,14 @@ class Controller:
         ended = self.clock()
         self.sleep(self.cfg.settle_seconds)   # let the account's balance and rate settle
         u = self.colab.usage()
+        runs = []
         with self.ledger.locked() as data:
             try:
                 e = L.find(data, s["session"])
                 e["end_reason"] = reason
                 e["ended_at"] = ended
                 L.close(e, u, ended, self.cfg.rate_guess)
+                runs = [t["run"] for t in e.get("tasks", [])]
                 log(f"released {s['session']} ({reason}): {e['charge']} CU by {e['charge_method']}")
             except KeyError:
                 pass
@@ -547,18 +560,34 @@ class Controller:
             self.conn = None
         self.state["session"] = None
         self.save()
+        self.refresh_lineage(runs)
+
+    def refresh_lineage(self, runs) -> None:
+        """Rewrites the lineage of the finished runs among `runs` (results.json and its Drive copy) once a session's
+        charge is final."""
+        data = self.ledger.read()
+        for run in dict.fromkeys(runs):
+            p = self.cfg.home / "runs" / run / "results.json"
+            res = _load_json(p, {})
+            if "lineage" not in res:
+                continue
+            res["lineage"] = L.lineage(data, run, self.clock(), self.cfg.rate_guess)
+            _save_json(p, res)
+            try:
+                self.drive.copy_file(p, f"reports/{run}/results.json")
+            except RemoteError as e:
+                log(f"{run}: Drive: {e}")
 
     def count_loss(self, task) -> bool:
         """Records a lost session; True when the controller halts: `loss_limit` sessions in a row ended without a
-        new checkpoint (or, for an evaluation, new records)."""
+        new checkpoint (or, for an evaluation, new records). The runtime is released (stopped, and confirmed gone)
+        before another is requested: an unreachable runtime may still be held and billed."""
+        lost_at = self.clock()
         s = self.state["session"]
         start = s["task_start"].get(task["name"], 0) if s else 0
         now_at = self.progress(task)
         if s:
-            listed = self.colab.sessions()
-            if listed is not None and s["session"] in listed:
-                self.colab.stop(s["session"])   # unreachable but still held: do not pay for it
-            self.session_gone("lost")
+            self.release("lost")
         losses = self.state["losses"]
         if losses["run"] != task["run"] or now_at > start:
             losses = {"run": task["run"], "count": 0}
@@ -567,8 +596,8 @@ class Controller:
         self.state["losses"] = losses
         self.save()
         res = self.results(task)
-        res.setdefault("pending_recovery", {"lost_at": self.clock(),
-                                            "segments": len(self.mirror_starts(task)), "records": now_at})
+        res.setdefault("pending_recovery", {"lost_at": lost_at, "segments": len(self.mirror_starts(task)),
+                                            "records": now_at})
         self.save_results(task, res)
         self.event(task, "lost session", progress_before=start, progress_after=now_at,
                    sessions_without_progress=losses["count"])
@@ -603,6 +632,9 @@ class Controller:
             if status == "running" or status.startswith("exit"):
                 log(f"{task['name']}: adopting the run already started on {s['session']}")
             else:
+                reason = self.cap_reached(task)
+                if reason:
+                    return "cap", reason
                 token = self.prepare_and_launch(task)
             return self.watch(task, token)
         except RemoteError as e:
@@ -707,26 +739,35 @@ class Controller:
         return _kv(self.conn.script(POLL_SCRIPT, ROOT, task["run"], token, timeout=120))
 
     def cap_reached(self, task) -> str | None:
-        """Why the task must stop for its cap: the pool's spending (both accounts) or the task's own, plus the
-        session's rate over the stop margin, reaches the cap."""
+        """Why the task must not run on: its own spending, or its pool's (both accounts), plus the stop margin
+        reaches the cap. The margin is `cap_margin_minutes` at the hourly rate of the runtime held (or about to be:
+        the GPU's assumed rate) and, for the pool, of every other open session charged to it."""
         now = self.clock()
+        g = self.cfg.rate_guess
         data = self.ledger.read()
         s = self.state["session"]
-        try:
-            rate = L.session_rate(L.find(data, s["session"]), now, self.cfg.rate_guess)
-        except KeyError:
-            rate = self.cfg.rate_guess["default"]
-        margin = rate * self.cfg.cap_margin_minutes / 60
+        mine = s["session"] if s else None
+        rate = float(g.get(task.get("gpu") or "CPU", g["default"]))
+        if mine:
+            try:
+                rate = L.session_rate(L.find(data, mine), now, g)
+            except KeyError:
+                pass
+        per = self.cfg.cap_margin_minutes / 60
         if task.get("cap_cu") is not None:
-            spent = L.spend(data, now, self.cfg.rate_guess, task=task["name"])
-            if spent + margin >= task["cap_cu"]:
-                return f"task cap {task['cap_cu']} CU: {spent:.2f} spent, {margin:.2f} margin"
+            spent = L.spend(data, now, g, task=task["name"])
+            if spent + rate * per >= task["cap_cu"]:
+                return f"task cap {task['cap_cu']} CU: {spent:.2f} spent, {rate * per:.2f} margin"
         pool = task.get("cap_pool")
         if pool is not None:
             caps = self.ledger.caps()
             if pool not in caps:
                 return f"cap pool {pool} has no cap in caps.json"
-            spent = L.spend(data, now, self.cfg.rate_guess, pool=pool)
+            others = sum(L.session_rate(o, now, g) for o in data["sessions"]
+                         if o["session"] != mine and o.get("charge") is None
+                         and any(t.get("pool") == pool for t in o.get("tasks", [])))
+            spent = L.spend(data, now, g, pool=pool)
+            margin = (rate + others) * per
             if spent + margin >= caps[pool]:
                 return f"pool {pool} cap {caps[pool]} CU: {spent:.2f} spent, {margin:.2f} margin"
         return None
@@ -786,14 +827,18 @@ class Controller:
                     return drill
             if status.startswith("exit"):
                 code = int(status.split()[1])
+                final = code == 0 or (code == rf.EXIT_STOPPED and stop_reason not in (None, "session hours"))
+                missing = self.confirm_drive(task) if final and task["kind"] == "train" else []
+                unverified = f"kept checkpoints not verified on Drive: {', '.join(missing)}" if missing else ""
                 if code == 0:
-                    return "done", "finished"
+                    return ("error", unverified) if missing else ("done", "finished")
                 if code == rf.EXIT_STOPPED and stop_reason:
+                    detail = f"{stop_reason}; {unverified}" if missing else stop_reason
                     if stop_reason == "session hours":
                         return "switch", "session hours"
                     if stop_reason.startswith("cap"):
-                        return "cap", stop_reason
-                    return "stopped", stop_reason
+                        return "cap", detail
+                    return "stopped", detail
                 if code == rf.EXIT_STOPPED:
                     return "switch", "the driver stopped without a request"
                 return "error", f"exit code {code}; see logs/"
@@ -875,6 +920,28 @@ class Controller:
         if task["kind"] == "train":
             rows = rf.learning_curve(rd / "mirror")
             rf.write_curve_csv(rows, rd / "curve.csv")
+
+    def unverified(self, task) -> list:
+        """The kept checkpoints on the mirror without the SHA-256 the driver recorded on Drive."""
+        rd = self.run_dir(task)
+        verified = _load_json(rd / "transfers.json", {}).get("verified", {})
+        return [e["file"] for e in rf.latest_by_update(rf.read_jsonl(rd / "mirror" / rf.CHECKPOINTS)).values()
+                if (rd / "mirror" / e["file"]).exists() and verified.get(e["file"]) != e["sha256"]]
+
+    def confirm_drive(self, task) -> list:
+        """At the end of a training: uploads again (up to `upload_tries` times) until every kept checkpoint on the
+        mirror is on Drive with its hash; the ones still not are returned."""
+        missing = self.unverified(task)
+        for _ in range(self.cfg.upload_tries):
+            if not missing:
+                break
+            self.sleep(self.cfg.upload_retry_seconds)
+            try:
+                self.upload(task)
+            except RemoteError as e:
+                log(f"{task['name']}: Drive: {e}")
+            missing = self.unverified(task)
+        return missing
 
     def drive_run(self, task) -> str:
         return f"runs/{task['run']}"

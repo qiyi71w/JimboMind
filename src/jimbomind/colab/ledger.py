@@ -110,14 +110,18 @@ def spend(data: dict, now: float, guesses: dict, *, pool=None, task=None, run=No
 
 
 def observe(s: dict, usage) -> None:
-    """Adds a `colab usage` sample of the session's account: the rate the session added once the account shows one
-    more runtime than before the request; any other change of the account's runtimes marks others as seen."""
+    """Adds a `colab usage` sample of the session's account: the rate the session added, from the first sample that
+    shows one more runtime than before the request; any other change of the account's runtimes marks others as seen,
+    and a later sample with as many runtimes but another added rate (another project's runtime changed in between)
+    marks the rate as conflicting."""
     s.setdefault("samples", []).append([round(usage.time, 1), usage.balance, usage.rate, usage.assignments])
     before = s["before"]
     if usage.assignments == before["assignments"] + 1:
         added = round(usage.rate - before["rate"], 4)
-        if added > 0:
+        if added > 0 and s.get("rate") is None:
             s["rate"] = added
+        elif added > 0 and added != s["rate"]:
+            s["rate_conflict"] = s["others_seen"] = True
     if before["assignments"] > 0 or usage.assignments > before["assignments"] + 1:
         s["others_seen"] = True
 
@@ -138,24 +142,29 @@ def close(s: dict, usage, now: float, guesses: dict) -> None:
     if by_balance is not None and not s.get("others_seen") and s["before"]["assignments"] == 0:
         s["charge"], s["charge_method"] = round(by_balance, 4), "balance"
     else:
-        s["charge"], s["charge_method"] = round(by_rate, 4), "rate" if s.get("rate") is not None else "assumed rate"
+        method = "assumed rate" if s.get("rate") is None else "rate"
+        if s.get("rate_conflict"):
+            method = "rate (conflicting samples)"
+        s["charge"], s["charge_method"] = round(by_rate, 4), method
 
 
 def lineage(data: dict, run: str, now: float, guesses: dict) -> dict:
     """A training's lineage line: its source checkpoint, the steps and CU of this run, the lineage's total (the
     source lineage's CU plus this run's) and the project's total (every session, screened and measurement runs
-    included)."""
+    included). `final` once every session the run used has its charge fixed."""
     r = data["runs"].get(run, {})
     cu = spend(data, now, guesses, run=run)
     source = r.get("source")
     source_cu = 0.0
     if source and source.get("run") in data["runs"]:
         source_cu = lineage(data, source["run"], now, guesses)["lineage_cu"]
+    final = all(s.get("charge") is not None for s in data["sessions"]
+                if any(t.get("run") == run for t in s.get("tasks", [])))
     return {"run": run, "measurement": r.get("measurement", False), "source": source,
             "start_steps": r.get("start_steps"), "end_steps": r.get("end_steps"),
             "steps": (r.get("end_steps") or 0) - (r.get("start_steps") or 0),
             "cu": round(cu, 4), "lineage_cu": None if r.get("measurement") else round(source_cu + cu, 4),
-            "project_cu": round(spend(data, now, guesses), 4)}
+            "project_cu": round(spend(data, now, guesses), 4), "final": final}
 
 
 def summary(data: dict, caps: dict, now=None, guesses=None) -> dict:

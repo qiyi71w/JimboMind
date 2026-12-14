@@ -160,7 +160,9 @@ class Ctl(C.Controller):
         return [sys.executable, str(FAKE_TRAINER), "--spec", f"{C.ROOT}/task/spec.json", "--runs", f"{C.ROOT}/runs"]
 
 
-def make(tmp_path, *, colab=None, drive=None, caps=None, **cfg):
+def make(tmp_path, *, colab=None, drive=None, caps=None, cls=None, sleep=None, **cfg):
+    if shutil.which("rsync") is None:
+        pytest.skip("the controller pulls run directories with rsync")
     home = tmp_path / "home"
     (home / "packages").mkdir(parents=True)
     manifest = {}
@@ -176,7 +178,8 @@ def make(tmp_path, *, colab=None, drive=None, caps=None, **cfg):
                      "cap_margin_minutes": 0.01, **cfg}, tmp_path)
     colab = colab or FakeColab(tmp_path / "runtimes")
     drive = drive or FakeDrive(tmp_path / "drive")
-    return Ctl(conf, colab=colab, drive=drive, sleep=lambda s: time.sleep(min(s, 0.05))), colab, drive
+    sleep = sleep or (lambda s: time.sleep(min(s, 0.05)))
+    return (cls or Ctl)(conf, colab=colab, drive=drive, sleep=sleep), colab, drive
 
 
 def train_task(name="t", run="r", **extra):
@@ -270,13 +273,15 @@ def test_an_idle_runtime_is_released(tmp_path):
     assert s["ended_at"] - t0 >= 1.2
 
 
-def test_retention_keeps_old_checkpoints_while_a_milestone_is_not_on_drive_with_its_hash(tmp_path):
-    ctl, _, drive = make(tmp_path, drive=FakeDrive(tmp_path / "drive", corrupt={"ckpt_u00004.pt"}))
+def test_a_milestone_not_on_drive_with_its_hash_keeps_old_checkpoints_and_withholds_completion(tmp_path):
+    ctl, colab, drive = make(tmp_path, drive=FakeDrive(tmp_path / "drive", corrupt={"ckpt_u00004.pt"}))
     ctl.submit(train_task())
-    assert ctl.run() == 0
+    assert ctl.run() == 1
+    assert "not verified on Drive: ckpts/ckpt_u00004.pt" in ctl.state["halted"]
     res = json.loads((ctl.cfg.home / "runs/r/results.json").read_text())
-    assert "prunes" not in res
+    assert res["outcome"] == "error" and "prunes" not in res
     assert len(list((ctl.cfg.home / "runs/r/mirror/ckpts").iterdir())) == 12
+    assert not colab.live
 
 
 def test_a_session_charge_is_the_balance_drop_alone_and_the_added_rate_with_others_present():
@@ -334,3 +339,151 @@ def test_continuity_catches_a_repeated_update_and_a_resume_from_no_checkpoint(tm
     assert not c.ok
     assert any("repeated [2]" in p for p in c.problems)
     assert any("next seed 8" in p for p in c.problems)
+
+
+class StuckColab(FakeColab):
+    """Stop requests do nothing: a runtime stays assigned (and billed)."""
+
+    def stop(self, name):
+        pass
+
+
+class Unreachable(Ctl):
+    """No connection to the runtime ever comes up."""
+
+    def new_connection(self, session):
+        conn = FakeConnection(self.colab, session)
+        conn.open = lambda within, force=False: False
+        return conn
+
+
+class FailingSetup(Ctl):
+    def setup_env(self, task, envdir):
+        time.sleep(0.3)
+        raise C.ControlError("the environment did not install")
+
+
+def test_a_lost_session_colab_still_lists_is_not_replaced_until_it_stops(tmp_path):
+    colab = StuckColab(tmp_path / "runtimes")
+    ctl, _, _ = make(tmp_path, colab=colab, cls=Unreachable)
+    ctl.submit(train_task())
+    assert ctl.run() == 1
+    assert len(colab.assigned) == 1 and list(colab.live) == colab.assigned
+    assert "did not stop" in ctl.state["halted"]
+    assert ctl.state["session"]["session"] == colab.assigned[0]
+
+
+def test_a_session_that_fails_during_setup_is_charged_to_its_task_pool_and_project(tmp_path):
+    colab = FakeColab(tmp_path / "runtimes", rate=360.0)   # 0.1 CU a second
+    ctl, _, _ = make(tmp_path, colab=colab, cls=FailingSetup)
+    ctl.submit(train_task())
+    assert ctl.run() == 1
+    data = ctl.ledger.read()
+    [s] = data["sessions"]
+    assert s["charge"] > 0
+    for by in ({"task": "t"}, {"pool": "segment-1"}, {}):
+        assert L.spend(data, time.time(), {}, **by) == pytest.approx(s["charge"])
+
+
+def test_the_reported_lineage_is_the_ledger_one_once_the_session_is_settled(tmp_path):
+    colab = FakeColab(tmp_path / "runtimes", rate=360.0)
+    ctl, _, drive = make(tmp_path, colab=colab)
+    ctl.submit(train_task(train={"target_updates": 3}))
+    assert ctl.run() == 0
+    res = json.loads((ctl.cfg.home / "runs/r/results.json").read_text())
+    assert res["lineage"] == L.lineage(ctl.ledger.read(), "r", time.time(), {}) and res["lineage"]["final"]
+    assert json.loads((drive.base / "reports/r/results.json").read_text())["lineage"] == res["lineage"]
+
+
+def test_the_recovery_time_counts_from_the_loss(tmp_path):
+    ctl, _, _ = make(tmp_path, settle_seconds=1.0, sleep=lambda s: time.sleep(min(s, 1.0)))
+    ctl.submit(train_task(interrupt={"after_update": 5}))
+    assert ctl.run() == 0
+    res = json.loads((ctl.cfg.home / "runs/r/results.json").read_text())
+    [rec] = res["recoveries"]
+    assert rec["lost_at"] - res["interrupt"]["at"] < 0.5
+
+
+def test_a_spent_pool_grabs_no_runtime(tmp_path):
+    ctl, colab, _ = make(tmp_path, caps={"segment-1": 1.0})
+    with ctl.ledger.locked() as data:
+        data["sessions"].append({"session": "old", "assigned_at": 0.0, "ended_at": 3600.0, "charge": 1.0,
+                                 "tasks": [{"task": "x", "run": "rx", "start": 0.0, "pool": "segment-1"}]})
+    ctl.submit(train_task())
+    assert ctl.run() == 1
+    assert colab.assigned == [] and "pool segment-1 cap" in ctl.state["halted"]
+    assert [t["name"] for _, t in ctl.queue()] == ["t"]
+
+
+def test_the_cap_margin_counts_every_open_session_of_the_pool(tmp_path):
+    ctl, colab, _ = make(tmp_path, caps={"segment-1": 5.0}, cap_margin_minutes=1.0)
+    now = time.time()
+    with ctl.ledger.locked() as data:   # the other account's runtime, still open, at 600 CU an hour
+        data["sessions"].append({"session": "other", "assigned_at": now, "rate": 600.0,
+                                 "tasks": [{"task": "x", "run": "rx", "start": now, "pool": "segment-1"}]})
+    ctl.submit(train_task())
+    assert ctl.run() == 1 and colab.assigned == []
+
+
+def test_a_training_cannot_name_a_source_checkpoint_yet(tmp_path):
+    ctl, _, _ = make(tmp_path)
+    with pytest.raises(C.ControlError, match="source"):
+        ctl.submit(train_task(source={"run": "older", "checkpoint": "ckpts/ckpt_u08000.pt"}))
+
+
+def test_conflicting_rate_samples_mark_the_session_charge():
+    s = {"session": "a", "gpu": "L4", "assigned_at": 0.0, "before": {"balance": 100.0, "rate": 5.0,
+                                                                    "assignments": 1}, "tasks": []}
+    L.observe(s, Usage(99.0, 7.5, 2, 60.0))
+    L.observe(s, Usage(98.0, 9.0, 2, 120.0))   # as many runtimes, another rate: another project's changed
+    L.close(s, Usage(90.0, 5.0, 1, 3600.0), 3600.0, {})
+    assert s["rate"] == 2.5 and s["charge_method"] == "rate (conflicting samples)"
+
+
+def test_an_evaluation_due_between_milestones_gets_a_checkpoint():
+    s = rf.Schedule(target_updates=10, checkpoint_minutes=30, milestone_every=4, eval_every=2)
+    assert s.kinds(2, 0) == [rf.ROLLING] and s.kinds(3, 0) == []
+
+
+def test_retention_never_removes_a_kept_copy_whose_checkpoint_line_is_not_written_yet():
+    e = [{"update": u, "kinds": ["rolling"]} for u in (1, 2, 3, 4)]
+    present = [rf.kept_name(u) for u in (1, 2, 3, 4, 5)]
+    assert rf.prunable(e, present) == [rf.kept_name(1)]
+
+
+def test_continuity_catches_log_rows_short_of_the_latest_checkpoint(tmp_path):
+    (tmp_path / rf.LOG).write_text("update,steps\n1,10\n2,20\n3,30\n")
+    rf.append_jsonl(tmp_path / rf.CHECKPOINTS, {"update": 5, "next_seed": 9})
+    rf.append_jsonl(tmp_path / rf.SEGMENTS, {"event": "start", "segment": 0, "update": 0, "next_seed": 0})
+    c = rf.check_continuity(tmp_path)
+    assert not c.ok and any("checkpoint of update 5" in p for p in c.problems)
+
+
+def test_the_progress_of_a_tail_a_resume_threw_away_leaves_the_curve(tmp_path):
+    rows = "".join(f"{u},{u * 100},{1000.0 + u},0\n" for u in range(1, 21))
+    rows += "".join(f"{u},{u * 100},{2000.0 + u},1\n" for u in range(13, 16))
+    (tmp_path / rf.PROGRESS).write_text("update,steps,time,segment\n" + rows)
+    rf.append_jsonl(tmp_path / rf.SEGMENTS, {"event": "start", "segment": 0, "time": 1000.0, "update": 0,
+                                            "next_seed": 0})
+    rf.append_jsonl(tmp_path / rf.SEGMENTS, {"event": "start", "segment": 1, "time": 2000.0, "update": 12,
+                                            "next_seed": 5})
+    assert [r["update"] for r in rf.learning_curve(tmp_path)] == list(range(1, 16))
+
+
+def test_an_evaluation_without_its_packed_records_counts_as_not_done(tmp_path):
+    from jimbomind import train
+    rf.append_jsonl(tmp_path / rf.EVALS, {"update": 4, "dir": rf.eval_name(4), "records": train.RECORDS_PACKED})
+    assert train.evaluated(tmp_path) == set()
+    (tmp_path / rf.eval_name(4)).mkdir(parents=True)
+    (tmp_path / rf.eval_name(4) / train.RECORDS_PACKED).write_bytes(b"packed")
+    assert train.evaluated(tmp_path) == {4}
+
+
+def test_a_stop_during_the_in_session_evaluation_ends_it(tmp_path, monkeypatch):
+    from jimbomind import train
+    monkeypatch.setattr(train, "eval_command",
+                        lambda *a, **k: [sys.executable, "-c", "import time; time.sleep(60)"])
+    t0 = time.time()
+    assert train.run_eval(tmp_path, {}, 4, tmp_path / "sim.whl", log=lambda *a, **k: None,
+                          should_stop=lambda: True) is None
+    assert time.time() - t0 < 10

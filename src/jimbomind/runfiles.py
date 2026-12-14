@@ -139,8 +139,8 @@ class Schedule:
             out.append(FINAL)
         if stopping:
             out.append(STOPPED)
-        if not out and minutes_since_save >= self.checkpoint_minutes:
-            out.append(ROLLING)
+        if not out and (minutes_since_save >= self.checkpoint_minutes or self.eval_due(update)):
+            out.append(ROLLING)   # an evaluation plays a saved checkpoint
         return out
 
     def eval_due(self, update: int) -> bool:
@@ -174,9 +174,11 @@ def must_mirror(entries) -> dict:
 
 
 def prunable(entries, present, keep_latest: int = KEEP_LATEST) -> list:
-    """The kept copies (relative paths) among `present` that retention may remove."""
+    """The kept copies (relative paths) among `present` that retention may remove: recorded ones only (a copy pulled
+    before its checkpoint line is written may be the newest milestone)."""
+    recorded = {kept_name(int(e["update"])) for e in entries}
     keep = {kept_name(u) for u in keep_updates(entries, keep_latest)}
-    return sorted(p for p in present if p.startswith(f"{KEPT_DIR}/") and p.endswith(".pt") and p not in keep)
+    return sorted(p for p in present if p in recorded and p not in keep)
 
 
 def log_rows(text: str) -> list:
@@ -233,19 +235,27 @@ def check_continuity(run_dir) -> Continuity:
                             f"checkpoint saved with those")
         if int(s.get("log_rows", u)) != u:
             problems.append(f"segment {s.get('segment')} started at update {u} with {s.get('log_rows')} log rows")
+    latest = max((int(c["update"]) for c in cks), default=0)
+    if latest > (ups[-1] if ups else 0):
+        problems.append(f"log.csv ends at update {ups[-1] if ups else 0}, before the checkpoint of update {latest}")
     return Continuity(not problems, ups[-1] if ups else 0, problems)
 
 
 def progress_rows(run_dir) -> list:
-    """progress.csv rows (update, steps, time, segment), the last of each update (the one a resume kept)."""
+    """progress.csv rows (update, steps, time, segment), the last of each update (the one a resume kept). Rows of a
+    segment past the update a later segment resumed from are work a lost session threw away; they are left out."""
     try:
         text = (Path(run_dir) / PROGRESS).read_text(encoding="utf-8")
     except FileNotFoundError:
         return []
+    starts = {int(s["segment"]): int(s["update"]) for s in read_jsonl(Path(run_dir) / SEGMENTS)
+              if s.get("event") == "start"}
     by = {}
     for r in log_rows(text):
-        by[int(r["update"])] = {"update": int(r["update"]), "steps": int(r["steps"]), "time": float(r["time"]),
-                                "segment": int(r["segment"])}
+        u, seg = int(r["update"]), int(r["segment"])
+        if any(k > seg and resumed < u for k, resumed in starts.items()):
+            continue
+        by[u] = {"update": u, "steps": int(r["steps"]), "time": float(r["time"]), "segment": seg}
     return [by[u] for u in sorted(by)]
 
 
