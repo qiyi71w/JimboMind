@@ -83,7 +83,8 @@ if [ ! -f "$envdir/.ready" ]; then
   P=$envdir/.venv/bin/python
   uv pip install -q --python "$P" --index-strategy unsafe-best-match --extra-index-url "$index" \
     "$torch" numpy pyyaml zstandard
-  uv pip install -q --python "$P" --no-deps "$root/pkgs/$wheel" "$envdir/agent" "$envdir/jimbomind"
+  # --no-sources: the fork's agent/ names antezero-sim as a uv workspace member; the wheel above stands in for it.
+  uv pip install -q --python "$P" --no-deps --no-sources "$root/pkgs/$wheel" "$envdir/agent" "$envdir/jimbomind"
   touch "$envdir/.ready"
 fi
 "$envdir/.venv/bin/python" - <<'PY'
