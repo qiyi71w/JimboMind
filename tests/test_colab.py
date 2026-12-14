@@ -639,3 +639,13 @@ def test_a_lineage_with_an_assumed_rate_charge_says_it_is_estimated(tmp_path):
     assert s["charge_method"] == "assumed rate"
     res = json.loads((ctl.cfg.home / "runs/r/results.json").read_text())
     assert res["lineage"]["final"] and res["lineage"]["estimated"]
+
+
+def test_the_project_total_says_when_another_run_was_charged_an_estimate():
+    def session(name, run, method):
+        return {"session": name, "assigned_at": 0.0, "ended_at": 3600.0, "charge": 1.0, "charge_method": method,
+                "tasks": [{"task": run, "run": run, "start": 0.0, "pool": "p"}]}
+    data = {"sessions": [session("a", "older", "assumed rate"), session("b", "r", "balance")], "runs": {}}
+    line = L.lineage(data, "r", 7200.0, {})
+    assert (line["cu"], line["estimated"]) == (1.0, False)
+    assert (line["project_cu"], line["project_estimated"]) == (2.0, True)
