@@ -246,10 +246,18 @@ struct HalfTally {
 impl HalfTally {
 	fn add(&mut self, r: &Value) {
 		self.games += 1;
-		match r["outcome"].as_str() {
-			Some("completed") => self.completed += 1,
-			Some("truncated") => self.truncated += 1,
-			Some("diverged") => {
+		// A game that stopped at the step limit without a stop of its own is truncated, also in records written
+		// before the outcome said so (they said `completed`).
+		let outcome = match r["outcome"].as_str() {
+			Some("completed") if r["end"] == "step_limit" => "truncated",
+			Some(o) => o,
+			None => "?",
+		};
+		let completed = outcome == "completed";
+		match outcome {
+			"completed" => self.completed += 1,
+			"truncated" => self.truncated += 1,
+			"diverged" => {
 				let kind = r["divergence"]["kind"].as_str().unwrap_or("?").to_string();
 				*self.diverged.entry(kind).or_default() += 1;
 			}
@@ -259,7 +267,7 @@ impl HalfTally {
 			.ends
 			.entry(r["end"].as_str().unwrap_or("?").to_string())
 			.or_default() += 1;
-		if r["outcome"] == "completed" && r["judges"]["agree"] == true {
+		if completed && r["judges"]["agree"] == true {
 			self.judges_agree += 1;
 		}
 		if r["judges"]["vanilla"]["won"] == true {
@@ -282,7 +290,7 @@ impl HalfTally {
 		if n(&r["attempts"]) > 1 {
 			self.retried += 1;
 		}
-		if r["outcome"] == "completed" {
+		if completed {
 			let vs = f(&r["time"]["vanilla_game_s"]);
 			self.vanilla_s.push(vs);
 			let c = n(&r["commands"]);
