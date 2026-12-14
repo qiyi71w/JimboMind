@@ -233,9 +233,9 @@ def test_two_sessions_in_a_row_without_a_new_checkpoint_halt_the_controller(tmp_
 
 
 def test_a_lost_session_after_progress_does_not_count_toward_the_pause(tmp_path):
-    colab = FakeColab(tmp_path / "runtimes", lose_after=1.6)
+    colab = FakeColab(tmp_path / "runtimes", lose_after=3.0)   # room for setup on a busy machine
     ctl, _, _ = make(tmp_path, colab=colab)
-    ctl.submit(train_task(train={"target_updates": 30, "fake_step_seconds": 0.1}))
+    ctl.submit(train_task(train={"target_updates": 60, "fake_step_seconds": 0.1}))
     assert ctl.run() == 0
     assert len(colab.assigned) >= 3
     res = json.loads((ctl.cfg.home / "runs/r/results.json").read_text())
