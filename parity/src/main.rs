@@ -1,26 +1,36 @@
 //! `jimbomind-parity`: admission parity of the AnteZero simulator (the project fork's engine and its training
 //! wrapper) against the vanilla game run headless, the wrapper's hidden-information check on the parity positions,
-//! and the wrapper diagnostics, on admission parity (vanilla reference) or on an evaluation run (engine proxy).
+//! and the wrapper diagnostics, on admission parity (vanilla reference) or on an evaluation run (engine proxy); the
+//! endgame fixtures on the training layer, the simulator's statistics and the vanilla game; and the real-client smoke,
+//! which plays the vanilla game's games again in the real game (`parity/client/replay.py`) and compares them.
 //!
 //! ```text
 //! jimbomind-parity admission --out DIR --wheel PATH [--per-deck 100] [--workers 8] [--max-steps 3000]
 //!                            [--inject-rate 0.15] [--resamples 2] [--only ID ...]
 //! jimbomind-parity report --out DIR
 //! jimbomind-parity diagnose --run RUN_DIR [--json]
+//! jimbomind-parity fixtures-build --out DIR
+//! jimbomind-parity fixtures-run --fixtures DIR --out DIR --wheel PATH
+//! jimbomind-parity smoke --out DIR [--per-deck 2] [--max-steps 3000]
+//! jimbomind-parity client-report --run DIR
 //! jimbomind-parity version
 //! ```
 //!
-//! `admission` and `version` need Windows with the game's `lua51.dll` (`BALATRO_LUA51`) and its extracted scripts
-//! (`BALATRO_SRC`); `diagnose` and `report` run anywhere.
+//! `admission`, `fixtures-build`, `fixtures-run`, `smoke` and `version` need Windows with the game's `lua51.dll`
+//! (`BALATRO_LUA51`) and its extracted scripts (`BALATRO_SRC`); `diagnose`, `report` and `client-report` run anywhere.
 
+mod client;
 mod diag;
 mod duo;
 mod engine_half;
+mod fixtures;
+mod games;
 mod hidden;
 mod judge;
 mod plan;
 mod proxy;
 mod report;
+mod smoke;
 mod vanilla;
 mod wrapper;
 mod wrapper_half;
@@ -100,6 +110,23 @@ impl Played {
 
 fn hex(bytes: &[u8]) -> String {
 	bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn hex_sha256(bytes: &[u8]) -> String {
+	hex(&Sha256::digest(bytes))
+}
+
+/// A Lua long string literal holding `s` exactly: its level is the first whose closing bracket `s` does not hold, and
+/// a newline follows the opening bracket, which Lua drops, so that a newline starting `s` is kept.
+pub fn lua_long_string(s: &str) -> String {
+	let mut eq = String::new();
+	loop {
+		let close = format!("]{eq}]");
+		if format!("{s}{close}").find(&close) == Some(s.len()) {
+			return format!("[{eq}[\n{s}{close}");
+		}
+		eq.push('=');
+	}
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
@@ -641,10 +668,107 @@ fn cmd_version(a: &Args) -> Result<ExitCode, Box<dyn Error>> {
 	Ok(ExitCode::SUCCESS)
 }
 
+fn cmd_fixtures_build(a: &Args) -> Result<ExitCode, Box<dyn Error>> {
+	let out = a.out()?;
+	let manifest = fixtures::build(&out, identity(None)?)?;
+	for f in manifest["fixtures"].as_array().into_iter().flatten() {
+		println!(
+			"{} {} {}",
+			f["file"].as_str().unwrap_or("?"),
+			f["sha256"].as_str().unwrap_or("?"),
+			f["about"]
+		);
+	}
+	Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_fixtures_run(a: &Args) -> Result<ExitCode, Box<dyn Error>> {
+	let out = a.out()?;
+	let dir = a
+		.value("--fixtures")
+		.ok_or("--fixtures DIR (as fixtures-build wrote it) is required")?;
+	let wheel = a
+		.value("--wheel")
+		.map(PathBuf::from)
+		.ok_or("--wheel PATH (the simulator wheel under test) is required")?;
+	let passed = fixtures::run(Path::new(dir), &out, identity(Some(&wheel))?)?;
+	print!("{}", fs::read_to_string(out.join("fixtures-report.txt"))?);
+	Ok(if passed { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+fn cmd_smoke(a: &Args) -> Result<ExitCode, Box<dyn Error>> {
+	let out = a.out()?;
+	fs::create_dir_all(&out)?;
+	let per_deck: usize = a.parsed("--per-deck", smoke::SMOKE_PER_DECK)?;
+	let max_steps: usize = a.parsed("--max-steps", 3000)?;
+	let current = identity(None)?;
+	let meta_path = out.join("meta.json");
+	if meta_path.exists() {
+		let meta = read_meta(&out)?;
+		if meta["plan"] != smoke::SMOKE_PLAN
+			|| meta["per_deck"] != json!(per_deck)
+			|| meta["max_steps"] != json!(max_steps)
+		{
+			return Err(format!("{} was started with other settings: {meta}", out.display()).into());
+		}
+		for (part, then, now) in [
+			("vanilla game", &meta["vanilla"], &current["vanilla"]),
+			("tool build", &meta["tool"], &current["tool"]),
+		] {
+			if then != now {
+				return Err(format!("{} was started on another {part}: {then} (now {now})", out.display()).into());
+			}
+		}
+	} else {
+		let mut meta = current;
+		meta["plan"] = Value::from(smoke::SMOKE_PLAN);
+		meta["per_deck"] = json!(per_deck);
+		meta["max_steps"] = json!(max_steps);
+		fs::write(&meta_path, serde_json::to_string_pretty(&meta)? + "\n")?;
+	}
+	let mut vanilla = None;
+	let mut ends: BTreeMap<String, usize> = BTreeMap::new();
+	for g in smoke::plan(per_deck) {
+		if !smoke::recorded(&out, &g.id) {
+			let rec = smoke::play(&mut vanilla, &g, max_steps, &out)?;
+			println!(
+				"{} {} {} commands={} ante={}",
+				g.id,
+				g.seed,
+				rec["end"].as_str().unwrap_or("?"),
+				rec["commands"],
+				rec["max_ante"]
+			);
+		}
+		let rec = read_json(&games::game_dir(&out, &g.id).join("record.json"))?;
+		*ends.entry(rec["end"].as_str().unwrap_or("?").to_string()).or_default() += 1;
+	}
+	println!("recorded: {ends:?}");
+	Ok(ExitCode::SUCCESS)
+}
+
+fn read_json(path: &Path) -> Result<Value, String> {
+	let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+	serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn cmd_client_report(a: &Args) -> Result<ExitCode, Box<dyn Error>> {
+	let run = a.value("--run").ok_or("--run DIR is required")?;
+	Ok(if client::report(Path::new(run))? {
+		ExitCode::SUCCESS
+	} else {
+		ExitCode::FAILURE
+	})
+}
+
 const USAGE: &str = "usage: jimbomind-parity admission --out DIR --wheel PATH [--per-deck 100] [--workers 8] \
 	[--max-steps 3000] [--inject-rate 0.15] [--resamples 2] [--only ID ...]
        jimbomind-parity report --out DIR
        jimbomind-parity diagnose --run RUN_DIR [--json]
+       jimbomind-parity fixtures-build --out DIR
+       jimbomind-parity fixtures-run --fixtures DIR --out DIR --wheel PATH
+       jimbomind-parity smoke --out DIR [--per-deck 2] [--max-steps 3000]
+       jimbomind-parity client-report --run DIR
        jimbomind-parity version [--wheel PATH]";
 
 fn main() -> ExitCode {
@@ -659,6 +783,10 @@ fn main() -> ExitCode {
 		"worker" => cmd_worker(&a),
 		"report" => cmd_report(&a),
 		"diagnose" => cmd_diagnose(&a),
+		"fixtures-build" => cmd_fixtures_build(&a),
+		"fixtures-run" => cmd_fixtures_run(&a),
+		"smoke" => cmd_smoke(&a),
+		"client-report" => cmd_client_report(&a),
 		"version" => cmd_version(&a),
 		_ => {
 			eprintln!("{USAGE}");
@@ -670,6 +798,23 @@ fn main() -> ExitCode {
 		Err(e) => {
 			eprintln!("jimbomind-parity {cmd}: {e}");
 			ExitCode::from(2)
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::lua_long_string;
+
+	#[test]
+	fn a_long_string_closes_where_the_text_ends() {
+		for s in ["plain", "a]]b", "ends with ]", "]=]", "x]=", "\nstarts with a newline"] {
+			let lit = lua_long_string(s);
+			let level = lit[1..].find('[').expect("an opening bracket");
+			let close = format!("]{}]", "=".repeat(level));
+			let body = &lit[level + 3..];
+			assert_eq!(body.find(&close), Some(s.len()), "{s:?} in {lit:?}");
+			assert_eq!(&body[..s.len()], s);
 		}
 	}
 }

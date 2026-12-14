@@ -13,6 +13,7 @@ oracle = { git = "https://github.com/qiyi71w/antezero", rev = "424b8210e83dfd533
 sim = { git = "https://github.com/qiyi71w/antezero", rev = "424b8210e83dfd533b8e994e6530019596acc850", features = ["trace-keys"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 sha2 = "0.11.3"
+flate2 = "1.1.11"
 
 [profile.release]
 opt-level = 3

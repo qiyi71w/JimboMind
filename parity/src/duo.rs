@@ -111,6 +111,33 @@ impl<'v> Duo<'v> {
 		Ok(d)
 	}
 
+	/// The lockstep from a run the vanilla game loaded from a save (`dump`, its state after loading) and the engine
+	/// read back from that state (`g`). The two are compared on their state only here: loading a save leaves a
+	/// timeline of its own that a run read from a dump does not have.
+	pub fn loaded(v: &'v mut Vanilla, mut g: Game, dump: Value, first: String) -> Result<Duo<'v>, Stop> {
+		g.set_tracing(true);
+		if let Comparison::Diverged(m) = difftest::compare(&g, &dump, Checks::StateOnly) {
+			return Err(Stop::Diverged {
+				kind: "readback",
+				detail: format!("the engine's read-back of the loaded save differs from it: {m}"),
+			});
+		}
+		Ok(Duo {
+			sim_judge: Judge::new(g.run.ante),
+			vanilla_judge: Judge::new(dump_ante(&dump)),
+			max_ante: g.run.ante,
+			v,
+			g,
+			dump,
+			codes: vec![first],
+			commands: 0,
+			timed: 0,
+			frame_offsets: 0,
+			untimed_game_over: 0,
+			legal: LegalStats::default(),
+		})
+	}
+
 	/// Performs `cmd` in both engines and compares them. Each judge sees its side's new state first, so a game
 	/// that ends differently on the two sides is recorded with both results.
 	pub fn apply(&mut self, cmd: Command) -> Result<(), Stop> {

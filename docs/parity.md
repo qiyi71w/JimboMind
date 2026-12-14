@@ -1,6 +1,6 @@
 # 原版对拍
 
-`jimbomind-parity`（仓库中的 `parity/`，Rust）在本机 Windows 上把模拟器与无界面原版逐步对拍，在对拍局面上检验封装层观测的隐藏信息，并统计封装层诊断。它也能在一次评测运行（如开发面板评测）的记录上统计封装层诊断，那时以底层引擎的合法动作代替原版的合法动作。
+`jimbomind-parity`（仓库中的 `parity/`，Rust）在本机 Windows 上把模拟器与无界面原版逐步对拍，在对拍局面上检验封装层观测的隐藏信息，并统计封装层诊断。它也能在一次评测运行（如开发面板评测）的记录上统计封装层诊断，那时以底层引擎的合法动作代替原版的合法动作。此外它做出残局夹具并在三层上检查，并把原版的对局交给真实客户端重放比较。
 
 被测对象是本项目 AnteZero 分叉的一个提交：底层引擎 `Game`，以及训练器接入的封装层 `BalEnv`（Python 中的 `BalatroCoreEnv`）。工具编译时钉在这个提交上（`parity/Cargo.toml` 的 `rev` 与 `src/main.rs` 的 `FORK_COMMIT`），版本见[安装与更新](install.md)。
 
@@ -71,6 +71,41 @@
 
 不一致的局把历史（起始行加逐条动作代码）写到 `histories/`，可以用分叉的 `replay` 工具重放定位。工具对任何偏差都判为不通过，不替人定性：偏差是否为实质偏差，按[术语表](../GLOSSARY.md)判断。非实质的规则偏差登记后排期修复；修复在分叉中完成，换新版本后两半重跑。
 
+## 残局夹具
+
+`fixtures-build` 在无界面原版里做出 4 个金注红牌组存档（版本 `endgame-fixtures-v1`），都停在第 8 底注的 Boss 之前。做法是原版开一局（种子按夹具名散列，取训练桶），由游戏自己的 `save_run` 写出存档文本，只改其中的数据值：底注、回合数、盲注状态、Boss、每回合出牌与弃牌次数、金钱、各牌型的筹码与倍率。改完像游戏一样压缩，写成 `.jkr`。`mr_bones` 在存档前按注入的方式加一张 Mr. Bones。不使用调试菜单的 "Win this Run"。
+
+| 夹具 | 第 8 底注 Boss | 设计 | 预期判定 |
+| --- | --- | --- | --- |
+| `lose` | Cerulean Bell | 每手远低于 400,000 | 负 |
+| `win` | Violet Vessel | 任何一手都是 1e24 | 胜；训练层一路打过第 16 底注 Boss |
+| `mr_bones` | Verdant Leaf | 只打出 200,000，由 Mr. Bones 救下 | 胜 |
+| `endless_loss` | Verdant Leaf | 405,000 过 Boss，接着在无尽模式第一个盲注（460,000）输掉 | 胜（评测在通关处停止） |
+
+`fixtures.json` 记下每个夹具的文件、SHA-256、种子、全部编辑（路径、原值、新值）和预期结果，`<名>.base.txt` 是编辑前的存档文本。
+
+`fixtures-run` 先按 `fixtures.json` 核对夹具的 SHA-256，再在三层上检查每个夹具：
+
+- 训练层：封装层用 AnteZero 基线的训练设置（通关后在无尽模式打到第 16 底注 Boss 倒下、跳过游戏自身的卡死、3000 步）从夹具开打。记录的胜负、最后的底注须符合预期，独立判定器须同意，胜局判在底注 8→9 的那一步。
+- 模拟器统计：封装层在评测设置下（通关即止）对局，独立判定器从轨迹判定，须与封装层自己的胜负和预期一致。
+- 原版：夹具按游戏继续存档的方式载入（`G:start_run{savetext}`），模拟器从载入后的原版局面读回（`Game::from_dump`，即分叉的 `load_state`）。原版执行训练层实际走的底层动作，每个动作后与底层引擎比较局面（不比时间线），独立判定器读原版局面判定。通关即止；`endless_loss` 继续到游戏结束，只作证据。
+
+三层都对才算通过。驱动在能出牌时出得分最高的一手，否则依次优先选盲注、离开商店、跳过卡包、结算，再否则取第一个动作。游戏自己的 `won` 标志照记，不用于判定：原版输给最终 Boss 时它同样为真。报告写到 `fixtures-report.json` 与 `fixtures-report.txt`，各夹具的历史与原版局面写到 `games/<名>/`，供真实客户端重放。
+
+## 真实客户端冒烟
+
+真实客户端是装了 Lovely、Steamodded 和 BalatroBot 的游戏，不是原版。它经分叉的桥（`antezero_bridge`）与同一提交的伴随模组驱动：每个动作走伴随模组的 `az_act`，执行方式与无界面原版相同，导出的局面也是同一格式。
+
+- `smoke` 按计划 `client-smoke-v1` 在原版上打 15 副牌组各 2 局（金注，种子按标签取训练桶），驱动是分叉的随机测试策略，不注入，历史和逐步局面写到 `games/`。
+- `parity/client/replay.py` 在客户端上按同样的起始和动作重放 `smoke` 或 `fixtures-run` 的各局，写下逐步局面。
+- `client-report` 逐步比较两侧的规范局面（与准入对拍比较的字段相同），两侧各用独立判定器判定，并记录游戏的 `won` 标志。差异按字段模式（路径中的位置号写作 `#`，如 `deck.#.added`）汇总到全部局和每一局。
+
+工具只报告差异，不替人定性。每个差异模式对照 Jackdaw 的偏差目录（它覆盖同一套模组版本）归为已解释或未解释；未解释的再定位到桥、模组或规则，只有规则问题进入实质偏差流程。
+
+Steamodded 有自己的存档格式（卡区、卡牌能力和若干运行字段是原版存档里没有的），继续不了原版存档，所以客户端不载入原版夹具，而是按 `fixtures.json` 里的同一配方自己做：同样的种子、牌组和注，同样加入 Mr. Bones，同样用 `JM_EDIT` 编辑游戏写出的存档，再按继续存档的方式载入。`client-fixture.json` 记录这份存档文本的 SHA-256，以及它的编辑（路径、原值、新值）是否与原版夹具完全相同；不同即判夹具不通过。
+
+重放只执行记录的动作，客户端的种子和牌序不会交给任何智能体。客户端跑在自己的 `APPDATA` 副本上，不读写玩家的档案和存档。
+
 ## 命令
 
 ```text
@@ -78,14 +113,23 @@ jimbomind-parity admission --out DIR --wheel PATH [--per-deck 100] [--workers 8]
                            [--inject-rate 0.15] [--resamples 2] [--only ID ...]
 jimbomind-parity report --out DIR
 jimbomind-parity diagnose --run RUN_DIR [--json]
+jimbomind-parity fixtures-build --out DIR
+jimbomind-parity fixtures-run --fixtures DIR --out DIR --wheel PATH
+jimbomind-parity smoke --out DIR [--per-deck 2] [--max-steps 3000]
+jimbomind-parity client-report --run RUN_DIR
 jimbomind-parity version [--wheel PATH]
+python parity/client/replay.py --run RUN_DIR --game GAME_DIR --appdata APPDATA_DIR --mod-src MOD_DIR [--only ID ...]
 ```
 
 - `admission`：按计划把未记录的局分给 `--workers` 个子进程，每局一行追加到 `games-<k>.jsonl` 并同步到磁盘，最后写出 `report.json` 与 `report.txt`。`--wheel` 是被测模拟器的 wheel，必须给出。中断后对同一目录重跑即续跑，只补没有记录的局；设置、模拟器（提交与 wheel 的 SHA-256）、原版游戏文件或工具提交不同时拒绝运行。工作进程崩溃时，崩溃所在的局从头重放，同一局崩溃 3 次即记为环境故障；每次崩溃都计入按类别的故障统计（`worker_crash`）。`meta.json` 记下计划、设置、工具构建（可执行文件的 SHA-256、构建所用的 JimboMind 提交和编译器）、模拟器提交与 wheel 的 SHA-256，以及 `lua51.dll` 和游戏脚本的哈希。动作上限按底层动作（底层引擎一半）或封装层步数（封装层一半）计。
 - `report`：重新汇总已有记录。
 - `diagnose`：在 `jimbomind eval` 的运行目录上统计封装层诊断（代理）。逐局按记录的评测设置在封装层上重放，不论结局：智能体或环境故障结束的局重放到故障为止，按结局列出记录数。记录的模拟器提交必须与工具编译时的提交相同。
+- `fixtures-build`、`fixtures-run`：做出残局夹具、在三层上检查（见上）。`fixtures-run` 的 `--wheel` 同 `admission`，只用来标识被测模拟器。
+- `smoke`：按冒烟计划在原版上对局。中断后对同一目录重跑即续跑，设置不同时拒绝运行；原版出错的局从头重打，最多 3 次。
+- `client-report`：比较 `smoke` 或 `fixtures-run` 运行目录里两侧的局面，写出 `client-report.json` 与 `client-report.txt`。全部局重放完整、局面逐步相同、两侧判定一致（夹具还须符合预期）才算通过。
+- `replay.py`：在 Windows 上用装好桥的 Python 运行，客户端的准备见[安装与更新](install.md#真实客户端)。已完整重放的局不再重放，未完成的从头重放；游戏或桥出错时重启游戏，同一局最多试 3 次。`client-meta.json` 记下桥、BalatroBot、Lovely、各模组目录和游戏文件的哈希。
 - `version`：输出构建与游戏文件的标识，并试载无界面原版。
 
-`admission` 和 `version` 需要 Windows 和游戏文件；`report`、`diagnose` 在任何平台都能运行。构建与游戏文件的准备见[安装与更新](install.md#原版对拍工具)。
+`admission`、`fixtures-build`、`fixtures-run`、`smoke` 和 `version` 需要 Windows 和游戏文件；`report`、`diagnose`、`client-report` 在任何平台都能运行。构建与游戏文件的准备见[安装与更新](install.md#原版对拍工具)。
 
 报告的耗时：`vanilla_game_s` 只计原版执行开局、动作和注入的时间（即无界面原版的单局耗时），不含读取合法动作和模拟器侧的检查；`wall_s` 为整局墙钟。

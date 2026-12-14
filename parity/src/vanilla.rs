@@ -39,6 +39,8 @@ impl fmt::Display for VanillaFault {
 	}
 }
 
+impl std::error::Error for VanillaFault {}
+
 /// Time spent in the vanilla game.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VanillaTime {
@@ -71,6 +73,22 @@ impl Vanilla {
 		self.time.game += t.elapsed();
 		let reply = reply.map_err(|e| VanillaFault::Lua(e.to_string()))?;
 		serde_json::from_str(&reply).map_err(|e| VanillaFault::Reply(format!("state dump: {e}")))
+	}
+
+	/// Runs Lua code in the game's state.
+	pub fn exec(&mut self, lua: &str) -> Result<(), VanillaFault> {
+		let t = Instant::now();
+		let r = self.o.exec(lua);
+		self.time.game += t.elapsed();
+		r.map_err(|e| VanillaFault::Lua(e.to_string()))
+	}
+
+	/// The string a Lua chunk returns (`return ...`).
+	pub fn eval(&mut self, lua: &str) -> Result<String, VanillaFault> {
+		let t = Instant::now();
+		let r = self.o.eval(lua);
+		self.time.game += t.elapsed();
+		r.map_err(|e| VanillaFault::Lua(e.to_string()))
 	}
 
 	/// The legal action codes of the game as it is.

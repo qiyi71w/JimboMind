@@ -209,7 +209,7 @@ fn reorder_picks(env: &BalEnv, specs: &[i32], rng: &mut Xorshift) -> Vec<i32> {
 }
 
 /// The score of playing `code` (a play) on a copy of `g`.
-fn play_score(g: &Game, code: &str) -> Option<f64> {
+pub fn play_score(g: &Game, code: &str) -> Option<f64> {
 	let Ok(Action::Play(m)) = code.parse::<Action>() else {
 		return None;
 	};

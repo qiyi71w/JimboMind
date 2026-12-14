@@ -30,7 +30,7 @@ const EXAMPLES: usize = 5;
 /// A line of the wrapper's script as the engine action it records (the fork's `script::Step` format: hand
 /// positions listed one by one), `None` for a line that is no engine action (`endless`, `dbg_skip_pack`,
 /// `dbg_reseed`, which the evaluation settings never take).
-fn script_action(line: &str) -> Option<Action> {
+pub fn script_action(line: &str) -> Option<Action> {
 	use sim::game::HandSort;
 	let mut words = line.split_whitespace();
 	let verb = words.next()?;

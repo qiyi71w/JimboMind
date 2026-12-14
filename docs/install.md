@@ -50,6 +50,33 @@ parity\target\release\jimbomind-parity.exe version
 
 `version` 输出可执行文件、`lua51.dll` 与游戏脚本的哈希，并试载无界面原版。`diagnose` 和 `report` 不需要游戏文件，在 Linux 上同样构建即可运行。
 
+## 真实客户端
+
+[真实客户端冒烟](parity.md#真实客户端冒烟)的 `parity/client/replay.py` 在 Windows 上驱动装了模组的游戏。模组版本固定为：
+
+| 组件 | 版本 | 来源 |
+| --- | --- | --- |
+| Lovely | 0.9.0 | Windows 发布包中的 `version.dll` |
+| Steamodded | `1.0.0~BETA-1503a` | 标签 `1.0.0-beta-1503a` 的源码包 |
+| BalatroBot | 1.5.2 | 1.5.2 发布的源码包（模组清单写的是 1.5.1）与 PyPI 上的 Python 包 |
+| 桥与伴随模组 | 分叉提交 `424b821` | 分叉的 `bridge/` 与 `mod/` |
+
+准备：
+
+1. 复制一份游戏目录，把 Lovely 的 `version.dll` 放进去。不要改自己的正式安装。
+2. 另建一个用户数据目录（下称 `APPDATA_DIR`），在 `APPDATA_DIR\Balatro\Mods` 下放 Steamodded（`smods`）和 BalatroBot（`balatrobot`）。伴随模组由桥在启动时从分叉的 `mod/` 装进去。`APPDATA_DIR\Balatro` 里放一份完成教程的 `settings.jkr` 和要用的档案目录，不要指向自己的正式用户数据目录。
+3. 装桥（需要 Python 3.14，它依赖 `balatrobot==1.5.2`），取出同一提交的伴随模组，然后重放：
+
+```powershell
+uv venv --python 3.14 venv-client
+uv pip install --python venv-client\Scripts\python.exe `
+  "antezero-bridge @ git+https://github.com/qiyi71w/antezero@424b8210e83dfd533b8e994e6530019596acc850#subdirectory=bridge"
+git clone https://github.com/qiyi71w/antezero <分叉目录>; git -C <分叉目录> checkout 424b8210e83dfd533b8e994e6530019596acc850
+venv-client\Scripts\python.exe parity\client\replay.py --run <运行目录> --game <游戏副本> --appdata <APPDATA_DIR> --mod-src <分叉目录>\mod
+```
+
+`replay.py` 设置 `APPDATA`、`LOVELY_MOD_DIR`、`BALATRO_GAME_DIR`，并关掉 SDL 的 HIDAPI 与 Raw Input 手柄驱动（`SDL_JOYSTICK_HIDAPI=0`、`SDL_JOYSTICK_RAWINPUT=0`）：在部分机器上它们会让装了 Steamodded 的游戏在第二次启动起建不出窗口（Steamodded issue 404、536），重放不用手柄。
+
 ## 更新
 
 - 模拟器换版本（换提交或重新构建 wheel）：构建新 wheel，用 `uv pip install --reinstall` 装进环境，之后的评测用新的 `--sim-wheel`。运行目录绑定模拟器版本，换版本后要用新的运行目录，旧目录不能续跑；记录只能在它们自己的模拟器版本上重放。换提交时，`parity/Cargo.toml` 的 `rev` 与 `parity/src/main.rs` 的 `FORK_COMMIT` 一起改成新提交，重新构建 `jimbomind-parity`，再跑一遍准入对拍。
