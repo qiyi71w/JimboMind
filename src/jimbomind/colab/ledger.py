@@ -155,20 +155,22 @@ def close(s: dict, usage, now: float, guesses: dict) -> None:
 def lineage(data: dict, run: str, now: float, guesses: dict) -> dict:
     """A training's lineage line: its source checkpoint, the steps and CU of this run, the lineage's total (the
     source lineage's CU plus this run's) and the project's total (every session, screened and measurement runs
-    included). `final` once every session the run used has its charge fixed."""
+    included). `final` once every session the run used has its charge fixed; `estimated` while any of their charges
+    is not a measured one (still running, an assumed rate, or conflicting rate samples)."""
     r = data["runs"].get(run, {})
     cu = spend(data, now, guesses, run=run)
     source = r.get("source")
     source_cu = 0.0
     if source and source.get("run") in data["runs"]:
         source_cu = lineage(data, source["run"], now, guesses)["lineage_cu"]
-    final = all(s.get("charge") is not None for s in data["sessions"]
-                if any(t.get("run") == run for t in s.get("tasks", [])))
+    used = [s for s in data["sessions"] if any(t.get("run") == run for t in s.get("tasks", []))]
     return {"run": run, "measurement": r.get("measurement", False), "source": source,
             "start_steps": r.get("start_steps"), "end_steps": r.get("end_steps"),
             "steps": (r.get("end_steps") or 0) - (r.get("start_steps") or 0),
             "cu": round(cu, 4), "lineage_cu": None if r.get("measurement") else round(source_cu + cu, 4),
-            "project_cu": round(spend(data, now, guesses), 4), "final": final}
+            "project_cu": round(spend(data, now, guesses), 4),
+            "final": all(s.get("charge") is not None for s in used),
+            "estimated": any(s.get("charge_method") not in ("balance", "rate") for s in used)}
 
 
 def summary(data: dict, caps: dict, now=None, guesses=None) -> dict:

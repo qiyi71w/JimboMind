@@ -943,17 +943,18 @@ class Controller:
     def confirm_drive(self, task) -> list:
         """At the end of a training: checks every kept checkpoint on the mirror against Drive afresh (one checked
         earlier may have changed there), and uploads again up to `upload_tries` times, from the mirror with the
-        runtime released (it has nothing left to do); the ones still not verified are returned."""
+        runtime released (it has nothing left to do). Each pass checks them all, so a training completes only after
+        one pass finds every one of them on Drive with its hash; the ones the last pass did not are returned."""
         rd = self.run_dir(task)
-        tr = _load_json(rd / "transfers.json", {})
-        tr["verified"] = {}
-        _save_json(rd / "transfers.json", tr)
         missing = []
         for attempt in range(self.cfg.upload_tries + 1):
             if attempt:
                 if self.state["session"]:
                     self.release("final Drive check")
                 self.sleep(self.cfg.upload_retry_seconds)
+            tr = _load_json(rd / "transfers.json", {})
+            tr["verified"] = {}
+            _save_json(rd / "transfers.json", tr)
             try:
                 self.upload(task)
             except RemoteError as e:

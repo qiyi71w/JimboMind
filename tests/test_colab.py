@@ -592,3 +592,50 @@ def test_the_cap_margin_leaves_out_a_runtime_now_charging_another_pool(tmp_path)
                                            {"task": "y", "run": "ry", "start": now, "pool": "other"}]})
     ctl.submit(train_task(train={"target_updates": 2}))
     assert ctl.run() == 0
+
+
+class FlipDrive(FakeDrive):
+    """Each hash listing reports one of two checkpoints wrong, in turn."""
+
+    def __init__(self, base):
+        super().__init__(base)
+        self.calls = 0
+
+    def sha256(self, relative):
+        out = super().sha256(relative)
+        self.calls += 1
+        bad = "ckpt_u00004.pt" if self.calls % 2 else "ckpt_u00008.pt"
+        if bad in out:
+            out[bad] = "0" * 64
+        return out
+
+
+class NoFirstSample(FakeColab):
+    """The account's usage cannot be read just before the first request."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.first = True
+
+    def usage(self):
+        if self.first:
+            self.first = False
+            return None
+        return super().usage()
+
+
+def test_a_training_completes_only_after_one_final_pass_finds_every_checkpoint_on_drive(tmp_path):
+    ctl, _, _ = make(tmp_path, drive=FlipDrive(tmp_path / "drive"))
+    ctl.submit(train_task())
+    assert ctl.run() == 1
+    assert "not verified on Drive" in ctl.state["halted"]
+
+
+def test_a_lineage_with_an_assumed_rate_charge_says_it_is_estimated(tmp_path):
+    ctl, _, _ = make(tmp_path, colab=NoFirstSample(tmp_path / "runtimes"))
+    ctl.submit(train_task(train={"target_updates": 2}))
+    assert ctl.run() == 0
+    [s] = ctl.ledger.read()["sessions"]
+    assert s["charge_method"] == "assumed rate"
+    res = json.loads((ctl.cfg.home / "runs/r/results.json").read_text())
+    assert res["lineage"]["final"] and res["lineage"]["estimated"]
