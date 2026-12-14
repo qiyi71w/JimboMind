@@ -1,0 +1,137 @@
+# Colab 训练与运行器
+
+训练在 Colab 单卡运行时上进行。一台常开的服务器跑控制端（`python3 -m jimbomind.colab`，只用标准库）：每个 Colab 账号一个控制端、一个任务队列，同一账号同一时刻只跑一件任务；两个账号的控制端可以同时跑互不依赖的任务，共用一本 CU 账本和封顶。运行时上跑训练驱动（`python -m jimbomind.train`）或一次评测。
+
+会话、镜像与续训的做法借鉴自 NeowMind 的 Colab 控制端（MIT 许可，版权归其作者）；运行名、目录、镜像目标、训练入口和检查点约定是本项目自己的。
+
+```mermaid
+flowchart LR
+  subgraph rt[Colab 运行时]
+    drv[训练驱动] --> run["runs/&lt;运行名&gt;"]
+    drv -- 每 1,000 次更新与终点 --> ev[开发面板评测]
+  end
+  subgraph srv[服务器]
+    ctl[控制端] --> mir[运行目录的镜像]
+    ctl --> led[(CU 账本)]
+  end
+  run -- rsync，每个新检查点及定时 --> mir
+  mir -- rclone，核对 SHA-256 --> drive[(Google Drive runs/&lt;运行名&gt;)]
+  mir -- 新会话放回 --> run
+  arc[(Drive archive/)] -- 代码包与 wheel，两端核对 SHA-256 --> rt
+```
+
+## 归档
+
+运行时只从归档安装，不在会话里编译。归档在 Drive 的 `archive/` 下，`archive/manifest.json` 记每个文件的 SHA-256：
+
+- 模拟器 wheel（`wheels/<分叉短提交>/…whl`）：本机按[安装与更新](install.md)构建，上传时核对 Drive 报告的 SHA-256。同一提交重新构建的 wheel 哈希不同，所以只归档、只安装保存下来的那一份。
+- 代码包（`code/jimbomind-<提交前 12 位>.tar.gz`）：本仓库某个提交的全部跟踪文件，加上分叉钉定提交的 `agent/`（训练器代码、基线配置、嵌入初值表、人类起始池）。`bundle` 只打已提交的 HEAD，工作树有未提交改动时拒绝。
+- 评测输入的检查点、训练种子样本等其他私有文件。
+
+```bash
+python -m jimbomind.colab bundle --fork <分叉 checkout> --out <目录>
+python -m jimbomind.colab archive-put --drive <remote>:<路径> --dir code <代码包>
+python -m jimbomind.colab archive-put --drive <remote>:<路径> --dir wheels/<分叉短提交> <wheel>
+python3 -m jimbomind.colab archive-get --config <控制端配置> <归档内路径>...   # 服务器上，取到 packages/ 并核对
+```
+
+控制端每次把包发往运行时之前，先核对服务器上那份的 SHA-256 与归档清单一致；运行时收到后再核对一次，不一致就删掉并报错。环境按代码包的哈希建在运行时的 `env/<哈希>/` 下：uv 建 Python 3.12 虚拟环境，装 `torch==2.15.0+cu132`、numpy、pyyaml、zstandard，再不带依赖地装 wheel、`agent/` 和本项目。同一会话里同一代码包只装一次。
+
+## 训练驱动
+
+```bash
+python -m jimbomind.train --spec run.json --runs <目录> --agent-dir <分叉>/agent --sim-wheel <wheel>
+```
+
+训练循环就是分叉 `antezero_agent` 的训练循环，训练器代码不改；驱动只接管保存、评测和运行记录。运行说明（JSON）给出运行名、AnteZero 配置文件（相对 `--agent-dir`）及 `key=value` 覆盖项、目标更新数，以及：
+
+| 项 | 默认 | 含义 |
+| --- | --- | --- |
+| `checkpoint_minutes` | 30 | 距上次保存满这么多分钟墙钟时保存一次 |
+| `milestone_every` | 1000 | 每这么多次更新保存一个里程碑 |
+| `declared_updates` | 无 | 运行配置中声明要保留的参数点，例如 `[8800, 8900, 9000]` |
+| `eval.every`、`eval.at_end` | 1000、是 | 在这些更新和终点做开发面板评测，两者重合时只做一次 |
+| `eval.per_deck`、`eval.batch` | 全面板、256 | 评测用的分层子集和批大小 |
+
+- 检查点即训练器的 `ckpt.pt`：模型、优化器、算法状态（学习率与 KL 调节）、计数器、环境的下一个开局种子（`next_seed`）、课程与完成表。每次保存另硬链接一份到 `ckpts/ckpt_uNNNNN.pt`，并在 `checkpoints.jsonl` 记下更新数、步数、`next_seed`、SHA-256、保存原因和日志偏移（当时 `log.csv` 的行数与字节数）。
+- 训练器自带的贪心评测、留存副本和 W&B 都关掉；学习率与起始池退火仍按配置的完整排程（基线为 20,000 次更新）计算，驱动到目标更新数就停。
+- 续训：同一条命令重跑即从 `ckpt.pt` 续训，训练器丢掉 `log.csv` 中检查点之后的行。每次启动在 `segments.jsonl` 记一条起点（更新数、`next_seed`、日志行数、GPU、torch），正常停下时记一条终点（原因、显存峰值）；`progress.csv` 记每次更新的时刻。
+- 停下：运行目录里出现 `STOP` 文件，或进程收到 SIGTERM，驱动在当前这次更新后保存并以退出码 143 结束；到达目标退出码为 0。
+- 开发面板评测：保存后以子进程调用 `jimbomind eval`（纯模型贪心，[评测](evaluation.md)），写在 `evals/uNNNNN/`。完成后逐局记录用 zstd 打包成 `records.jsonl.zst`（读回核对后删掉原文件），读数和耗时记入 `evals.jsonl`。续训时先补做已保存检查点上还没完成的评测，只补缺失的局。
+
+## 控制端
+
+```bash
+python3 -m jimbomind.colab submit <任务> --config <控制端配置>
+python3 -m jimbomind.colab run --config <控制端配置>
+python3 -m jimbomind.colab status|stop|resume|ledger --config <控制端配置>
+```
+
+一件任务：
+
+1. **抢卡。** 按任务的 GPU 型号（不写为 CPU 运行时）几路错开请求，先分到的留下，其余停掉。会话名以 `jimbomind-` 开头。下一件任务要别的型号时先放掉当前运行时。
+2. **准备。** 记下 GPU、驱动、CUDA 和 Colab 镜像标签，与上一个会话不同时在结果里标出（`environment_changed`）；发包、核对哈希、装环境，记下 torch 等版本。
+3. **放回。** 运行时上还没有这个运行目录时，把服务器的镜像放回去，`ckpt.pt` 指向镜像里最新的检查点，再用同一条命令起驱动，从那里续训。
+4. **运行中。** 每 30 秒查一次进程和显存占用；有新检查点、新段或到同步间隔（默认 10 分钟）就把运行目录拉回服务器镜像，再传到 Drive 的 `runs/<运行名>/`（不传 `ckpt.pt`、`last.pt` 和评测打包前的原始记录），rclone 核对大小和哈希后，逐个核对每个检查点在 Drive 上的 SHA-256 与驱动记录的一致。
+5. **留存。** 每次运行保留最近 3 个检查点、全部里程碑、声明的参数点和终点。清理其余检查点之前，到当时为止的里程碑、声明参数点和终点必须都已镜像，并在 Drive 上通过 SHA-256 核对；有一个没核对过，就先不清理。清理从运行时、镜像和 Drive 三处一起删，每次删除连同当时已核对的文件与哈希记入结果。
+6. **结束。** 驱动退出码 0 为完成：最后同步一次，核对更新数连续（`log.csv` 的 1..N 各出现一次，每段都从一个已保存检查点的更新数和 `next_seed` 起步），写谱系，接着做下一件或放卡。
+
+会话开到 23 小时时控制端写 `STOP`，驱动保存退出后换一台接着训，不等 Colab 收回。
+
+### 断线与恢复
+
+- 连接断了先在 2 分钟内重连；会话不在了或连不上就算丢失：还挂着的会话照样停掉，不为连不上的运行时付费。随后抢一台新的，从镜像续训。
+- 从丢失到新运行时上驱动起步的时间记为恢复耗时。
+- 连续 2 个会话都没有新的检查点（评测任务是没有新的记录）时，控制端停下并在 `status` 里说明原因，等开发者处理后 `resume`。
+- 任务可以带一次受控中断（`interrupt.after_update`，评测任务为 `after_records`）：运行到这一点、对应检查点已在 Drive 上核对过时，控制端直接停掉运行时，用来演练上面的恢复。
+
+### 空闲释放
+
+队列空了：策略 `release`（默认）马上放卡；`hold` 留着卡等新任务，空到 `idle_release_minutes`（默认 60）就放。放卡后列会话确认它已不在，确认不了就停下等开发者。
+
+## CU 记账与封顶
+
+- CU 按实际消耗记。两个账号也有其他项目在用，所以每个会话的扣费这样定：整个会话期间账号上没有别的运行时，取申请前与停掉后的余额差；否则取本会话给账号增加的每小时速率（分到之后的速率减去申请前一刻的速率）乘以占用时长。会话进行中按速率乘时长估算；还没测到速率时，按偏高的预设速率估。
+- 一个会话上做了几件任务时，按时间分摊：每件从开始到下一件开始，第一件从分到运行时算起，最后一件算到放卡。
+- 封顶：`caps.json` 给每个封顶池设上限，任务写明所属的池（`cap_pool`），也可以另设本任务的上限（`cap_cu`，用于调低的测试封顶）。池的花费按两个账号合计。花费加上本会话速率乘以停车余量（默认 10 分钟）达到上限时，控制端写 `STOP`，驱动保存退出，控制端最后同步一次并交出学习曲线，放卡后停下等开发者。
+- 谱系：每次训练记来源检查点、本次步数与 CU、谱系累计和全项目累计（含筛掉的训练）。探针、演练这类测量用的运行标为 `measurement`，CU 计入项目累计，不进谱系。
+- 账本（`ledger/ledger.json`）、各次会话的余额与速率采样都只存在服务器和私有 Drive 上；公开材料只写 CU 汇总。
+
+### 学习曲线
+
+每次同步后控制端从镜像生成 `curve.csv`，并传到 Drive 的 `reports/<运行名>/`：横轴为环境步数，另列更新数、训练 GPU 小时（驱动各段运行时间之和，含丢失会话里白跑的部分）、墙钟小时（自第一次启动起）、训练胜率（抽样，含起始池），以及做过开发面板评测处的全牌组读数和区间。
+
+## 服务器上要准备的
+
+- 专用用户，装 uv、rclone、rsync 和 OpenSSH；每个账号一个 colab CLI 包装脚本（把 `HOME` 指向该账号自己的令牌目录）；一把只给 `colab ssh` 用的 ed25519 密钥。
+- rclone 的 Drive 远端；凭据只在服务器上，运行时上不放任何凭据，只收到 SSH 公钥。
+- 目录 `<home>`：`code/current/src` 为控制端代码（从归档的代码包解出），`config/`、`packages/`（归档取回的文件与清单）、`ledger/`（账本与 `caps.json`）、`controllers/<名字>/`（状态、队列、SSH 日志）、`runs/<运行名>/`（镜像、上传核对记录、结果、日志、学习曲线）。
+
+控制端配置：
+
+```json
+{"name": "<名字>", "account": "<账号标签>", "colab": "<colab 包装脚本>", "identity": "<密钥>",
+ "home": "<home>", "drive": "<remote>:<路径>", "rclone": "<rclone>", "policy": "release"}
+```
+
+可选项：`idle_release_minutes`、`lanes`、`grab_hours`、`session_hours`、`sync_minutes`、`poll_seconds`、`usage_minutes`、`reconnect_seconds`、`stop_timeout_minutes`、`cap_margin_minutes`、`loss_limit`、`rate_guess`。
+
+训练任务：
+
+```json
+{"name": "probe-l4", "kind": "train", "run": "probe-l4", "gpu": "L4",
+ "bundle": "code/jimbomind-<提交>.tar.gz", "wheel": "wheels/<分叉短提交>/<wheel 文件名>",
+ "measurement": true, "cap_pool": "segment-1", "cap_cu": 5, "probe": {"warmup": 30},
+ "train": {"config": "configs/baseline_1024x64.yaml", "overrides": [], "target_updates": 130,
+           "eval": {"every": 1000, "at_end": true}}}
+```
+
+评测任务把 `train` 换成 `"eval": {"checkpoint": "<归档内路径>", "per_deck": null, "batch": 256}`。
+
+## 探针
+
+带 `probe` 的训练任务结束时，结果里给出：预热之后的端到端吞吐（环境步每秒，以及每次更新的秒数）、采样与学习各占的时间、torch 的显存峰值、`nvidia-smi` 看到的显存占用最大值，以及终点评测的耗时。准备耗时（分到运行时到起训练，分为发包、装环境、放回）、GPU 型号与驱动、所用 C3 和 CU 速率分别在结果的事件、运行说明和账本里。
+
+## 转回本机训练
+
+只能由开发者宣布。同一条驱动命令可在本机运行，先降配重测吞吐：覆盖项加 `microbatch_size=512 buf_device=cpu`。本机结果不与 Colab 结果配对；跑到一半的组在 Colab 恢复后补完，或整组在本机重跑。

@@ -33,6 +33,8 @@ uv pip install --python .venv/bin/python -e ".[agent]"
 
 `jimbomind eval` 和 `jimbomind replay` 的 `--sim-wheel` 必须指向已安装的那份 wheel：框架逐文件核对后，才把它的哈希写进记录。
 
+训练驱动（`python -m jimbomind.train`）另需 `jimbomind[train]`（pyyaml、zstandard），以及分叉同一提交的 `agent/` 目录（基线配置、嵌入初值表、人类起始池）。Colab 运行时上的环境由控制端从归档安装，见 [Colab 训练与运行器](colab.md)。
+
 ## 原版对拍工具
 
 [原版对拍](parity.md)的 `jimbomind-parity` 是 Rust 程序，跑准入对拍要在 Windows x86_64 上构建，需要：
