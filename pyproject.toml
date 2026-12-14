@@ -5,8 +5,8 @@ description = "Gold-stake evaluation harness for Balatro agents that see only pl
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"
-# The simulator (antezero-sim, a locally built wheel) and the AnteZero agent code are installed separately,
-# pinned to upstream 4475dad; see docs/development.md.
+# The simulator (antezero-sim, a locally built wheel) and the AnteZero agent code are installed separately, both from
+# the pinned commit of the project's AnteZero fork; see docs/install.md.
 dependencies = [
     "numpy>=2.0",
 ]

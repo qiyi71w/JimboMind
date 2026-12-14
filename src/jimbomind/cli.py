@@ -105,7 +105,8 @@ def cmd_invariance(a):
                            log=lambda m: print(m, file=sys.stderr))
     Path(a.out).write_text(json.dumps(res, indent=1) + "\n")
     print(f"{'PASSED' if res['passed'] else 'FAILED'}: {res['points']} points, {res['perturbations']} perturbations "
-          f"({res['discarded_perturbations']} discarded and drawn again), {res['differences']} differences")
+          f"({res['discarded_perturbations']} discarded and drawn again), {res['differences']} differences"
+          + (f"; no points of {', '.join(res['uncovered_categories'])}" if res["uncovered_categories"] else ""))
     for f in res["failures"][:20]:
         print(f"  point {f['point']} {f['opening']} ({f['category']}) perturbation {f['perturbation']}: "
               f"{', '.join(f['differs'])} {f['visible_keys'] or ''}")

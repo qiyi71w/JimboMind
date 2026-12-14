@@ -3,7 +3,7 @@
 ## 依赖
 
 - Linux x86_64，Python ≥ 3.12，[uv](https://docs.astral.sh/uv/)，构建 wheel 时需要 Docker。
-- 模拟器：本项目的 AnteZero 分叉 [`qiyi71w/antezero`](https://github.com/qiyi71w/antezero)，提交 `da62799052b707766feb8c1b0699ab74829441b0`。它在上游 `4475dad` 之上改了三处：训练开局只用训练桶种子；封装层能交出局面副本（`BalatroCoreEnv.game()`），也能原地重抽隐藏信息（`resample_hidden_into`）；封装层观测中的本底注优惠券要等商店展示后才给出。Rust 扩展 `antezero_sim` 在本机 manylinux 容器中编成一份 `abi3` wheel；运行版本记为"分叉提交 + 该 wheel 的 SHA-256"。wheel 不进仓库。
+- 模拟器：本项目的 AnteZero 分叉 [`qiyi71w/antezero`](https://github.com/qiyi71w/antezero)，提交 `1edc58493f11042a91d7c40895706ead19cd5bc6`。它在上游 `4475dad` 之上改了这几处：训练开局只用训练桶种子；封装层能交出局面副本（`BalatroCoreEnv.game()`），也能原地重抽隐藏信息（`resample_hidden_into`）；封装层观测中的本底注优惠券要等商店展示后才给出，石头牌不给点数和花色（大理石小丑生成的石头牌，点数花色随机，玩家看不到）。观测的布局和维度与上游相同。Rust 扩展 `antezero_sim` 在本机 manylinux 容器中编成一份 `abi3` wheel；运行版本记为"分叉提交 + 该 wheel 的 SHA-256"。wheel 不进仓库。
 - 智能体代码：同一提交的 `antezero-agent` Python 包（网络结构与检查点格式，与上游 `4475dad` 相同），从 Git 直接安装，不带依赖（它声明的 `wandb` 等训练依赖评测用不到）。
 - 智能体进程需要 `torch`（`jimbomind[agent]`）。
 
@@ -11,7 +11,7 @@
 
 ```bash
 git clone https://github.com/qiyi71w/antezero antezero
-git -C antezero checkout da62799052b707766feb8c1b0699ab74829441b0
+git -C antezero checkout 1edc58493f11042a91d7c40895706ead19cd5bc6
 mkdir -p wheel-build
 docker run --rm -v "$PWD/antezero:/io:ro" -v "$PWD/wheel-build:/out" -e CARGO_TARGET_DIR=/out/target \
   -e OWNER="$(id -u):$(id -g)" --entrypoint sh \
@@ -27,7 +27,7 @@ docker run --rm -v "$PWD/antezero:/io:ro" -v "$PWD/wheel-build:/out" -e CARGO_TA
 ```bash
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python wheel-build/wheels/antezero_sim-*.whl --no-deps \
-  "antezero-agent @ git+https://github.com/qiyi71w/antezero@da62799052b707766feb8c1b0699ab74829441b0#subdirectory=agent"
+  "antezero-agent @ git+https://github.com/qiyi71w/antezero@1edc58493f11042a91d7c40895706ead19cd5bc6#subdirectory=agent"
 uv pip install --python .venv/bin/python -e ".[agent]"
 ```
 

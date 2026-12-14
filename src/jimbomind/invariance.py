@@ -136,6 +136,8 @@ def collect_points(panel, settings, run_version, per_deck=20, seed=0, log=lambda
     """`per_deck` decision points for each deck of the panel from its games, an equal share for each category; a
     category a deck's games never reach leaves its share to the others (`shortfall`)."""
     rng = np.random.default_rng(seed)
+    if per_deck < 1:
+        raise ValueError(f"per_deck must be at least 1, not {per_deck}")
     quota = -(-per_deck // len(CATEGORIES))
     points, shortfall = [], {}
     for deck in dict.fromkeys(o.deck for o in panel.openings):
@@ -253,7 +255,10 @@ def check(points_doc, agent_cmd, settings, run_version, *, perturbations=4, salt
     finally:
         agent.close()
     n = len(points_doc["points"])
-    return {"format": RESULT_FORMAT, "passed": not failures, "points": n, "perturbations": n * perturbations,
+    # Passing needs the check to have covered every kind of decision point, not only to have found no difference.
+    uncovered = [c for c in CATEGORIES if not counts[c]["points"]]
+    return {"format": RESULT_FORMAT, "passed": not uncovered and not failures, "points": n,
+            "perturbations": n * perturbations, "uncovered_categories": uncovered,
             "discarded_perturbations": discarded, "differences": len(failures), "categories": counts,
             "failures": failures, "agent": hello["agent"], "device": hello["device"], "budget": units,
             "conversion_factor": budget.CONVERSION, "salt": salt, "run_version": run_version,

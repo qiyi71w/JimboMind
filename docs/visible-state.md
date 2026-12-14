@@ -25,7 +25,7 @@
 | `pack_interrupt`、`pack_size`、`pack_choices` | 打开的卡包从哪个画面打开、卡包张数、剩余可选张数 | 界面 |
 | `shop_open`、`shop_free`、`shop_d6ed`、`reroll_cost`、`reroll_cost_increase`、`free_rerolls`、`rr_reroll_cost`、`temp_reroll_cost`、`shop_joker_max`、`discount_percent`、`edition_rate`、`joker_rate`、`tarot_rate`、`planet_rate`、`spectral_rate`、`playing_card_rate`、`first_shop_buffoon` | 商店价格、重掷费用与免费次数、商店槽位、各类卡牌出现率、首个商店的小丑包是否已出现 | 界面、规则 |
 | `hand` | 手牌，按位置排列。面朝下的牌只给 `{"facing": "back"}` 和是否被选中 | 界面 |
-| `discard` | 本回合弃牌堆中玩家见过的牌，按弃牌顺序排列 | 历史 |
+| `discard` | 本回合弃牌堆中玩家见过的牌，按规范顺序排列（原版不显示弃牌堆的顺序）。面朝下弃掉的牌在暗牌 Boss 被禁用后也算见过：原版的牌组视图从那时起不再把它们算作剩余，玩家能推出它们是哪些牌，但推不出各自是哪次弃掉的 | 历史、界面 |
 | `unseen` | 玩家分辨不出的牌：抽牌堆、手牌中面朝下的牌、面朝下进入弃牌堆的牌，合成一个多重集，按规范顺序排列 | 界面（牌组剩余构成） |
 | `jokers` | 小丑，按位置排列；面朝下的小丑只给 `{"facing": "back"}` | 界面 |
 | `consumables` | 消耗牌 | 界面 |
@@ -35,14 +35,14 @@
 | `tags` | 持有的标签及轨道标签对应的牌型 | 界面 |
 | `orbital` | 本底注盲注选择画面上轨道标签对应的牌型 | 界面 |
 | `idol`、`idol_card`、`mail`、`mail_card`、`ancient`、`castle` | 偶像、邮寄返利、远古小丑、城堡本回合的目标；只在玩家能看到对应小丑（持有、在商店或卡包中）时给出，否则为 `null` | 界面 |
-| `available` | 当前允许的操作：底层引擎每个合法动作的动作名，涉及槽位的动作带槽位号（如 `buy 0`、`use 1`），不含选牌组合 | 操作 |
+| `available` | 当前允许的操作：底层引擎每个合法动作的动作名，涉及槽位的动作带槽位号（如 `buy 0`、`use 1`），不含选牌组合。底层引擎允许重排（移动小丑或手牌、整理手牌）但不把它们列为合法动作，所以它们不在其中 | 操作 |
 
 每张可见牌只给以下字段：
 
 | 牌的种类 | 字段 |
 | --- | --- |
 | 所有牌 | `key`、`edition`、`debuff`、`base_cost`、`extra_cost`、`cost`、`sell_cost`、`couponed` |
-| 扑克牌另加 | `card`、`rank`、`suit`、`seal`、`perma_bonus`、`forced_selection`、`played_this_ante`；手牌另加 `highlighted` |
+| 扑克牌另加 | `card`、`rank`、`suit`（石头牌不给）、`seal`、`perma_bonus`、`forced_selection`、`played_this_ante`；手牌另加 `highlighted` |
 | 小丑另加 | `mult`、`x_mult`、`extra_value`、`eternal`、`rental`、`extra`、`invis_rounds`、`yorick_discards`、`caino_xmult`、`loyalty_remaining`、`to_do_poker_hand`、`steel_tally`、`stone_tally`、`driver_tally`、`nine_tally`、`perishable`、`perish_tally`，即小丑牌面与说明上显示的数值 |
 | 消耗牌、优惠券、卡包另加 | `extra_value`、`booster_pos` |
 
@@ -51,7 +51,8 @@
 | 导出字段 | 不输出的原因 |
 | --- | --- |
 | `rng`（含种子和各随机流状态） | 本局种子、内部随机状态 |
-| `deck` 的顺序；面朝下的牌是哪一张 | 未揭示的牌序（构成以 `unseen` 多重集给出） |
+| `deck` 的顺序；面朝下的牌是哪一张；弃牌堆的顺序 | 未揭示的牌序（构成以 `unseen` 和 `discard` 多重集给出） |
+| 石头牌的 `card`、`rank`、`suit` | 石头牌不显示点数和花色；大理石小丑生成的石头牌点数花色随机，玩家从未见过 |
 | 商店画面以外的 `shop_*`、`used_packs`；展示前的 `voucher` | 未来商店 |
 | 对应小丑不可见时的 `idol`、`mail`、`ancient`、`castle` 等；`orbital_choices` 中未显示的项 | 界面上看不到的本回合目标 |
 | `sort_id`、各张牌的 `sort_id`、`hands_played_at_create`、`times_played`、`suit_nominal_original`、`added_to_deck`、`queue_negative_removal`、`wheel_flipped` | 内部计数与标记，其中卡牌创建计数会泄露未展示的生成次数 |
@@ -59,5 +60,5 @@
 
 ## 检验
 
-- 投影的单元测试在模拟器对局上核对：种子和随机状态不出现，面朝下的牌只占位，`unseen` 的张数等于抽牌堆加面朝下的牌，优惠券在商店展示前不给出，商店内容只在商店给出，各小丑的本回合目标只在该小丑可见时给出。
+- 投影的单元测试在模拟器对局上核对：种子和随机状态不出现，面朝下的牌只占位，`unseen` 的张数等于抽牌堆加面朝下的牌，优惠券在商店展示前不给出，商店内容只在商店给出，各小丑的本回合目标只在该小丑可见时给出；石头牌换一个点数花色、弃牌堆换一个顺序，投影逐字节不变。
 - [隐藏信息不变性检验](evaluation.md#隐藏信息不变性检验)用 `resample_hidden` 重抽隐藏部分，要求可见局面逐字节不变。它只能发现被重抽的隐藏项，覆盖不到投影漏放的其他字段；那部分靠上面的白名单审查。

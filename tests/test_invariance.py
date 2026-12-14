@@ -37,6 +37,13 @@ def test_an_agent_that_sees_only_visible_information_passes(points, agent):
     assert sum(c["perturbations"] for c in res["categories"].values()) == 40
 
 
+def test_a_check_that_covered_no_decision_point_does_not_pass(points):
+    with pytest.raises(ValueError):
+        invariance.collect_points(load_panel(), EvalSettings(), VERSION, per_deck=0)
+    res = invariance.check({**points, "points": []}, agent_cmd("random-legal"), EvalSettings(), VERSION)
+    assert not res["passed"] and res["uncovered_categories"] == list(invariance.CATEGORIES)
+
+
 def test_a_projection_that_leaks_the_draw_order_fails(points, monkeypatch):
     project = visible.project
 

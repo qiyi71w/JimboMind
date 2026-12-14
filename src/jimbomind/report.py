@@ -60,7 +60,8 @@ def build_report(run_dir) -> dict:
         "mean_actions": sum(r["n_actions"] for r in rs) / len(rs) if rs else None,
         "max_actions": max((r["n_actions"] for r in rs), default=None),
         "gpu": sorted({r["gpu"] for r in rs if r["gpu"]}),
-        "compute": _compute(rs),
+        # Runs from before the counting primitives (record-v1) recorded no use of them.
+        "compute": _compute(rs) if run["record_format"] == records.RECORD_FORMAT else None,
         "agent": run["agent"], "run_version": run["run_version"], "action_layer": run["action_layer"],
         "eval_settings": run["eval_settings"], "judge": run["judge"],
     }
@@ -136,7 +137,7 @@ def render(rep: dict) -> str:
                  f"env faults {len(rep['env_faults'])}  softlocks {rep['softlocks']}  "
                  f"replayed {rep['replayed_games']}")
     c = rep["compute"]
-    if c["decisions"]:
+    if c and c["decisions"]:
         lines.append(f"budget {c['budget']} units/game  used per game: mean {c['mean_units']:.4g}, max "
                      f"{c['max_units']:.4g}  refused calls {c['refused_calls']}")
         lines.append(f"decisions over the {1000 * c['outside_limit_seconds']:.0f} ms outside-primitive limit: "

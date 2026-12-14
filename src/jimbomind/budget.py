@@ -26,10 +26,11 @@ import numpy as np
 # costs this many shared-network samples. See docs/evaluation.md for the method and the measurement.
 CONVERSION = {
     "version": "conversion-v1",
-    "simulator_call_units": 6.53e-4,
+    "simulator_call_units": 1.09e-4,
     "measured": "2026-12-13, reference machine: NVIDIA GeForce RTX 5070 Ti Laptop GPU (bf16 autocast), "
-                "AMD Ryzen 9 9955HX3D; median of 9 repeats' ratios; repeat medians 7.8 us per simulator call, "
-                "12.2 ms per batch-1 forward",
+                "AMD Ryzen 9 9955HX3D; simulator: AnteZero fork 1edc584 (wheel sha256 d60d462b...), compatibility "
+                "checkpoint weights 21ce835d...; median of 9 repeats' ratios; repeat medians 1.17 us per simulator call "
+                "(Game.step on a game copy), 11.3 ms per batch-1 forward",
 }
 SIMULATOR_CALL_UNITS = CONVERSION["simulator_call_units"]
 # Wall time per decision allowed outside the primitives, on the reference machine.

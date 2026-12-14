@@ -5,8 +5,10 @@
 The positions are the decisions of development-panel games (the first `games` openings, taking the decks in turn),
 played under the evaluation settings by the invariance check's driver, which reaches shops, packs and later antes.
 
-- An internal simulator call is timed as one wrapper step (`SimEnv.step`, which also writes the arrays a following
-  forward reads) at every decision of those games, replayed from their openings.
+- An internal simulator call is timed as what the counting primitive charges for: one base-engine action
+  (`Game.step`) on a copy of the game at every decision of those games, replayed from their openings. The action is
+  one of the game's legal action codes drawn at random (in a round mostly plays and discards, so it includes the
+  scoring of a hand); the copy is made before the timing starts.
 - A shared-network forward is timed as the pure-model agent's forward (`GreedyPolicy`) on one sample (batch 1),
   host-to-device copy and the result's copy back included, over the same decisions in turn, after a warm-up. For
   reference it is also timed per sample in batches of 256.
@@ -41,18 +43,31 @@ def driver_games(panel, games, seed=0):
     return [(o, probe_game(o, EvalSettings(), rng, lambda actions, dump: None)) for o in order]
 
 
-def time_simulator_calls(games, positions=None) -> list:
-    """Seconds of each recorded step, replayed; with `positions`, appends the arrays before each step to it."""
+def decisions(games, seed=0) -> list:
+    """(arrays, game, code) at each decision of `games`, replayed from their openings: the agent's inputs, a copy of
+    the full game and one of its legal action codes drawn at random."""
+    rng = np.random.default_rng(seed)
     out = []
     for opening, actions in games:
         env, rows = SimEnv(EvalSettings()), _rows()
         env.reset(opening.deck, opening.seed, rows)
         for a, *picks in actions:
-            if positions is not None:
-                positions.append(tuple(r.copy() for r in rows))
-            t0 = time.perf_counter_ns()
+            game = env.game()
+            codes = game.legal_codes()
+            out.append((tuple(r.copy() for r in rows), game, codes[rng.integers(len(codes))]))
             env.step(a, picks, rows)
-            out.append((time.perf_counter_ns() - t0) / 1e9)
+    return out
+
+
+def time_simulator_calls(points) -> list:
+    """Seconds of one internal simulator call at each of `points` (from `decisions`): a clone of its game, made before
+    the timing starts, takes its action."""
+    out = []
+    for _, game, code in points:
+        g = game.clone()
+        t0 = time.perf_counter_ns()
+        g.step(code)
+        out.append((time.perf_counter_ns() - t0) / 1e9)
     return out
 
 
@@ -91,12 +106,12 @@ def measure(panel, checkpoint, run_version, *, games=30, repeats=9, forwards=100
 
     policy = GreedyPolicy(checkpoint, device, autocast)
     played = driver_games(panel, games, seed)
-    positions = []
-    time_simulator_calls(played, positions)
+    points = decisions(played, seed)
+    positions = [p[0] for p in points]
     log(f"{len(played)} games, {len(positions)} decisions")
     runs = []
     for r in range(repeats):
-        sim = time_simulator_calls(played)
+        sim = time_simulator_calls(points)
         fwd = time_forwards(policy, positions, forwards)
         fwd_batched = time_forwards(policy, positions, max(forwards // 10, 10), batch=BATCH)
         run = {"simulator_call_median_s": statistics.median(sim), "simulator_calls": len(sim),
@@ -111,7 +126,8 @@ def measure(panel, checkpoint, run_version, *, games=30, repeats=9, forwards=100
         "simulator_call_units": statistics.median(r["ratio"] for r in runs),
         "method": {"games": games, "decisions": len(positions), "repeats": repeats, "forwards": forwards,
                    "seed": seed, "statistic": "median over repeats of (median simulator call / median forward)",
-                   "simulator_call": "one wrapper step at each decision of the driver's dev-panel games",
+                   "simulator_call": "one base-engine action (Game.step, a random legal code) on a copy of the "
+                                     "game at each decision of the driver's dev-panel games",
                    "forward": "pure-model GreedyPolicy forward, batch 1, host copies included"},
         "repeats": runs,
         "environment": {"device": identity["device"], "autocast": identity["agent"]["inference"]["autocast"],

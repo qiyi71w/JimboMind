@@ -10,7 +10,7 @@ import zipfile
 from pathlib import Path
 
 FORK_REPO = "https://github.com/qiyi71w/antezero"
-FORK_COMMIT = "da62799052b707766feb8c1b0699ab74829441b0"
+FORK_COMMIT = "1edc58493f11042a91d7c40895706ead19cd5bc6"
 PACKAGE = "antezero_sim"
 
 

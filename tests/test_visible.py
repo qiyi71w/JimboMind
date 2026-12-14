@@ -1,4 +1,5 @@
 """The simulator-side projection onto the visible state, on real simulator games."""
+import copy
 import json
 
 import numpy as np
@@ -68,6 +69,26 @@ def test_the_visible_state_keeps_out_what_the_player_cannot_see():
         assert (v["idol_card"] is None) == ("j_idol" not in keys)
         assert (v["ancient"] is None) == ("j_ancient" not in keys)
     assert face_down_seen and vouchers_hidden and vouchers_shown
+
+
+def test_the_visible_state_shows_neither_the_rank_a_stone_card_was_dealt_nor_the_order_of_the_discard_pile():
+    """Marble Joker deals a Stone card a random rank and suit the player never sees. The game never shows the order of
+    the discard pile, which would also tell which card went there when once a face-down boss is disabled."""
+    def seen_discards(dump):
+        return [c for c in dump["discard"] if not c["ability"].get("wheel_flipped")]
+
+    dump = next(d for _, d in driven_states() if len({c["card"] for c in seen_discards(d)}) >= 2
+                and any(c["facing"] != "back" for c in d["hand"]))
+
+    def shown(rank, suit, reverse):
+        d = copy.deepcopy(dump)
+        card = next(c for c in d["hand"] if c["facing"] != "back")
+        card.update(key="m_stone", card=f"{suit[0]}_{rank}", rank=rank, suit=suit)
+        if reverse:
+            d["discard"].reverse()
+        return visible.encode(visible.project(d, []))
+
+    assert shown(14, "Spades", False) == shown(2, "Hearts", True)
 
 
 def test_available_names_each_verb_once_with_the_slot_of_slot_verbs():

@@ -3,15 +3,16 @@
 `project(dump, legal_codes)` takes the simulator's state dump (`Game.state_json()`, the shape of the real game's
 `az_state`) and the base engine's legal action codes, and keeps only allow-listed fields and features determined by
 what the player can see. Everything else is dropped: the seed and random streams, the order of the draw pile, what
-face-down cards are, the ante's voucher before a shop shows it, shop contents outside the shop, round targets of jokers
-nobody can see, and internal counters. docs/visible-state.md lists every field against the glossary's
-"player-visible information".
+face-down cards are, the rank and suit a Stone card was dealt, the ante's voucher before a shop shows it, shop contents
+outside the shop, round targets of jokers nobody can see, and internal counters. docs/visible-state.md lists every
+field against the glossary's "player-visible information".
 
 - Face-down cards (hand cards a boss turned, jokers Amber Acorn turned) keep their place as `{"facing": "back"}`.
 - The cards the player cannot tell apart, the draw pile and the face-down cards of the hand and the discard pile, are
-  one multiset, `unseen`, in a canonical order.
+  one multiset, `unseen`, in a canonical order. The discard pile is a multiset too: the game never shows its order.
 - `available` is what the game lets the player do now (the operation availability the vanilla interface shows): the
-  base engine's legal actions without their card selections.
+  base engine's legal actions without their card selections. The engine allows rearranging (moving jokers or hand
+  cards, sorting the hand) without listing it, so those are not among them.
 
 `encode` writes a state as compact, key-sorted JSON, the bytes the agent receives and the invariance check compares.
 """
@@ -54,8 +55,11 @@ JOKER_ROUND_FIELDS = {"j_idol": ("idol", "idol_card"), "j_mail": ("mail", "mail_
 # Fields of every face-up card.
 CARD_FIELDS = ("key", "edition", "debuff", "base_cost", "extra_cost", "cost", "sell_cost")
 CARD_ABILITY = ("couponed",)
-# Fields of a playing card on top of those.
-PLAYING_FIELDS = ("card", "rank", "suit", "seal", "perma_bonus")
+# Fields of a playing card on top of those; a Stone card shows no rank or suit (`PIPS`): Marble Joker deals it a
+# random one the player never sees.
+PLAYING_FIELDS = ("seal", "perma_bonus")
+PIPS = ("card", "rank", "suit")
+STONE = "m_stone"
 PLAYING_ABILITY = ("forced_selection", "played_this_ante")
 # The ability fields of jokers (the simulator's JokerField paths), consumables and boosters.
 JOKER_ABILITY = ("mult", "x_mult", "extra_value", "eternal", "rental", "extra", "invis_rounds", "yorick_discards",
@@ -76,7 +80,7 @@ def _card(c, *, in_hand=False):
     out = _pick(c, CARD_FIELDS)
     ability = c.get("ability") or {}
     if "card" in c:   # a playing card
-        out.update(_pick(c, PLAYING_FIELDS))
+        out.update(_pick(c, PLAYING_FIELDS if c.get("key") == STONE else PIPS + PLAYING_FIELDS))
         out.update(_pick(ability, CARD_ABILITY + PLAYING_ABILITY))
         if in_hand:
             out["highlighted"] = c.get("highlighted", False)
@@ -121,7 +125,7 @@ def project(dump: dict, legal_codes) -> dict:
     v = {"format": FORMAT, **_pick(dump, GAME_FIELDS)}
     v["hand"] = [dict(FACE_DOWN, highlighted=c.get("highlighted", False)) if _face_down(c) else _card(c, in_hand=True)
                  for c in dump["hand"]]
-    v["discard"] = [_card(c) for c in dump["discard"] if not _unseen_discard(c)]
+    v["discard"] = _canonical(_card(c) for c in dump["discard"] if not _unseen_discard(c))
     unseen = [*dump["deck"], *(c for c in dump["hand"] if _face_down(c)),
               *(c for c in dump["discard"] if _unseen_discard(c))]
     v["unseen"] = _canonical(_card(c) for c in unseen)
