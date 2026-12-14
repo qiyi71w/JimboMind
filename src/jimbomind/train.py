@@ -130,6 +130,19 @@ def run_eval(run_dir: Path, spec: dict, update: int, wheel: Path, variant: str |
     return line
 
 
+def mixed_train_win(games) -> float | None:
+    """The sampled win rate of the last (up to) 2,000 finished training games, start-pool games included, from
+    AnteZero's `GameStats`: `last` holds each finished start-pool game's totals and None for each new run, whose results
+    are the newest entries of `recent` in the same order (neither is checkpointed: both start empty with the driver).
+    None before a game has ended."""
+    last = list(games.last)
+    if not last:
+        return None
+    recent = list(games.recent)
+    new = recent[len(recent) - sum(g is None for g in last):]
+    return (sum(bool(g["win"]) for g in last if g is not None) + sum(bool(g["win"]) for g in new)) / len(last)
+
+
 def _gpu_memory(torch):
     if not torch.cuda.is_available():
         return None
@@ -230,7 +243,7 @@ def main(argv=None):
         log.last_time += line["seconds"]
     progress = run_dir / rf.PROGRESS
     if not progress.exists():
-        progress.write_text("update,steps,time,segment\n")
+        progress.write_text("update,steps,time,segment,train_win_mixed\n")
     last_save = time.monotonic()
     while reason != "stopped" and state.update < sched.target_updates:
         plan.set_update(state.update)
@@ -241,8 +254,10 @@ def main(argv=None):
         state.advance(cfg.num_steps * cfg.num_envs, roll)
         metrics = algo.update(collector.last_x, state)
         log.update(state, roll, metrics, {"t_rollout": t1 - t0, "t_learn": time.perf_counter() - t1})
+        mixed = mixed_train_win(tally.games)
         with open(progress, "a") as f:
-            f.write(f"{state.update},{state.steps},{time.time():.3f},{segment}\n")
+            f.write(f"{state.update},{state.steps},{time.time():.3f},{segment},"
+                    f"{'' if mixed is None else f'{mixed:.6f}'}\n")
         stopping = run.should_stop()
         kinds = sched.kinds(state.update, (time.monotonic() - last_save) / 60, stopping)
         if kinds:

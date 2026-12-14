@@ -12,7 +12,8 @@ holds:
   log.csv when it was saved).
 - `segments.jsonl`: one `start` line each time the driver starts (resumed update, next seed, log rows, GPU, torch)
   and one `end` line when it stops normally (update reached, why, peak GPU memory).
-- `progress.csv`: update, steps, unix time and segment of every update, for the learning curve's time axes.
+- `progress.csv`: update, steps, unix time and segment of every update, for the learning curve's time axes, and
+  `train_win_mixed`: the sampled win rate of the last 2,000 finished training games, start-pool games included.
 - `evals.jsonl`: one line per finished development-panel evaluation (`evals/uNNNNN/`), with its timing and reading;
   a variant of the routine evaluation (`variant`, e.g. `softlocks-on`) has its own directory `evals/uNNNNN-<variant>/`.
 
@@ -27,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 RUN_SPEC = "jimbomind-run.json"
-RUN_FORMAT = "train-run-v1"
+RUN_FORMAT = "train-run-v2"   # v2: progress.csv has train_win_mixed
 CHECKPOINTS = "checkpoints.jsonl"
 SEGMENTS = "segments.jsonl"
 PROGRESS = "progress.csv"
@@ -257,8 +258,9 @@ def check_continuity(run_dir) -> Continuity:
 
 
 def progress_rows(run_dir) -> list:
-    """progress.csv rows (update, steps, time, segment), the last of each update (the one a resume kept). Rows of a
-    segment past the update a later segment resumed from are work a lost session threw away; they are left out."""
+    """progress.csv rows (update, steps, time, segment, train_win_mixed), the last of each update (the one a resume
+    kept). Rows of a segment past the update a later segment resumed from are work a lost session threw away; they are
+    left out."""
     try:
         text = (Path(run_dir) / PROGRESS).read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -270,17 +272,18 @@ def progress_rows(run_dir) -> list:
         u, seg = int(r["update"]), int(r["segment"])
         if any(k > seg and resumed < u for k, resumed in starts.items()):
             continue
-        by[u] = {"update": u, "steps": int(r["steps"]), "time": float(r["time"]), "segment": seg}
+        by[u] = {"update": u, "steps": int(r["steps"]), "time": float(r["time"]), "segment": seg,
+                 "train_win_mixed": _float(r.get("train_win_mixed"))}
     return [by[u] for u in sorted(by)]
 
 
 def learning_curve(run_dir) -> list:
     """The learning curve: per update, the environment steps (the x axis), training GPU hours and wall-clock hours
     (time spent by the driver, counting work that a lost session threw away, and time since the first start), the
-    training win rates as AnteZero logs them (`win`: the last 2,000 new runs as sampled, start-pool games left out;
-    `win_unweighted`: every deck's last 500 new runs alike; `start_win` and `start_share`: the start-pool games among
-    the last 2,000 finished games and their share) and, where the development panel was played, its routine
-    all-deck reading."""
+    sampled training win rates (`train_win_mixed`: the last 2,000 finished games, start-pool games included, from the
+    driver; from AnteZero's log, `win`: the last 2,000 new runs, start-pool games left out; `win_unweighted`: every
+    deck's last 500 new runs alike; `start_win` and `start_share`: the start-pool games among the last 2,000 finished
+    games and their share) and, where the development panel was played, its routine all-deck reading."""
     run_dir = Path(run_dir)
     try:
         logs = {int(float(r["update"])): r for r in log_rows((run_dir / LOG).read_text(encoding="utf-8"))}
@@ -304,6 +307,7 @@ def learning_curve(run_dir) -> list:
         rate = (ev or {}).get("all_deck_win_rate") or {}
         out.append({"update": p["update"], "steps": p["steps"], "gpu_hours": round(gpu / 3600, 4),
                     "wall_hours": round((p["time"] - t0) / 3600, 4) if t0 is not None else None,
+                    "train_win_mixed": p.get("train_win_mixed"),
                     "train_win": _float(log.get("win")), "train_win_unweighted": _float(log.get("win_unweighted")),
                     "train_start_win": _float(log.get("start_win")),
                     "train_start_share": _float(log.get("start_share")),
@@ -327,8 +331,8 @@ def _float(v):
 
 
 def write_curve_csv(rows, path):
-    cols = ["update", "steps", "gpu_hours", "wall_hours", "train_win", "train_win_unweighted", "train_start_win",
-            "train_start_share", "dev_panel_win", "dev_panel_ci95"]
+    cols = ["update", "steps", "gpu_hours", "wall_hours", "train_win_mixed", "train_win", "train_win_unweighted",
+            "train_start_win", "train_start_share", "dev_panel_win", "dev_panel_ci95"]
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(cols)

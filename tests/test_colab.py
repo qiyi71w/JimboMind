@@ -544,17 +544,36 @@ def test_a_resume_after_the_routine_target_reading_owes_only_the_softlocks_on_on
     assert train.pending_evals(tmp_path, s, 8) == [(8, rf.SOFTLOCKS_ON)]
 
 
-def test_the_curve_keeps_the_routine_reading_and_the_start_pool_columns(tmp_path):
-    (tmp_path / rf.PROGRESS).write_text("update,steps,time,segment\n1,10,1001.0,0\n2,20,1002.0,0\n")
-    (tmp_path / rf.LOG).write_text("update,steps,win,win_unweighted,start_win,start_share\n"
-                                   "1,10,0.01,0.02,0.3,0.2\n2,20,0.03,0.04,0.5,0.25\n")
+def test_the_curve_keeps_the_routine_reading_and_the_pool_inclusive_training_win_rate(tmp_path):
+    (tmp_path / rf.PROGRESS).write_text("update,steps,time,segment,train_win_mixed\n1,10,1001.0,0,\n"
+                                        "2,20,1002.0,0,0.0395\n")
+    (tmp_path / rf.LOG).write_text("update,steps,win\n1,10,0.01\n2,20,0.03\n")
     rf.append_jsonl(tmp_path / rf.SEGMENTS, {"event": "start", "segment": 0, "time": 1000.0, "update": 0,
                                             "next_seed": 0})
     rf.append_jsonl(tmp_path / rf.EVALS, {"update": 2, "variant": None, "all_deck_win_rate": {"value": 0.25}})
     rf.append_jsonl(tmp_path / rf.EVALS, {"update": 2, "variant": rf.SOFTLOCKS_ON,
                                          "all_deck_win_rate": {"value": 0.27}})
-    last = rf.learning_curve(tmp_path)[-1]
-    assert (last["dev_panel_win"], last["train_start_win"], last["train_start_share"]) == (0.25, 0.5, 0.25)
+    first, last = rf.learning_curve(tmp_path)
+    assert first["train_win_mixed"] is None
+    assert (last["dev_panel_win"], last["train_win_mixed"], last["train_win"]) == (0.25, 0.0395, 0.03)
+
+
+def test_the_pool_inclusive_training_win_rate_counts_the_last_finished_games_of_both_kinds():
+    from collections import deque
+    from types import SimpleNamespace
+
+    from jimbomind import train
+    # 400 new runs (16 won) end, then 1,600 new runs (59 won) and 400 start-pool games (20 won) interleaved.
+    recent = deque([{"win": i < 16} for i in range(400)] + [{"win": i < 59} for i in range(1600)], maxlen=2000)
+    last = deque(maxlen=2000)
+    for i in range(400):
+        last.append(None)
+    pool = iter([{"win": i < 20} for i in range(400)])
+    for i in range(2000):
+        last.append(next(pool) if i % 5 == 4 else None)
+    games = SimpleNamespace(recent=recent, last=last)
+    assert train.mixed_train_win(games) == pytest.approx(79 / 2000)
+    assert train.mixed_train_win(SimpleNamespace(recent=deque(), last=deque())) is None
 
 
 def test_a_stop_during_the_in_session_evaluation_ends_it(tmp_path, monkeypatch):
