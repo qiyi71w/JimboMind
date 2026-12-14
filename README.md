@@ -13,7 +13,7 @@ JimboMind 衡量智能体在 Balatro 1.0.1o 金注难度下、只用玩家可见
 ```bash
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python <antezero_sim wheel> --no-deps \
-  "antezero-agent @ git+https://github.com/qiyi71w/antezero@1edc58493f11042a91d7c40895706ead19cd5bc6#subdirectory=agent"
+  "antezero-agent @ git+https://github.com/qiyi71w/antezero@424b8210e83dfd533b8e994e6530019596acc850#subdirectory=agent"
 uv pip install --python .venv/bin/python -e ".[agent]"
 
 # 开发面板每副前 10 局（共 150 局），纯模型贪心

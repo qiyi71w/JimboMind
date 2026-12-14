@@ -92,7 +92,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 [[package]]
 name = "oracle"
 version = "0.1.0"
-source = "git+https://github.com/qiyi71w/antezero?rev=1edc58493f11042a91d7c40895706ead19cd5bc6#1edc58493f11042a91d7c40895706ead19cd5bc6"
+source = "git+https://github.com/qiyi71w/antezero?rev=424b8210e83dfd533b8e994e6530019596acc850#424b8210e83dfd533b8e994e6530019596acc850"
 dependencies = [
  "serde_json",
  "sim",
@@ -172,7 +172,7 @@ dependencies = [
 [[package]]
 name = "sim"
 version = "0.1.0"
-source = "git+https://github.com/qiyi71w/antezero?rev=1edc58493f11042a91d7c40895706ead19cd5bc6#1edc58493f11042a91d7c40895706ead19cd5bc6"
+source = "git+https://github.com/qiyi71w/antezero?rev=424b8210e83dfd533b8e994e6530019596acc850#424b8210e83dfd533b8e994e6530019596acc850"
 dependencies = [
  "serde_json",
  "sha2",
