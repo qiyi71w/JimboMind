@@ -95,15 +95,16 @@ def cmd_archive_put(a):
     with tempfile.TemporaryDirectory() as tmp:
         manifest = json.loads(drive.read("archive/manifest.json") or "{}")
         for f in map(Path, a.files):
+            key = f"{a.dir.strip('/')}/{f.name}" if a.dir else f.name
             sha = rf.sha256_file(f)
-            if manifest.get(f.name, {}).get("sha256") not in (None, sha):
-                raise SystemExit(f"archive/{f.name} holds another file ({manifest[f.name]['sha256']})")
-            drive.copy_file(f, f"archive/{f.name}")
-            got = drive.sha256(f"archive/{f.name}").get(f.name)
+            if manifest.get(key, {}).get("sha256") not in (None, sha):
+                raise SystemExit(f"archive/{key} holds another file ({manifest[key]['sha256']})")
+            drive.copy_file(f, f"archive/{key}")
+            got = drive.sha256(f"archive/{key}").get(f.name)
             if got != sha:
-                raise SystemExit(f"archive/{f.name} on Drive has SHA-256 {got}, the file {sha}")
-            manifest[f.name] = {"sha256": sha, "bytes": f.stat().st_size, "note": a.note or ""}
-            print(f"{sha}  archive/{f.name}")
+                raise SystemExit(f"archive/{key} on Drive has SHA-256 {got}, the file {sha}")
+            manifest[key] = {"sha256": sha, "bytes": f.stat().st_size, "note": a.note or ""}
+            print(f"{sha}  archive/{key}")
         drive.write_text("archive/manifest.json", json.dumps(manifest, indent=1, sort_keys=True) + "\n",
                          Path(tmp) / "manifest.json")
 
@@ -120,6 +121,7 @@ def cmd_archive_get(a):
             raise SystemExit(f"{name} is not in the archive")
         sha, dest = remote[name]["sha256"], cfg.packages / name
         if not (dest.exists() and rf.sha256_file(dest) == sha):
+            dest.parent.mkdir(parents=True, exist_ok=True)
             drive.fetch_file(f"archive/{name}", dest)
             if rf.sha256_file(dest) != sha:
                 dest.unlink()
@@ -177,6 +179,7 @@ def main(argv=None):
     p.add_argument("--drive", required=True, help="the archive's Drive target, e.g. remote:JimboMind")
     p.add_argument("--rclone", default="rclone")
     p.add_argument("--note")
+    p.add_argument("--dir", help="a subdirectory of archive/ (files of the same name, e.g. wheels of two commits)")
     p.set_defaults(fn=cmd_archive_put)
     p = sub.add_parser("archive-get")
     p.add_argument("names", nargs="+")

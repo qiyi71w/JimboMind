@@ -631,6 +631,7 @@ class Controller:
                 raise ControlError(f"packages/{name} differs from the archive's SHA-256: fetch it again")
             remote = f"{ROOT}/pkgs/{name}"
             if c.script(HAS_SCRIPT, remote, sha).strip() != "present":
+                c.run(f"mkdir -p {shlex.quote(remote.rsplit('/', 1)[0])}")
                 c.send(local, remote)
                 c.script(CHECK_SCRIPT, remote, sha)
         t_setup = self.clock()
