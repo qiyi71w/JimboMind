@@ -1,6 +1,6 @@
 """Replays the games of a `jimbomind-parity` run (`smoke` or `fixtures-run`) in the real game, a modded client, and
-records the game's state after the start and after every action, for `jimbomind-parity client-report` to compare
-with the vanilla game's.
+records the game's state after the start and after every action, with the legal action codes each action was chosen
+from, for `jimbomind-parity client-report` to compare with the vanilla game's.
 
 The client is the game with Lovely, Steamodded and BalatroBot, driven through the AnteZero fork's bridge
 (`antezero_bridge`, the `bridge/` package of the fork, with its companion mod `mod/` at the same commit): every action
@@ -110,6 +110,18 @@ def client_meta(env, game: Path, mods: Path, mod_src: Path, cfg) -> dict:
     }
 
 
+# The parts of `az_info` that identify the client; the rest is the game's live state.
+AZ_IDENTITY = ("version", "smods_version", "balatrobot_version", "gamespeed", "fps_cap", "config")
+
+
+def identity(meta: dict) -> dict:
+    """What binds a run's client trails to one client: `client-meta.json` without its time and the game's live state.
+    A run is only resumed on the same client."""
+    out = {k: v for k, v in meta.items() if k not in ("started", "az_info")}
+    out["az_info"] = {k: meta["az_info"].get(k) for k in AZ_IDENTITY}
+    return out
+
+
 def complete(path: Path) -> bool:
     if not path.is_file():
         return False
@@ -181,20 +193,25 @@ class Replayer:
         lines = [ln.strip() for ln in (gdir / HISTORY).read_text(encoding="utf-8").splitlines() if ln.strip()]
         out = gdir / CLIENT
         with gzip.open(out, "wt", encoding="utf-8") as f:
-            def push(step: int, code: str, raw: str):
-                f.write(json.dumps({"step": step, "code": code, "state": json.loads(raw)}) + "\n")
+            def push(step: int, code: str, raw: str, legal: list[str] | None = None):
+                line = {"step": step, "code": code, "state": json.loads(raw)}
+                if legal is not None:
+                    line["legal"] = legal
+                f.write(json.dumps(line) + "\n")
                 f.flush()
 
             t0 = time.monotonic()
             push(0, lines[0], self.start(lines[0], gdir))
             end = {"end": "complete"}
             for i, code in enumerate(lines[1:], 1):
+                # The legal codes the action is chosen from, as the vanilla side records them.
+                legal = sorted(a.code() for a in self.env.legal_actions())
                 try:
                     self.env.step(code)
                 except ActionRejected as e:
                     end = {"end": "rejected", "step": i, "code": code, "detail": str(e)}
                     break
-                push(i, code, self.env.state_json())
+                push(i, code, self.env.state_json(), legal)
             end["seconds"] = round(time.monotonic() - t0, 1)
             f.write(json.dumps(end) + "\n")
         return end
@@ -231,14 +248,22 @@ def main(argv: list[str] | None = None) -> int:
     todo = [p for p in gdirs if not complete(p / CLIENT)]
     print(f"{len(gdirs)} games, {len(todo)} to replay", flush=True)
     r = Replayer(cfg)
+    meta_path = a.run / "client-meta.json"
+    checked = False
     try:
         for gdir in todo:
             for attempt in range(1, ATTEMPTS + 1):
                 try:
                     r.ensure()
-                    if not (a.run / "client-meta.json").exists():
+                    if not checked:
                         meta = client_meta(r.env, a.game, mods, a.mod_src, cfg)
-                        (a.run / "client-meta.json").write_text(json.dumps(meta, indent=1) + "\n", encoding="utf-8")
+                        if meta_path.exists():
+                            if identity(json.loads(meta_path.read_text(encoding="utf-8"))) != identity(meta):
+                                print(f"{a.run} was replayed on another client; replay into a new run", flush=True)
+                                return 2
+                        else:
+                            meta_path.write_text(json.dumps(meta, indent=1) + "\n", encoding="utf-8")
+                        checked = True
                     end = r.game(gdir)
                     print(f"{gdir.name}: {end}", flush=True)
                     break

@@ -14,7 +14,7 @@ use sim::Stake;
 use sim::data::Back;
 
 use crate::duo::{Duo, Stop};
-use crate::games::{self, Trail};
+use crate::games::{self, Recording};
 use crate::plan::{DECKS, policy_seed, training_seed};
 use crate::vanilla::Vanilla;
 
@@ -54,13 +54,6 @@ pub fn plan(per_deck: usize) -> Vec<SmokeGame> {
 	out
 }
 
-fn stop_json(stop: &Stop) -> Value {
-	match stop {
-		Stop::Diverged { kind, detail } => json!({"diverged": kind, "detail": detail}),
-		Stop::Fault { kind, detail } => json!({"fault": kind, "detail": detail}),
-	}
-}
-
 /// One attempt at a game: its record, or the vanilla fault that ended it.
 fn attempt(
 	v: &mut Vanilla,
@@ -76,11 +69,9 @@ fn attempt(
 	let mut duo = match Duo::start(v, start) {
 		Ok(d) => d,
 		Err(s @ Stop::Fault { .. }) => return Ok(Err(s)),
-		Err(s) => return Ok(Ok(json!({"end": "stopped", "stop": stop_json(&s), "commands": 0}))),
+		Err(s) => return Ok(Ok(json!({"end": "stopped", "stop": s.to_json(), "commands": 0}))),
 	};
-	let mut trail = Trail::create(&dir.join(games::VANILLA))?;
-	trail.push(&duo.codes[0], &duo.dump)?;
-	let mut history = vec![duo.codes[0].clone()];
+	let mut rec = Recording::create(dir, &duo.codes[0], &duo.dump)?;
 	let mut policy = Policy::new(game.policy_seed, 0.0);
 	let result: Result<&str, Stop> = loop {
 		if duo.vanilla_judge.won {
@@ -95,23 +86,19 @@ fn attempt(
 		let Some(cmd) = policy.next(&duo.g) else {
 			break Ok("no_command");
 		};
-		if let Err(s) = duo.apply(cmd) {
+		if let Err(s) = rec.step(&mut duo, cmd)? {
 			break Err(s);
 		}
-		let code = duo.codes.last().expect("the command just applied").clone();
-		trail.push(&code, &duo.dump)?;
-		history.push(code);
 	};
-	trail.finish()?;
+	rec.finish()?;
 	let (end, stop) = match result {
 		Ok(end) => (end, Value::Null),
 		Err(s @ Stop::Fault { .. }) => return Ok(Err(s)),
-		Err(s) => ("stopped", stop_json(&s)),
+		Err(s) => ("stopped", s.to_json()),
 	};
-	games::write_history(dir, &history)?;
 	Ok(Ok(json!({
 		"end": end, "stop": stop, "commands": duo.commands, "max_ante": duo.max_ante,
-		"judges": duo.judges_json(), "timeline": duo.timeline_json(),
+		"judges": duo.judges_json(), "timeline": duo.timeline_json(), "legal": duo.legal.to_json(),
 	})))
 }
 
@@ -137,7 +124,7 @@ pub fn play(
 				break;
 			}
 			Err(s) => {
-				faults.push(json!({"attempt": n, "stop": stop_json(&s)}));
+				faults.push(json!({"attempt": n, "stop": s.to_json()}));
 				*vanilla = None;
 			}
 		}

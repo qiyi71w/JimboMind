@@ -13,6 +13,7 @@
 //! training layer took, up to the win (evaluations stop there) or, for the fixture that goes on past the win, until
 //! the game is over. The games are written for the real-game replay (`games`).
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::io::{Read, Write};
@@ -31,7 +32,7 @@ use sim::data::Back;
 use sim::game::{Game, Phase, State};
 
 use crate::duo::{Duo, Stop};
-use crate::games::{self, Trail};
+use crate::games::{self, Recording};
 use crate::hidden::{Reading, eval_config};
 use crate::judge::{Judge, WIN_ANTE};
 use crate::plan::training_seed;
@@ -411,9 +412,7 @@ fn run_one(f: &Fixture, text: &str, file: &str, out: &Path) -> Result<Value, Box
 	let mut shadow = loaded;
 	shadow.setup.endless = true;
 	let first = format!("load {file}");
-	let mut history = vec![first.clone()];
-	let mut trail = Trail::create(&dir.join(games::VANILLA))?;
-	trail.push(&first, &dump)?;
+	let mut rec = Recording::create(&dir, &first, &dump)?;
 	let loaded_flags = flags(&dump);
 	let mut stop = None;
 	let mut won_flag_step = None;
@@ -423,13 +422,10 @@ fn run_one(f: &Fixture, text: &str, file: &str, out: &Path) -> Result<Value, Box
 				if duo.over() || (duo.vanilla_judge.won && !f.play_on) {
 					break;
 				}
-				if let Err(s) = duo.apply(Command::Act(a)) {
+				if let Err(s) = rec.step(&mut duo, Command::Act(a))? {
 					stop = Some(s);
 					break;
 				}
-				let code = duo.codes.last().expect("the command just applied").clone();
-				trail.push(&code, &duo.dump)?;
-				history.push(code);
 				if won_flag_step.is_none() && duo.dump["won"] == true {
 					won_flag_step = Some(json!({"command": duo.commands, "state": duo.dump["state"]}));
 				}
@@ -441,13 +437,9 @@ fn run_one(f: &Fixture, text: &str, file: &str, out: &Path) -> Result<Value, Box
 			None
 		}
 	};
-	trail.finish()?;
-	games::write_history(&dir, &history)?;
+	rec.finish()?;
 
-	let stop_json = stop.as_ref().map(|s| match s {
-		Stop::Diverged { kind, detail } => json!({"diverged": kind, "detail": detail}),
-		Stop::Fault { kind, detail } => json!({"fault": kind, "detail": detail}),
-	});
+	let stop_json = stop.as_ref().map(Stop::to_json);
 	let e = &f.expected;
 	let (vanilla, vanilla_ok) = match &duo {
 		Some(d) => {
@@ -456,12 +448,14 @@ fn run_one(f: &Fixture, text: &str, file: &str, out: &Path) -> Result<Value, Box
 			let ok = stop.is_none()
 				&& d.vanilla_judge.won == e.won
 				&& d.sim_judge.won == e.won
+				&& d.legal.mismatches == 0
 				&& state == e.vanilla_state
 				&& ante == e.vanilla_ante;
 			(
 				json!({
 					"judge_won": d.vanilla_judge.won, "engine_judge_won": d.sim_judge.won,
 					"state": state, "ante": ante, "commands": d.commands, "timeline": d.timeline_json(),
+					"legal": d.legal.to_json(),
 					"flags_loaded": loaded_flags, "flags_end": flags(&d.dump), "won_flag_first_true": won_flag_step,
 				}),
 				ok,
@@ -509,10 +503,15 @@ pub fn run(fixtures: &Path, out: &Path, identity: Value) -> Result<bool, Box<dyn
 	}
 	fs::create_dir_all(out)?;
 	let mut results = Vec::new();
-	for entry in manifest["fixtures"]
+	let entries = manifest["fixtures"]
 		.as_array()
-		.ok_or("fixtures.json lists no fixtures")?
-	{
+		.ok_or("fixtures.json lists no fixtures")?;
+	let names: Vec<&str> = entries.iter().map(|e| e["name"].as_str().unwrap_or_default()).collect();
+	let want: Vec<&str> = FIXTURES.iter().map(|f| f.name).collect();
+	if names != want {
+		return Err(format!("fixtures.json lists {names:?}; {FIXTURES_VERSION} is {want:?}").into());
+	}
+	for entry in entries {
 		let f = fixture(entry["name"].as_str().unwrap_or_default())?;
 		let path = fs::canonicalize(fixtures.join(entry["file"].as_str().ok_or("a fixture without a file")?))?;
 		let bytes = fs::read(&path)?;
@@ -545,19 +544,23 @@ pub fn run(fixtures: &Path, out: &Path, identity: Value) -> Result<bool, Box<dyn
 	Ok(passed)
 }
 
-/// The expected judge result of each fixture game of a fixtures run (`fixtures-report.json` in `run`), if it is one.
-pub fn expected_results(run: &Path) -> Option<Vec<(String, bool)>> {
-	let report: Value = serde_json::from_str(&fs::read_to_string(run.join("fixtures-report.json")).ok()?).ok()?;
-	Some(
-		report["fixtures"]
-			.as_array()?
-			.iter()
-			.filter_map(|f| {
-				let r = &f["result"];
-				Some((r["name"].as_str()?.to_string(), r["expected"]["judge_won"].as_bool()?))
-			})
-			.collect(),
-	)
+/// What a fixtures run (`fixtures-report.json` in `run`) expects of the replay: the expected judge result of each of
+/// the four fixtures, and whether the run passed. A report missing, unreadable or without all four fails.
+pub fn run_expectations(run: &Path) -> Result<(BTreeMap<String, bool>, bool), String> {
+	let path = run.join("fixtures-report.json");
+	let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+	let report: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+	let mut expected = BTreeMap::new();
+	for f in report["fixtures"].as_array().into_iter().flatten() {
+		let r = &f["result"];
+		if let (Some(name), Some(won)) = (r["name"].as_str(), r["expected"]["judge_won"].as_bool()) {
+			expected.insert(name.to_string(), won);
+		}
+	}
+	if expected.len() != FIXTURES.len() || FIXTURES.iter().any(|f| !expected.contains_key(f.name)) {
+		return Err(format!("{} does not hold all of {FIXTURES_VERSION}", path.display()));
+	}
+	Ok((expected, report["passed"] == true))
 }
 
 fn render(report: &Value) -> String {

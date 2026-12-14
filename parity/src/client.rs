@@ -1,10 +1,12 @@
 //! The real game against the vanilla game run headless: for each game of a run (`games`), the real game's state after
 //! the start and after every action (written by the replay) is compared with the vanilla game's, on the canonical
-//! state admission parity compares (`oracle::canon`), and each side's game is judged by the independent judge from its
-//! own states. Differences are reported, not classified: each is traced to the bridge, a mod or the rules by hand, by
-//! the field patterns they fall into (a path with its numbers as `#`, such as `deck.#.added`).
+//! state admission parity compares (`oracle::canon`), together with the legal action codes each action was chosen
+//! from, and each side's game is judged by the independent judge from its own states. The run must hold every game
+//! it was meant to: the smoke plan in its `meta.json`, played to its end on the vanilla side, or the four fixtures of
+//! a passed fixtures run. Differences are reported, not classified: each is traced to the bridge, a mod or the rules
+//! by hand, by the field patterns they fall into (a path with its numbers as `#`, such as `deck.#.added`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
 use std::path::Path;
@@ -15,10 +17,16 @@ use serde_json::{Value, json};
 use crate::fixtures;
 use crate::games::{self, Step};
 use crate::judge::Judge;
+use crate::smoke;
 
-/// Fields shown per differing step, and differing steps listed per game (all are counted).
+/// Fields shown per differing step, differing steps listed per game (all are counted), and codes shown per side of
+/// a differing legal set.
 const FIELDS_SHOWN: usize = 12;
 const STEPS_LISTED: usize = 20;
+const CODES_SHOWN: usize = 8;
+
+/// The pattern under which differing legal sets are counted.
+const LEGAL_PATTERN: &str = "(legal set)";
 
 /// A canonical path with its numeric segments (card positions) as `#`.
 fn pattern(path: &str) -> String {
@@ -62,11 +70,83 @@ fn won_flag(steps: &[Step]) -> Value {
 	})
 }
 
-/// Compares one game; `expected` is the fixture's expected judge result, if the game is a fixture's.
-fn compare(dir: &Path, expected: Option<bool>) -> Result<Value, String> {
-	let id = dir
+/// The games a run must hold.
+struct Expected {
+	kind: &'static str,
+	/// Game directory names, in order.
+	ids: Vec<String>,
+	/// A fixtures run's expected judge result per fixture.
+	judge_won: BTreeMap<String, bool>,
+	/// What is wrong on the run's vanilla side: a smoke game not played to its end, a fixtures run that failed.
+	vanilla_problems: Vec<String>,
+}
+
+fn dir_name(run: &Path, id: &str) -> String {
+	games::game_dir(run, id)
 		.file_name()
-		.map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+		.map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+}
+
+/// What the run in `run` was meant to hold: a fixtures run (`fixtures-report.json`) or a smoke run (`meta.json`).
+fn expected(run: &Path) -> Result<Expected, String> {
+	if run.join("fixtures-report.json").exists() {
+		let (judge_won, passed) = fixtures::run_expectations(run)?;
+		return Ok(Expected {
+			kind: "fixtures",
+			ids: fixtures::FIXTURES.iter().map(|f| f.name.to_string()).collect(),
+			judge_won,
+			vanilla_problems: if passed {
+				Vec::new()
+			} else {
+				vec!["the fixtures run did not pass".into()]
+			},
+		});
+	}
+	let meta_path = run.join("meta.json");
+	let meta: Value = fs::read_to_string(&meta_path)
+		.ok()
+		.and_then(|s| serde_json::from_str(&s).ok())
+		.filter(|m: &Value| m["plan"] == smoke::SMOKE_PLAN)
+		.ok_or_else(|| format!("{} is neither a fixtures run nor a smoke run", run.display()))?;
+	let per_deck = meta["per_deck"]
+		.as_u64()
+		.and_then(|n| usize::try_from(n).ok())
+		.ok_or_else(|| format!("{}: no per_deck", meta_path.display()))?;
+	let mut problems = Vec::new();
+	if per_deck != smoke::SMOKE_PER_DECK {
+		problems.push(format!(
+			"the run plays {per_deck} games per deck, the smoke {}",
+			smoke::SMOKE_PER_DECK
+		));
+	}
+	let mut ids = Vec::new();
+	for g in smoke::plan(per_deck) {
+		let record = games::game_dir(run, &g.id).join("record.json");
+		let end = fs::read_to_string(&record)
+			.ok()
+			.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+			.map(|r| r["end"].as_str().unwrap_or("?").to_string());
+		match end.as_deref() {
+			Some("game_over" | "won") => {}
+			Some(end) => problems.push(format!("{}: the vanilla game ended {end}", g.id)),
+			None => problems.push(format!("{}: no record", g.id)),
+		}
+		ids.push(dir_name(run, &g.id));
+	}
+	Ok(Expected {
+		kind: "smoke",
+		ids,
+		judge_won: BTreeMap::new(),
+		vanilla_problems: problems,
+	})
+}
+
+fn codes_shown(codes: impl Iterator<Item = String>) -> Vec<String> {
+	codes.take(CODES_SHOWN).collect()
+}
+
+/// Compares one game; `expected` is the fixture's expected judge result, if the game is a fixture's.
+fn compare(dir: &Path, id: &str, expected: Option<bool>) -> Result<Value, String> {
 	let (vanilla, _) = games::read_trail(&dir.join(games::VANILLA))?;
 	let client_path = dir.join(games::CLIENT);
 	if !client_path.is_file() {
@@ -77,6 +157,8 @@ fn compare(dir: &Path, expected: Option<bool>) -> Result<Value, String> {
 	// pattern -> (differing steps, an example)
 	let mut patterns: BTreeMap<String, (usize, String)> = BTreeMap::new();
 	let mut differing = Vec::new();
+	let mut legal_differing = Vec::new();
+	let mut legal_unrecorded = 0;
 	for i in 0..compared {
 		if vanilla[i].code != client[i].code {
 			return Err(format!(
@@ -86,7 +168,7 @@ fn compare(dir: &Path, expected: Option<bool>) -> Result<Value, String> {
 		}
 		let d = canon::diff(&canon::from_lua(&vanilla[i].state), &canon::from_lua(&client[i].state));
 		if !d.is_empty() {
-			let mut seen = std::collections::BTreeSet::new();
+			let mut seen = BTreeSet::new();
 			for x in &d {
 				let p = pattern(&x.path);
 				if seen.insert(p.clone()) {
@@ -95,10 +177,28 @@ fn compare(dir: &Path, expected: Option<bool>) -> Result<Value, String> {
 			}
 			differing.push((i, d));
 		}
+		match (&vanilla[i].legal, &client[i].legal) {
+			(Some(v), Some(c)) if v != c => {
+				let (v_only, c_only) = (
+					codes_shown(v.difference(c).cloned()),
+					codes_shown(c.difference(v).cloned()),
+				);
+				let example = format!("vanilla only {v_only:?}, client only {c_only:?}");
+				patterns.entry(LEGAL_PATTERN.into()).or_insert((0, example)).0 += 1;
+				legal_differing
+					.push(json!({"step": i, "code": vanilla[i].code, "vanilla_only": v_only, "client_only": c_only}));
+			}
+			(Some(_), None) => legal_unrecorded += 1,
+			_ => {}
+		}
 	}
 	let complete = end.as_ref().is_some_and(|e| e["end"] == "complete");
 	let (vj, cj) = (judge(&vanilla), judge(&client));
-	let identical = complete && client.len() == vanilla.len() && differing.is_empty();
+	let identical = complete
+		&& client.len() == vanilla.len()
+		&& differing.is_empty()
+		&& legal_differing.is_empty()
+		&& legal_unrecorded == 0;
 	let listed: Vec<Value> = differing
 		.iter()
 		.take(STEPS_LISTED)
@@ -109,16 +209,19 @@ fn compare(dir: &Path, expected: Option<bool>) -> Result<Value, String> {
 			})
 		})
 		.collect();
+	legal_differing.truncate(STEPS_LISTED);
 	let mut rec = json!({
 		"id": id, "replayed": true, "client_end": end, "complete": complete,
 		"steps": {"vanilla": vanilla.len(), "client": client.len(), "compared": compared},
 		"differing_steps": differing.len(), "differences": listed, "identical": identical,
+		"legal": {"differing": legal_differing, "unrecorded_on_client": legal_unrecorded},
 		"patterns": patterns.iter().map(|(p, (n, ex))| json!({"pattern": p, "steps": n, "example": ex}))
 			.collect::<Vec<_>>(),
+		// Judged on both sides' whole games only: a client trail cut short is reported as incomplete instead.
 		"judges": {
 			"vanilla": {"won": vj.won, "final_ante": vj.ante()},
 			"client": {"won": cj.won, "final_ante": cj.ante()},
-			"agree": vj == cj,
+			"agree": complete.then_some(vj.won == cj.won),
 		},
 		"won_flag": {"vanilla": won_flag(&vanilla), "client": won_flag(&client)},
 	});
@@ -134,36 +237,43 @@ fn compare(dir: &Path, expected: Option<bool>) -> Result<Value, String> {
 	Ok(rec)
 }
 
-/// Compares every game of the run in `run` and writes `client-report.json` and `client-report.txt` there. Returns
-/// whether every game was replayed to its end with the same states and judge results on both sides (and, for a
-/// fixtures run, the expected ones).
+/// Compares every game the run in `run` was meant to hold and writes `client-report.json` and `client-report.txt`
+/// there. Returns whether the run holds all of them and nothing else, its vanilla side is sound, and every game was
+/// replayed to its end with the same states, legal sets and judge results on both sides (and, for a fixtures run,
+/// the expected ones).
 pub fn report(run: &Path) -> Result<bool, Box<dyn Error>> {
-	let expected: BTreeMap<String, bool> = fixtures::expected_results(run)
-		.unwrap_or_default()
-		.into_iter()
-		.collect();
+	let exp = expected(run)?;
 	let mut games_out = Vec::new();
-	for dir in games::game_dirs(run)? {
-		let id = dir
-			.file_name()
-			.map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-		games_out.push(compare(&dir, expected.get(&id).copied())?);
+	let mut missing = Vec::new();
+	for id in &exp.ids {
+		let dir = run.join("games").join(id);
+		if dir.join(games::HISTORY).is_file() {
+			games_out.push(compare(&dir, id, exp.judge_won.get(id).copied())?);
+		} else {
+			missing.push(id.clone());
+		}
 	}
+	let planned: BTreeSet<&String> = exp.ids.iter().collect();
+	let unplanned: Vec<String> = games::game_dirs(run)
+		.unwrap_or_default()
+		.iter()
+		.filter_map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+		.filter(|n| !planned.contains(n))
+		.collect();
 	let count = |key: &str| games_out.iter().filter(|g| g[key] == true).count();
 	let replayed = count("replayed");
 	let identical = count("identical");
-	let disagreements = games_out
-		.iter()
-		.filter(|g| g["replayed"] == true && g["judges"]["agree"] != true)
-		.count();
+	let disagreements = games_out.iter().filter(|g| g["judges"]["agree"] == false).count();
 	let fixtures_failed = games_out.iter().filter(|g| g["fixture_passed"] == false).count();
 	let client_meta = fs::read_to_string(run.join("client-meta.json"))
 		.ok()
 		.and_then(|s| serde_json::from_str::<Value>(&s).ok())
 		.unwrap_or(Value::Null);
-	let passed = !games_out.is_empty()
-		&& replayed == games_out.len()
-		&& identical == games_out.len()
+	let passed = exp.vanilla_problems.is_empty()
+		&& missing.is_empty()
+		&& unplanned.is_empty()
+		&& replayed == exp.ids.len()
+		&& identical == exp.ids.len()
 		&& disagreements == 0
 		&& fixtures_failed == 0;
 	// pattern -> (games, differing steps, an example)
@@ -179,8 +289,9 @@ pub fn report(run: &Path) -> Result<bool, Box<dyn Error>> {
 		e.1 += p["steps"].as_u64().unwrap_or(0);
 	}
 	let rep = json!({
-		"games": games_out.len(), "replayed": replayed, "identical": identical,
-		"with_differences": games_out.iter().filter(|g| g["differing_steps"].as_u64().is_some_and(|n| n > 0)).count(),
+		"kind": exp.kind, "games": exp.ids.len(), "missing": missing, "unplanned": unplanned,
+		"vanilla_problems": exp.vanilla_problems, "replayed": replayed, "identical": identical,
+		"with_differences": games_out.iter().filter(|g| g["identical"] == false && g["replayed"] == true).count(),
 		"incomplete": games_out.iter().filter(|g| g["replayed"] == true && g["complete"] != true).count(),
 		"judge_disagreements": disagreements, "fixtures_failed": fixtures_failed,
 		"patterns": patterns.iter()
@@ -200,8 +311,9 @@ pub fn report(run: &Path) -> Result<bool, Box<dyn Error>> {
 
 fn render(rep: &Value) -> String {
 	let mut s = format!(
-		"{} games: {} replayed, {} identical, {} with differences, {} incomplete; judge disagreements {}, fixtures \
-		 failed {}; {}\n",
+		"{} run, {} games: {} replayed, {} identical, {} with differences, {} incomplete; judge disagreements {}, \
+		 fixtures failed {}; {}\n",
+		rep["kind"].as_str().unwrap_or("?"),
 		rep["games"],
 		rep["replayed"],
 		rep["identical"],
@@ -211,6 +323,16 @@ fn render(rep: &Value) -> String {
 		rep["fixtures_failed"],
 		if rep["passed"] == true { "passed" } else { "NOT PASSED" }
 	);
+	for (key, what) in [
+		("missing", "missing"),
+		("unplanned", "not planned"),
+		("vanilla_problems", "vanilla side"),
+	] {
+		let items = rep[key].as_array().map_or(&[][..], Vec::as_slice);
+		if !items.is_empty() {
+			s.push_str(&format!("{what}: {}\n", Value::from(items.to_vec())));
+		}
+	}
 	for p in rep["patterns"].as_array().into_iter().flatten() {
 		s.push_str(&format!(
 			"  {}: {} games, {} steps; e.g. {}\n",
@@ -265,6 +387,7 @@ mod tests {
 		Step {
 			code: code.into(),
 			state: json!({"ante": ante, "state": state, "won": won}),
+			legal: None,
 		}
 	}
 
@@ -285,5 +408,63 @@ mod tests {
 			step("cash_out", 9, "SHOP", true),
 		];
 		assert!(judge(&won).won);
+	}
+
+	fn temp_run(name: &str) -> std::path::PathBuf {
+		let dir = std::env::temp_dir().join(format!("jm-client-{name}-{}", std::process::id()));
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(dir.join("games")).unwrap();
+		dir
+	}
+
+	#[test]
+	fn a_run_without_its_planned_games_does_not_pass() {
+		let run = temp_run("plan");
+		assert!(report(&run).is_err(), "neither a smoke nor a fixtures run");
+		fs::write(
+			run.join("meta.json"),
+			json!({"plan": smoke::SMOKE_PLAN, "per_deck": 2}).to_string(),
+		)
+		.unwrap();
+		assert!(!report(&run).unwrap());
+		let rep: Value = serde_json::from_str(&fs::read_to_string(run.join("client-report.json")).unwrap()).unwrap();
+		assert_eq!(rep["missing"].as_array().unwrap().len(), 30);
+		fs::write(
+			run.join("fixtures-report.json"),
+			json!({"fixtures": [], "passed": true}).to_string(),
+		)
+		.unwrap();
+		assert!(report(&run).is_err(), "a fixtures report without the four fixtures");
+		fs::remove_dir_all(&run).unwrap();
+	}
+
+	#[test]
+	fn a_cut_client_trail_is_incomplete_not_a_disagreement_and_its_legal_sets_compare() {
+		let run = temp_run("cut");
+		let dir = run.join("games").join("g");
+		fs::create_dir_all(&dir).unwrap();
+		let legal = |codes: &[&str]| codes.iter().map(|c| (*c).to_string()).collect::<BTreeSet<_>>();
+		let start = json!({"ante": 1, "state": "BLIND_SELECT"});
+		let round = json!({"ante": 1, "state": "SELECTING_HAND"});
+		let mut v = games::Trail::create(&dir.join(games::VANILLA)).unwrap();
+		v.push("start S b_red 8", &start, None).unwrap();
+		v.push("select", &round, Some(&legal(&["select", "skip"]))).unwrap();
+		v.push(
+			"play 1",
+			&json!({"ante": 1, "state": "GAME_OVER"}),
+			Some(&legal(&["play 1"])),
+		)
+		.unwrap();
+		v.finish().unwrap();
+		let mut c = games::Trail::create(&dir.join(games::CLIENT)).unwrap();
+		c.push("start S b_red 8", &start, None).unwrap();
+		c.push("select", &round, Some(&legal(&["select"]))).unwrap();
+		c.finish().unwrap();
+		let g = compare(&dir, "g", None).unwrap();
+		assert_eq!(g["complete"], false);
+		assert!(g["judges"]["agree"].is_null());
+		assert_eq!(g["legal"]["differing"][0]["vanilla_only"], json!(["skip"]));
+		assert_eq!(g["identical"], false);
+		fs::remove_dir_all(&run).unwrap();
 	}
 }

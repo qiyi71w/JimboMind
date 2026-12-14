@@ -84,11 +84,11 @@
 
 `fixtures.json` 记下每个夹具的文件、SHA-256、种子、全部编辑（路径、原值、新值）和预期结果，`<名>.base.txt` 是编辑前的存档文本。
 
-`fixtures-run` 先按 `fixtures.json` 核对夹具的 SHA-256，再在三层上检查每个夹具：
+`fixtures-run` 先核对 `fixtures.json` 恰好列出这 4 个夹具、各自的 SHA-256 与记录相符，再在三层上检查每个夹具：
 
 - 训练层：封装层用 AnteZero 基线的训练设置（通关后在无尽模式打到第 16 底注 Boss 倒下、跳过游戏自身的卡死、3000 步）从夹具开打。记录的胜负、最后的底注须符合预期，独立判定器须同意，胜局判在底注 8→9 的那一步。
 - 模拟器统计：封装层在评测设置下（通关即止）对局，独立判定器从轨迹判定，须与封装层自己的胜负和预期一致。
-- 原版：夹具按游戏继续存档的方式载入（`G:start_run{savetext}`），模拟器从载入后的原版局面读回（`Game::from_dump`，即分叉的 `load_state`）。原版执行训练层实际走的底层动作，每个动作后与底层引擎比较局面（不比时间线），独立判定器读原版局面判定。通关即止；`endless_loss` 继续到游戏结束，只作证据。
+- 原版：夹具按游戏继续存档的方式载入（`G:start_run{savetext}`），模拟器从载入后的原版局面读回（`Game::from_dump`，即分叉的 `load_state`）。原版执行训练层实际走的底层动作，每个动作前比较两侧的合法动作集合，每个动作后比较局面（不比时间线），独立判定器读原版局面判定。通关即止；`endless_loss` 继续到游戏结束，只作证据。
 
 三层都对才算通过。驱动在能出牌时出得分最高的一手，否则依次优先选盲注、离开商店、跳过卡包、结算，再否则取第一个动作。游戏自己的 `won` 标志照记，不用于判定：原版输给最终 Boss 时它同样为真。报告写到 `fixtures-report.json` 与 `fixtures-report.txt`，各夹具的历史与原版局面写到 `games/<名>/`，供真实客户端重放。
 
@@ -96,9 +96,9 @@
 
 真实客户端是装了 Lovely、Steamodded 和 BalatroBot 的游戏，不是原版。它经分叉的桥（`antezero_bridge`）与同一提交的伴随模组驱动：每个动作走伴随模组的 `az_act`，执行方式与无界面原版相同，导出的局面也是同一格式。
 
-- `smoke` 按计划 `client-smoke-v1` 在原版上打 15 副牌组各 2 局（金注，种子按标签取训练桶），驱动是分叉的随机测试策略，不注入，历史和逐步局面写到 `games/`。
-- `parity/client/replay.py` 在客户端上按同样的起始和动作重放 `smoke` 或 `fixtures-run` 的各局，写下逐步局面。
-- `client-report` 逐步比较两侧的规范局面（与准入对拍比较的字段相同），两侧各用独立判定器判定，并记录游戏的 `won` 标志。差异按字段模式（路径中的位置号写作 `#`，如 `deck.#.added`）汇总到全部局和每一局。
+- `smoke` 按计划 `client-smoke-v1` 在原版上打 15 副牌组各 2 局（金注，种子按标签取训练桶），驱动是分叉的随机测试策略，不注入，历史、逐步局面和每个动作前的合法动作写到 `games/`。原版执行了的动作即使随后比较出偏差也照记，客户端照样重放。
+- `parity/client/replay.py` 在客户端上按同样的起始和动作重放 `smoke` 或 `fixtures-run` 的各局，写下逐步局面和每个动作前客户端的合法动作。
+- `client-report` 逐步比较两侧的规范局面（与准入对拍比较的字段相同）和合法动作集合，两侧各用独立判定器判定（只在客户端完整重放的局上比较），并记录游戏的 `won` 标志。差异按字段模式（路径中的位置号写作 `#`，如 `deck.#.added`；合法动作集合的差异记作 `(legal set)`）汇总到全部局和每一局。运行目录必须恰好包含应有的局：冒烟按 `meta.json` 的计划，每局在原版上打到游戏结束或通关；夹具运行是通过了的 `fixtures-run`，恰好 4 个夹具。
 
 工具只报告差异，不替人定性。每个差异模式对照 Jackdaw 的偏差目录（它覆盖同一套模组版本）归为已解释或未解释；未解释的再定位到桥、模组或规则，只有规则问题进入实质偏差流程。
 
@@ -126,8 +126,8 @@ python parity/client/replay.py --run RUN_DIR --game GAME_DIR --appdata APPDATA_D
 - `diagnose`：在 `jimbomind eval` 的运行目录上统计封装层诊断（代理）。逐局按记录的评测设置在封装层上重放，不论结局：智能体或环境故障结束的局重放到故障为止，按结局列出记录数。记录的模拟器提交必须与工具编译时的提交相同。
 - `fixtures-build`、`fixtures-run`：做出残局夹具、在三层上检查（见上）。`fixtures-run` 的 `--wheel` 同 `admission`，只用来标识被测模拟器。
 - `smoke`：按冒烟计划在原版上对局。中断后对同一目录重跑即续跑，设置不同时拒绝运行；原版出错的局从头重打，最多 3 次。
-- `client-report`：比较 `smoke` 或 `fixtures-run` 运行目录里两侧的局面，写出 `client-report.json` 与 `client-report.txt`。全部局重放完整、局面逐步相同、两侧判定一致（夹具还须符合预期）才算通过。
-- `replay.py`：在 Windows 上用装好桥的 Python 运行，客户端的准备见[安装与更新](install.md#真实客户端)。已完整重放的局不再重放，未完成的从头重放；游戏或桥出错时重启游戏，同一局最多试 3 次。`client-meta.json` 记下桥、BalatroBot、Lovely、各模组目录和游戏文件的哈希。
+- `client-report`：比较 `smoke` 或 `fixtures-run` 运行目录里两侧的局面，写出 `client-report.json` 与 `client-report.txt`。应有的局一局不缺、没有多余，原版一侧完好，全部局重放完整、局面与合法动作集合逐步相同、两侧判定一致（夹具还须符合预期）才算通过。
+- `replay.py`：在 Windows 上用装好桥的 Python 运行，客户端的准备见[安装与更新](install.md#真实客户端)。已完整重放的局不再重放，未完成的从头重放；游戏或桥出错时重启游戏，同一局最多试 3 次。`client-meta.json` 记下桥、BalatroBot、Lovely、各模组目录和游戏文件的哈希；续跑时客户端与它记的不同就拒绝运行，换了客户端须换新的运行目录。
 - `version`：输出构建与游戏文件的标识，并试载无界面原版。
 
 `admission`、`fixtures-build`、`fixtures-run`、`smoke` 和 `version` 需要 Windows 和游戏文件；`report`、`diagnose`、`client-report` 在任何平台都能运行。构建与游戏文件的准备见[安装与更新](install.md#原版对拍工具)。

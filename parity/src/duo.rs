@@ -28,6 +28,16 @@ pub enum Stop {
 	Fault { kind: &'static str, detail: String },
 }
 
+impl Stop {
+	/// The stop as games' records write it.
+	pub fn to_json(&self) -> Value {
+		match self {
+			Stop::Diverged { kind, detail } => json!({"diverged": kind, "detail": detail}),
+			Stop::Fault { kind, detail } => json!({"fault": kind, "detail": detail}),
+		}
+	}
+}
+
 impl From<VanillaFault> for Stop {
 	fn from(f: VanillaFault) -> Stop {
 		Stop::Fault {
@@ -79,6 +89,8 @@ pub struct Duo<'v> {
 	/// The start's code, then each command's: a history the fork's `replay` reads.
 	pub codes: Vec<String>,
 	pub commands: usize,
+	/// Commands the vanilla game performed (the last one may still have diverged in the comparison after it).
+	pub vanilla_commands: usize,
 	/// Commands whose timeline was compared, and of those, ones with an entry on another frame. The fork's
 	/// comparison skips the timeline of a command that ends the game (the game pauses there): those are counted
 	/// apart, their canonical state still compared.
@@ -102,6 +114,7 @@ impl<'v> Duo<'v> {
 			dump,
 			codes: vec![start.to_string()],
 			commands: 0,
+			vanilla_commands: 0,
 			timed: 0,
 			frame_offsets: 0,
 			untimed_game_over: 0,
@@ -131,6 +144,7 @@ impl<'v> Duo<'v> {
 			dump,
 			codes: vec![first],
 			commands: 0,
+			vanilla_commands: 0,
 			timed: 0,
 			frame_offsets: 0,
 			untimed_game_over: 0,
@@ -148,6 +162,7 @@ impl<'v> Duo<'v> {
 			detail: format!("the simulator refused {cmd} ({e})"),
 		})?;
 		self.dump = self.v.command(&cmd.to_lua())?;
+		self.vanilla_commands += 1;
 		self.max_ante = self.max_ante.max(self.g.run.ante);
 		self.sim_judge
 			.observe(self.g.run.ante, self.g.flow.state == State::RoundEval);
@@ -180,6 +195,11 @@ impl<'v> Duo<'v> {
 
 	pub fn over(&self) -> bool {
 		self.g.flow.phase == Phase::GameOver
+	}
+
+	/// Whether the vanilla game performed the last command (so its state after it is the vanilla state dump).
+	pub fn last_reached_vanilla(&self) -> bool {
+		self.commands > 0 && self.vanilla_commands == self.commands
 	}
 
 	/// The vanilla legal codes at this decision point, after comparing them with the engine's.
