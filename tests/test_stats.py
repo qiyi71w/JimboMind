@@ -59,6 +59,8 @@ def test_paired_difference_detects_a_better_agent():
     # differences: two 1s and eight 0s per deck -> s^2 = (2 * 0.8^2 + 8 * 0.2^2) / 9
     s2 = (2 * 0.8 ** 2 + 8 * 0.2 ** 2) / 9
     assert e.se == pytest.approx(math.sqrt(15 * s2 / 10) / 15)
+    # se = sqrt(4/15) / 15 = 0.0344265; 95% CI = 0.2 -/+ 1.95996 * se
+    assert e.ci95 == pytest.approx((0.132526, 0.267474), abs=1e-6)
 
 
 def test_paired_runs_must_share_openings():

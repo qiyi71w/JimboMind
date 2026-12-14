@@ -8,7 +8,7 @@ JimboMind 衡量智能体在 Balatro 1.0.1o 金注难度下、只用玩家可见
 
 ## 快速上手
 
-需要 Linux、Python ≥ 3.12，以及本地构建的 AnteZero 模拟器 wheel（构建与安装见[开发](docs/development.md)）。
+需要 Linux、Python ≥ 3.12，以及本地构建的 AnteZero 模拟器 wheel（构建见[安装与更新](docs/install.md)）。
 
 ```bash
 uv venv --python 3.12 .venv
@@ -25,7 +25,8 @@ uv pip install --python .venv/bin/python -e ".[agent]"
 ## 文档
 
 - [评测](docs/evaluation.md)：开局与开发面板、独立判定器、进程隔离、故障处理、逐开局记录与续跑、统计口径和命令。
-- [开发](docs/development.md)：构建模拟器 wheel、安装与测试。
+- [安装与更新](docs/install.md)：构建模拟器 wheel、安装、换版本。
+- [开发](docs/development.md)：测试。
 - [架构](docs/architecture.md)：模块划分与进程边界。
 - [术语表](GLOSSARY.md)。
 
