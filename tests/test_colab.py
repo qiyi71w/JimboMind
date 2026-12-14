@@ -1,6 +1,7 @@
 """The Colab controller against stand-ins: runtimes are local directories (the controller's own scripts and rsync run
 on them), the account's usage is simulated, Drive is a local directory, and the training driver is
 tests/agents/fake_trainer.py. Plus the run-directory rules and the CU accounting they rely on."""
+import fcntl
 import fnmatch
 import json
 import os
@@ -273,8 +274,38 @@ def test_an_idle_runtime_is_released(tmp_path):
     assert s["ended_at"] - t0 >= 1.2
 
 
+class WatchedDrive(FakeDrive):
+    """Notes how many runtimes the account holds each time Drive is asked for hashes."""
+
+    def __init__(self, base, colab, corrupt=()):
+        super().__init__(base, corrupt)
+        self.colab, self.live_at_check = colab, []
+
+    def sha256(self, relative):
+        self.live_at_check.append(len(self.colab.live))
+        return super().sha256(relative)
+
+
+class DecayingDrive(FakeDrive):
+    """Reports a wrong SHA-256 for `name` once it has reported it correctly `after` times."""
+
+    def __init__(self, base, name, after):
+        super().__init__(base)
+        self.name, self.after, self.seen = name, after, 0
+
+    def sha256(self, relative):
+        out = super().sha256(relative)
+        if self.name in out:
+            self.seen += 1
+            if self.seen > self.after:
+                out[self.name] = "0" * 64
+        return out
+
+
 def test_a_milestone_not_on_drive_with_its_hash_keeps_old_checkpoints_and_withholds_completion(tmp_path):
-    ctl, colab, drive = make(tmp_path, drive=FakeDrive(tmp_path / "drive", corrupt={"ckpt_u00004.pt"}))
+    colab = FakeColab(tmp_path / "runtimes")
+    drive = WatchedDrive(tmp_path / "drive", colab, corrupt={"ckpt_u00004.pt"})
+    ctl, _, _ = make(tmp_path, colab=colab, drive=drive)
     ctl.submit(train_task())
     assert ctl.run() == 1
     assert "not verified on Drive: ckpts/ckpt_u00004.pt" in ctl.state["halted"]
@@ -282,6 +313,14 @@ def test_a_milestone_not_on_drive_with_its_hash_keeps_old_checkpoints_and_withho
     assert res["outcome"] == "error" and "prunes" not in res
     assert len(list((ctl.cfg.home / "runs/r/mirror/ckpts").iterdir())) == 12
     assert not colab.live
+    assert drive.live_at_check[-1] == 0   # the retries ran from the mirror, with the runtime already released
+
+
+def test_a_checkpoint_spoiled_on_drive_after_its_check_withholds_completion(tmp_path):
+    ctl, _, _ = make(tmp_path, drive=DecayingDrive(tmp_path / "drive", "ckpt_u00004.pt", after=1))
+    ctl.submit(train_task())
+    assert ctl.run() == 1
+    assert "not verified on Drive: ckpts/ckpt_u00004.pt" in ctl.state["halted"]
 
 
 def test_a_session_charge_is_the_balance_drop_alone_and_the_added_rate_with_others_present():
@@ -487,3 +526,69 @@ def test_a_stop_during_the_in_session_evaluation_ends_it(tmp_path, monkeypatch):
     assert train.run_eval(tmp_path, {}, 4, tmp_path / "sim.whl", log=lambda *a, **k: None,
                           should_stop=lambda: True) is None
     assert time.time() - t0 < 10
+
+
+class BlindColab(FakeColab):
+    """The session listing fails once a runtime has been granted."""
+
+    def sessions(self):
+        return None if self.assigned else super().sessions()
+
+
+class SecondSetupFails(Ctl):
+    def setup_env(self, task, envdir):
+        if task["name"] == "u":
+            time.sleep(0.3)
+            raise C.ControlError("the environment did not install")
+        return super().setup_env(task, envdir)
+
+
+def test_a_runtime_granted_while_colab_cannot_list_sessions_stays_on_record(tmp_path):
+    colab = BlindColab(tmp_path / "runtimes")
+    ctl, _, _ = make(tmp_path, colab=colab)
+    ctl.submit(train_task())
+    assert ctl.run() == 1
+    [name] = colab.assigned
+    assert ctl.state["session"]["session"] == name
+    assert [s["session"] for s in ctl.ledger.read()["sessions"]] == [name]
+
+
+def test_a_task_failing_setup_on_a_held_runtime_is_charged_to_itself(tmp_path):
+    ctl, _, _ = make(tmp_path, cls=SecondSetupFails, policy="hold", idle_release_minutes=0.02,
+                     caps={"segment-1": 1000.0, "other": 1000.0})
+    ctl.submit(train_task(train={"target_updates": 2}))
+    ctl.submit(train_task(name="u", run="ru", cap_pool="other", train={"target_updates": 2}))
+    assert ctl.run() == 1
+    [s] = ctl.ledger.read()["sessions"]
+    assert [(t["task"], t["pool"]) for t in s["tasks"]] == [("t", "segment-1"), ("u", "other")]
+
+
+def test_a_later_lower_rate_sample_also_conflicts():
+    s = {"session": "a", "gpu": "L4", "assigned_at": 0.0, "before": {"balance": 100.0, "rate": 5.0,
+                                                                    "assignments": 1}, "tasks": []}
+    L.observe(s, Usage(99.0, 7.5, 2, 60.0))
+    L.observe(s, Usage(98.0, 4.5, 2, 120.0))
+    L.close(s, Usage(90.0, 5.0, 1, 3600.0), 3600.0, {})
+    assert s["charge_method"] == "rate (conflicting samples)"
+
+
+def test_settling_a_session_leaves_the_report_of_a_run_under_way_alone(tmp_path):
+    ctl, _, _ = make(tmp_path)
+    rd = ctl.run_dir({"run": "r"})
+    old = {"task": "t", "events": [], "lineage": {"cu": 1.0}}
+    C._save_json(rd / "results.json", old)
+    with open(rd / "run.lock", "a") as lock:   # the run's next task holds it (on this or the other account)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        ctl.refresh_lineage(["r"])
+    assert json.loads((rd / "results.json").read_text()) == old
+
+
+def test_the_cap_margin_leaves_out_a_runtime_now_charging_another_pool(tmp_path):
+    ctl, _, _ = make(tmp_path, caps={"segment-1": 5.0, "other": 1000.0}, cap_margin_minutes=1.0)
+    now = time.time()
+    with ctl.ledger.locked() as data:   # the other account's runtime moved on from segment-1 to another pool
+        data["sessions"].append({"session": "other", "assigned_at": now - 1, "rate": 600.0,
+                                 "tasks": [{"task": "x", "run": "rx", "start": now - 1, "pool": "segment-1"},
+                                           {"task": "y", "run": "ry", "start": now, "pool": "other"}]})
+    ctl.submit(train_task(train={"target_updates": 2}))
+    assert ctl.run() == 0

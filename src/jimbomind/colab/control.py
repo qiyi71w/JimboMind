@@ -469,21 +469,22 @@ class Controller:
             self.sleep(1)
         if auth:
             raise AuthError(f"Colab authorisation failed: {auth[0]}")
-        listed = self.colab.sessions()
-        if listed is None:
+        listed = None
+        for _ in range(5):
+            listed = self.colab.sessions()
+            if listed is not None:
+                break
+            self.sleep(10)
+        if listed is None and not won:
             raise ControlError(f"cannot list sessions after grabbing ({base}); check Colab for runtimes still billed")
-        ours = [n for n in listed if n.startswith(f"{base}-")]
+        ours = [won[0][0]] if listed is None else [n for n in listed if n.startswith(f"{base}-")]
         keep = won[0][0] if won and won[0][0] in ours else (ours[0] if ours else None)
         for n in ours:
             if n != keep:
                 self.colab.stop(n)
         if keep is None:
             return False
-        before = won[0][1] if won and won[0][0] == keep else None
-        if before is None:
-            self.colab.stop(keep)
-            raise ControlError(f"held {keep} without a usage sample before it, so its charge cannot be measured: "
-                               f"stopped it; check its charge by hand")
+        before = won[0][1] if won and won[0][0] == keep else None   # None: no usage sample before the request
         assigned = won[0][2] if won else self.clock()
         s = {"session": keep, "gpu": gpu, "assigned_at": assigned, "grab_seconds": round(assigned - started, 1),
              "grab_failures": len(failures), "prepared": [], "task_start": {}}
@@ -492,12 +493,15 @@ class Controller:
         with self.ledger.locked() as data:   # charged to the task from the assignment, setup included
             data["sessions"].append({"session": keep, "account": self.cfg.account, "controller": self.cfg.name,
                                      "gpu": gpu, "assigned_at": assigned,
-                                     "before": {"balance": before.balance, "rate": before.rate,
-                                                "assignments": before.assignments},
+                                     "before": {k: getattr(before, k, None) for k in ("balance", "rate",
+                                                                                       "assignments")},
                                      "tasks": [{"task": task["name"], "run": task["run"], "start": assigned,
                                                 "pool": task.get("cap_pool")}]})
         log(f"holding {keep} after {assigned - started:.0f} s, {len(failures)} refusals")
         self.sample_usage()
+        if listed is None:
+            raise ControlError(f"cannot list sessions after grabbing ({base}): holding {keep}; other requests of "
+                               f"this grab may still be billed, check Colab")
         return True
 
     def new_connection(self, session: str) -> Connection:
@@ -564,15 +568,24 @@ class Controller:
 
     def refresh_lineage(self, runs) -> None:
         """Rewrites the lineage of the finished runs among `runs` (results.json and its Drive copy) once a session's
-        charge is final."""
+        charge is final. A run with a task under way (its run.lock held, on this account or the other) is left to
+        that task, which writes its own lineage."""
         data = self.ledger.read()
         for run in dict.fromkeys(runs):
-            p = self.cfg.home / "runs" / run / "results.json"
-            res = _load_json(p, {})
-            if "lineage" not in res:
+            rd = self.cfg.home / "runs" / run
+            p = rd / "results.json"
+            if not p.exists():
                 continue
-            res["lineage"] = L.lineage(data, run, self.clock(), self.cfg.rate_guess)
-            _save_json(p, res)
+            with open(rd / "run.lock", "a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                res = _load_json(p, {})
+                if "lineage" not in res:
+                    continue
+                res["lineage"] = L.lineage(data, run, self.clock(), self.cfg.rate_guess)
+                _save_json(p, res)
             try:
                 self.drive.copy_file(p, f"reports/{run}/results.json")
             except RemoteError as e:
@@ -624,6 +637,11 @@ class Controller:
         # Progress counts from where this session found the run (for the lost-session rule).
         s["task_start"].setdefault(task["name"], self.progress(task))
         self.save()
+        with self.ledger.locked() as data:   # the task is charged from here (the first one from the assignment)
+            e = L.find(data, s["session"])
+            if not any(t["task"] == task["name"] for t in e["tasks"]):
+                e["tasks"].append({"task": task["name"], "run": task["run"], "start": self.clock(),
+                                   "pool": task.get("cap_pool")})
         if not self.connect():
             return "lost", "no connection"
         try:
@@ -644,7 +662,6 @@ class Controller:
 
     def prepare_and_launch(self, task) -> str:
         s, c = self.state["session"], self.conn
-        t0 = self.clock()
         if not s["prepared"]:
             env = _kv(c.script(TOOLS_SCRIPT, ROOT, timeout=900))
             changed = None
@@ -686,11 +703,6 @@ class Controller:
         if task["name"] not in s["prepared"]:
             s["prepared"].append(task["name"])
         self.save()
-        with self.ledger.locked() as data:
-            e = L.find(data, s["session"])
-            if not any(t["task"] == task["name"] for t in e["tasks"]):
-                e["tasks"].append({"task": task["name"], "run": task["run"], "start": t0,
-                                   "pool": task.get("cap_pool")})
         self.event(task, "launched", session=s["session"], gpu=task.get("gpu"),
                    seconds_since_assigned=round(launched - s["assigned_at"], 1), grab_seconds=s["grab_seconds"],
                    send_seconds=round(t_setup - t_send, 1), setup_seconds=round(t_restore - t_setup, 1),
@@ -763,9 +775,9 @@ class Controller:
             caps = self.ledger.caps()
             if pool not in caps:
                 return f"cap pool {pool} has no cap in caps.json"
-            others = sum(L.session_rate(o, now, g) for o in data["sessions"]
+            others = sum(L.session_rate(o, now, g) for o in data["sessions"]   # charging the pool now: last task's
                          if o["session"] != mine and o.get("charge") is None
-                         and any(t.get("pool") == pool for t in o.get("tasks", [])))
+                         and (o.get("tasks") or [{}])[-1].get("pool") == pool)
             spent = L.spend(data, now, g, pool=pool)
             margin = (rate + others) * per
             if spent + margin >= caps[pool]:
@@ -929,18 +941,26 @@ class Controller:
                 if (rd / "mirror" / e["file"]).exists() and verified.get(e["file"]) != e["sha256"]]
 
     def confirm_drive(self, task) -> list:
-        """At the end of a training: uploads again (up to `upload_tries` times) until every kept checkpoint on the
-        mirror is on Drive with its hash; the ones still not are returned."""
-        missing = self.unverified(task)
-        for _ in range(self.cfg.upload_tries):
-            if not missing:
-                break
-            self.sleep(self.cfg.upload_retry_seconds)
+        """At the end of a training: checks every kept checkpoint on the mirror against Drive afresh (one checked
+        earlier may have changed there), and uploads again up to `upload_tries` times, from the mirror with the
+        runtime released (it has nothing left to do); the ones still not verified are returned."""
+        rd = self.run_dir(task)
+        tr = _load_json(rd / "transfers.json", {})
+        tr["verified"] = {}
+        _save_json(rd / "transfers.json", tr)
+        missing = []
+        for attempt in range(self.cfg.upload_tries + 1):
+            if attempt:
+                if self.state["session"]:
+                    self.release("final Drive check")
+                self.sleep(self.cfg.upload_retry_seconds)
             try:
                 self.upload(task)
             except RemoteError as e:
                 log(f"{task['name']}: Drive: {e}")
             missing = self.unverified(task)
+            if not missing:
+                break
         return missing
 
     def drive_run(self, task) -> str:

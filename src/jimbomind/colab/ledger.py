@@ -113,14 +113,17 @@ def observe(s: dict, usage) -> None:
     """Adds a `colab usage` sample of the session's account: the rate the session added, from the first sample that
     shows one more runtime than before the request; any other change of the account's runtimes marks others as seen,
     and a later sample with as many runtimes but another added rate (another project's runtime changed in between)
-    marks the rate as conflicting."""
+    marks the rate as conflicting. Without a sample before the request the added rate is unknown."""
     s.setdefault("samples", []).append([round(usage.time, 1), usage.balance, usage.rate, usage.assignments])
     before = s["before"]
+    if before["assignments"] is None:
+        s["others_seen"] = True
+        return
     if usage.assignments == before["assignments"] + 1:
         added = round(usage.rate - before["rate"], 4)
         if added > 0 and s.get("rate") is None:
             s["rate"] = added
-        elif added > 0 and added != s["rate"]:
+        elif s.get("rate") is not None and added != s["rate"]:
             s["rate_conflict"] = s["others_seen"] = True
     if before["assignments"] > 0 or usage.assignments > before["assignments"] + 1:
         s["others_seen"] = True
@@ -129,14 +132,15 @@ def observe(s: dict, usage) -> None:
 def close(s: dict, usage, now: float, guesses: dict) -> None:
     """Fixes the charge of a session that has stopped, from a usage sample taken after it."""
     s["ended_at"] = s.get("ended_at") or now
+    before = s["before"]
     if usage is not None:
         s.setdefault("samples", []).append([round(usage.time, 1), usage.balance, usage.rate, usage.assignments])
         s["after"] = {"balance": usage.balance, "rate": usage.rate, "assignments": usage.assignments}
-        if usage.assignments > s["before"]["assignments"]:
+        if before["assignments"] is None or usage.assignments > before["assignments"]:
             s["others_seen"] = True
     hours = (s["ended_at"] - s["assigned_at"]) / 3600
     by_rate = session_rate(s, now, guesses) * hours
-    by_balance = s["before"]["balance"] - usage.balance if usage is not None else None
+    by_balance = before["balance"] - usage.balance if usage is not None and before["balance"] is not None else None
     s["charge_by_rate"] = round(by_rate, 4)
     s["charge_by_balance"] = None if by_balance is None else round(by_balance, 4)
     if by_balance is not None and not s.get("others_seen") and s["before"]["assignments"] == 0:
