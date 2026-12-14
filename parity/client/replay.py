@@ -102,7 +102,8 @@ def static_meta(game: Path, mods: Path, mod_src: Path, cfg) -> dict:
         "balatrobot_python": importlib.metadata.version("balatrobot"),
         "game_files": {p.name: sha256_file(p) for p in sorted(game.iterdir()) if p.is_file()},
         "mods": {name: sha256_tree(mods / name) for name in ("smods", "balatrobot") if (mods / name).is_dir()},
-        "companion_source": {"path": str(mod_src), "tree": sha256_tree(mod_src)},
+        "companion_source": sha256_tree(mod_src),
+        "companion_path": str(mod_src),  # recorded, not part of the identity: one directory has many spellings
         "launch": {"gamespeed": cfg.gamespeed, "fps_cap": cfg.fps_cap, "render_on_api": cfg.render_on_api,
                    "headless": cfg.headless, "fast": cfg.fast, "allow_eval": cfg.allow_eval},
     }
@@ -124,9 +125,9 @@ AZ_IDENTITY = ("version", "smods_version", "balatrobot_version", "gamespeed", "f
 
 
 def identity(meta: dict) -> dict:
-    """What binds a run's client trails to one client: `client-meta.json` without its time and the game's live state.
-    A run is only resumed on the same client."""
-    out = {k: v for k, v in meta.items() if k not in ("started", "az_info")}
+    """What binds a run's client trails to one client: `client-meta.json` without its time, the companion's path and
+    the game's live state. A run is only resumed on the same client."""
+    out = {k: v for k, v in meta.items() if k not in ("started", "companion_path", "az_info")}
     out["az_info"] = {k: meta["az_info"].get(k) for k in AZ_IDENTITY}
     return out
 

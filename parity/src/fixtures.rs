@@ -13,7 +13,7 @@
 //! training layer took, up to the win (evaluations stop there) or, for the fixture that goes on past the win, until
 //! the game is over. The games are written for the real-game replay (`games`).
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs;
 use std::io::{Read, Write};
@@ -170,7 +170,7 @@ impl Fixture {
 		)
 	}
 
-	fn expected_json(&self) -> Value {
+	pub fn expected_json(&self) -> Value {
 		let e = &self.expected;
 		json!({"judge_won": e.won, "vanilla_state": e.vanilla_state, "vanilla_ante": e.vanilla_ante,
 			"training_won": e.won, "training_ante": e.training_ante, "simulator_judge_won": e.won})
@@ -544,32 +544,44 @@ pub fn run(fixtures: &Path, out: &Path, identity: Value) -> Result<bool, Box<dyn
 	Ok(passed)
 }
 
-/// What a fixtures run (`fixtures-report.json` in `run`) expects of the replay: the expected judge result of each of
-/// the four fixtures, and whether the run passed. A report missing or unreadable, with a row it cannot read, a
-/// fixture twice or not exactly the four fails.
-pub fn run_expectations(run: &Path) -> Result<(BTreeMap<String, bool>, bool), String> {
+/// Whether the fixtures run in `run` passed, from its `fixtures-report.json`. The report must be this build's
+/// version and hold each of the four fixtures once, with the expected results this build gives it; a report missing
+/// or unreadable, with a row it cannot read, or otherwise fails.
+pub fn run_passed(run: &Path) -> Result<bool, String> {
 	let path = run.join("fixtures-report.json");
 	let bad = |why: &str| format!("{}: {why}", path.display());
 	let text = fs::read_to_string(&path).map_err(|e| bad(&e.to_string()))?;
 	let report: Value = serde_json::from_str(&text).map_err(|e| bad(&e.to_string()))?;
+	if report["version"] != FIXTURES_VERSION {
+		return Err(bad(&format!(
+			"version {}, this build's is {FIXTURES_VERSION}",
+			report["version"]
+		)));
+	}
 	let rows = report["fixtures"].as_array().ok_or_else(|| bad("no fixtures"))?;
-	let mut expected = BTreeMap::new();
-	for f in rows {
-		let r = &f["result"];
-		let (Some(name), Some(won)) = (r["name"].as_str(), r["expected"]["judge_won"].as_bool()) else {
-			return Err(bad(&format!("a fixture row it cannot read: {f}")));
-		};
-		if expected.insert(name.to_string(), won).is_some() {
-			return Err(bad(&format!("fixture {name} twice")));
+	let mut seen = BTreeSet::new();
+	for row in rows {
+		let r = &row["result"];
+		let f = r["name"]
+			.as_str()
+			.and_then(|name| fixture(name).ok())
+			.ok_or_else(|| bad(&format!("a fixture row it cannot read: {row}")))?;
+		if r["expected"] != f.expected_json() {
+			return Err(bad(&format!(
+				"{} expects {}, this build {}",
+				f.name,
+				r["expected"],
+				f.expected_json()
+			)));
+		}
+		if !seen.insert(f.name) {
+			return Err(bad(&format!("fixture {} twice", f.name)));
 		}
 	}
-	let names: Vec<&str> = expected.keys().map(String::as_str).collect();
-	let mut want: Vec<&str> = FIXTURES.iter().map(|f| f.name).collect();
-	want.sort_unstable();
-	if names != want {
-		return Err(bad(&format!("fixtures {names:?}, not {FIXTURES_VERSION}'s {want:?}")));
+	if seen.len() != FIXTURES.len() {
+		return Err(bad(&format!("{} of the {} fixtures", seen.len(), FIXTURES.len())));
 	}
-	Ok((expected, report["passed"] == true))
+	Ok(report["passed"] == true)
 }
 
 fn render(report: &Value) -> String {

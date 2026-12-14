@@ -80,8 +80,8 @@ struct Expected {
 	kind: &'static str,
 	/// Game directory names, in order.
 	ids: Vec<String>,
-	/// A fixtures run's expected judge result per fixture.
-	judge_won: BTreeMap<String, bool>,
+	/// A fixtures run's fixture per game (this build's, with its expected results).
+	fixtures: BTreeMap<String, &'static fixtures::Fixture>,
 	/// What is wrong on the run's vanilla side: a smoke game not played to its end, a fixtures run that failed.
 	vanilla_problems: Vec<String>,
 }
@@ -95,11 +95,11 @@ fn dir_name(run: &Path, id: &str) -> String {
 /// What the run in `run` was meant to hold: a fixtures run (`fixtures-report.json`) or a smoke run (`meta.json`).
 fn expected(run: &Path) -> Result<Expected, String> {
 	if run.join("fixtures-report.json").exists() {
-		let (judge_won, passed) = fixtures::run_expectations(run)?;
+		let passed = fixtures::run_passed(run)?;
 		return Ok(Expected {
 			kind: "fixtures",
 			ids: fixtures::FIXTURES.iter().map(|f| f.name.to_string()).collect(),
-			judge_won,
+			fixtures: fixtures::FIXTURES.iter().map(|f| (f.name.to_string(), f)).collect(),
 			vanilla_problems: if passed {
 				Vec::new()
 			} else {
@@ -141,7 +141,7 @@ fn expected(run: &Path) -> Result<Expected, String> {
 	Ok(Expected {
 		kind: "smoke",
 		ids,
-		judge_won: BTreeMap::new(),
+		fixtures: BTreeMap::new(),
 		vanilla_problems: problems,
 	})
 }
@@ -150,10 +150,16 @@ fn codes_shown(codes: impl Iterator<Item = String>) -> Vec<String> {
 	codes.take(CODES_SHOWN).collect()
 }
 
-/// Compares one game; `expected` is the fixture's expected judge result, if the game is a fixture's.
-fn compare(dir: &Path, id: &str, expected: Option<bool>) -> Result<Value, String> {
+/// Compares one game; `fixture` is the game's fixture, if it is one.
+fn compare(dir: &Path, id: &str, fixture: Option<&fixtures::Fixture>) -> Result<Value, String> {
 	let (vanilla, _) = games::read_trail(&dir.join(games::VANILLA))?;
-	let vanilla_finished = finished(&vanilla);
+	// A fixture's vanilla game ends where the fixture says (at the win, or for one that plays on, at the game over).
+	let vanilla_finished = match fixture {
+		Some(f) => vanilla
+			.last()
+			.is_some_and(|s| s.state["state"] == f.expected.vanilla_state && ante(&s.state) == f.expected.vanilla_ante),
+		None => finished(&vanilla),
+	};
 	let client_path = dir.join(games::CLIENT);
 	if !client_path.is_file() {
 		return Ok(json!({"id": id, "replayed": false, "vanilla_finished": vanilla_finished}));
@@ -164,7 +170,7 @@ fn compare(dir: &Path, id: &str, expected: Option<bool>) -> Result<Value, String
 	let mut patterns: BTreeMap<String, (usize, String)> = BTreeMap::new();
 	let mut differing = Vec::new();
 	let mut legal_differing = Vec::new();
-	let mut legal_unrecorded = 0;
+	let mut legal_unrecorded = (0, 0);
 	for i in 0..compared {
 		if vanilla[i].code != client[i].code {
 			return Err(format!(
@@ -194,19 +200,21 @@ fn compare(dir: &Path, id: &str, expected: Option<bool>) -> Result<Value, String
 				legal_differing
 					.push(json!({"step": i, "code": vanilla[i].code, "vanilla_only": v_only, "client_only": c_only}));
 			}
-			(Some(_), None) => legal_unrecorded += 1,
+			(Some(_), None) => legal_unrecorded.1 += 1,
+			// Every action's legal set is recorded on the vanilla side (the start has none).
+			(None, _) if i > 0 => legal_unrecorded.0 += 1,
 			_ => {}
 		}
 	}
 	let complete = end.as_ref().is_some_and(|e| e["end"] == "complete");
 	// Whole games only: the vanilla trail reaches its game's end and the client replayed all of it.
-	let whole = complete && vanilla_finished;
+	let whole = complete && vanilla_finished && client.len() == vanilla.len();
 	let (vj, cj) = (judge(&vanilla), judge(&client));
 	let identical = complete
 		&& client.len() == vanilla.len()
 		&& differing.is_empty()
 		&& legal_differing.is_empty()
-		&& legal_unrecorded == 0;
+		&& legal_unrecorded == (0, 0);
 	let listed: Vec<Value> = differing
 		.iter()
 		.take(STEPS_LISTED)
@@ -222,7 +230,7 @@ fn compare(dir: &Path, id: &str, expected: Option<bool>) -> Result<Value, String
 		"id": id, "replayed": true, "client_end": end, "complete": complete, "vanilla_finished": vanilla_finished,
 		"steps": {"vanilla": vanilla.len(), "client": client.len(), "compared": compared},
 		"differing_steps": differing.len(), "differences": listed, "identical": identical,
-		"legal": {"differing": legal_differing, "unrecorded_on_client": legal_unrecorded},
+		"legal": {"differing": legal_differing, "unrecorded": {"vanilla": legal_unrecorded.0, "client": legal_unrecorded.1}},
 		"patterns": patterns.iter().map(|(p, (n, ex))| json!({"pattern": p, "steps": n, "example": ex}))
 			.collect::<Vec<_>>(),
 		// Judged on whole games only: a trail cut short on either side is reported instead.
@@ -237,7 +245,8 @@ fn compare(dir: &Path, id: &str, expected: Option<bool>) -> Result<Value, String
 		rec["client_fixture"] =
 			serde_json::from_str(&text).map_err(|e| format!("{id}: {}: {e}", games::CLIENT_FIXTURE))?;
 	}
-	if let Some(want) = expected {
+	if let Some(f) = fixture {
+		let want = f.expected.won;
 		rec["expected_judge_won"] = json!(want);
 		rec["fixture_passed"] =
 			json!(whole && cj.won == want && vj.won == want && rec["client_fixture"]["edits_match"] == true);
@@ -256,7 +265,7 @@ pub fn report(run: &Path) -> Result<bool, Box<dyn Error>> {
 	for id in &exp.ids {
 		let dir = run.join("games").join(id);
 		if dir.join(games::HISTORY).is_file() {
-			let g = compare(&dir, id, exp.judge_won.get(id).copied())?;
+			let g = compare(&dir, id, exp.fixtures.get(id).copied())?;
 			if g["vanilla_finished"] == false {
 				exp.vanilla_problems
 					.push(format!("{id}: the vanilla trail ends before its game does"));
@@ -450,28 +459,43 @@ mod tests {
 		fs::remove_dir_all(&run).unwrap();
 	}
 
-	#[test]
-	fn a_cut_client_trail_is_incomplete_not_a_disagreement_and_its_legal_sets_compare() {
-		let run = temp_run("cut");
+	/// Writes a trail of `(code, state name, ante, legal codes)` steps, ended by `end` if given.
+	fn write_trail(path: &Path, steps: &[(&str, &str, i32, Option<&[&str]>)], end: Option<&str>) {
+		use std::io::Write as _;
+		let mut t = games::Trail::create(path).unwrap();
+		for (code, state, ante, legal) in steps {
+			let legal: Option<BTreeSet<String>> = legal.map(|l| l.iter().map(|c| (*c).to_string()).collect());
+			t.push(code, &json!({"ante": ante, "state": state}), legal.as_ref())
+				.unwrap();
+		}
+		t.finish().unwrap();
+		if let Some(end) = end {
+			let mut member = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+			member.write_all(json!({"end": end}).to_string().as_bytes()).unwrap();
+			member.write_all(b"\n").unwrap();
+			let mut bytes = fs::read(path).unwrap();
+			bytes.extend(member.finish().unwrap());
+			fs::write(path, bytes).unwrap();
+		}
+	}
+
+	fn game_dir(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+		let run = temp_run(name);
 		let dir = run.join("games").join("g");
 		fs::create_dir_all(&dir).unwrap();
-		let legal = |codes: &[&str]| codes.iter().map(|c| (*c).to_string()).collect::<BTreeSet<_>>();
-		let start = json!({"ante": 1, "state": "BLIND_SELECT"});
-		let round = json!({"ante": 1, "state": "SELECTING_HAND"});
-		let mut v = games::Trail::create(&dir.join(games::VANILLA)).unwrap();
-		v.push("start S b_red 8", &start, None).unwrap();
-		v.push("select", &round, Some(&legal(&["select", "skip"]))).unwrap();
-		v.push(
-			"play 1",
-			&json!({"ante": 1, "state": "GAME_OVER"}),
-			Some(&legal(&["play 1"])),
-		)
-		.unwrap();
-		v.finish().unwrap();
-		let mut c = games::Trail::create(&dir.join(games::CLIENT)).unwrap();
-		c.push("start S b_red 8", &start, None).unwrap();
-		c.push("select", &round, Some(&legal(&["select"]))).unwrap();
-		c.finish().unwrap();
+		(run, dir)
+	}
+
+	const START: (&str, &str, i32, Option<&[&str]>) = ("start S b_red 8", "BLIND_SELECT", 1, None);
+
+	#[test]
+	fn a_cut_client_trail_is_incomplete_not_a_disagreement_and_its_legal_sets_compare() {
+		let (run, dir) = game_dir("cut");
+		let select = ("select", "SELECTING_HAND", 1, Some(&["select", "skip"][..]));
+		let over = ("play 1", "GAME_OVER", 1, Some(&["play 1"][..]));
+		write_trail(&dir.join(games::VANILLA), &[START, select, over], None);
+		let select_client = ("select", "SELECTING_HAND", 1, Some(&["select"][..]));
+		write_trail(&dir.join(games::CLIENT), &[START, select_client], None);
 		let g = compare(&dir, "g", None).unwrap();
 		assert_eq!(g["complete"], false);
 		assert!(g["judges"]["agree"].is_null());
@@ -482,24 +506,11 @@ mod tests {
 
 	#[test]
 	fn a_vanilla_trail_short_of_its_end_is_not_judged() {
-		use std::io::Write as _;
-		let run = temp_run("short");
-		let dir = run.join("games").join("g");
-		fs::create_dir_all(&dir).unwrap();
-		let start = json!({"ante": 1, "state": "BLIND_SELECT"});
-		let round = json!({"ante": 1, "state": "SELECTING_HAND"});
-		for name in [games::VANILLA, games::CLIENT] {
-			let mut t = games::Trail::create(&dir.join(name)).unwrap();
-			t.push("start S b_red 8", &start, None).unwrap();
-			t.push("select", &round, None).unwrap();
-			t.finish().unwrap();
-		}
+		let (run, dir) = game_dir("short");
+		let select = ("select", "SELECTING_HAND", 1, Some(&["select"][..]));
+		write_trail(&dir.join(games::VANILLA), &[START, select], None);
 		// The replay played the whole history to its end: a stopped vanilla game (a step limit) looks complete.
-		let mut member = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-		member.write_all(b"{\"end\": \"complete\"}\n").unwrap();
-		let mut bytes = fs::read(dir.join(games::CLIENT)).unwrap();
-		bytes.extend(member.finish().unwrap());
-		fs::write(dir.join(games::CLIENT), bytes).unwrap();
+		write_trail(&dir.join(games::CLIENT), &[START, select], Some("complete"));
 		let g = compare(&dir, "g", None).unwrap();
 		assert_eq!(g["complete"], true);
 		assert_eq!(g["vanilla_finished"], false);
@@ -508,27 +519,71 @@ mod tests {
 	}
 
 	#[test]
+	fn a_client_replay_of_a_shorter_history_is_not_judged() {
+		let (run, dir) = game_dir("history");
+		let select = ("select", "SELECTING_HAND", 1, Some(&["select"][..]));
+		let over = ("play 1", "GAME_OVER", 1, Some(&["play 1"][..]));
+		write_trail(&dir.join(games::VANILLA), &[START, select, over], None);
+		write_trail(&dir.join(games::CLIENT), &[START, select], Some("complete"));
+		let g = compare(&dir, "g", None).unwrap();
+		assert_eq!(g["vanilla_finished"], true);
+		assert!(g["judges"]["agree"].is_null());
+		fs::remove_dir_all(&run).unwrap();
+	}
+
+	#[test]
+	fn an_action_without_its_vanilla_legal_set_is_not_identical() {
+		let (run, dir) = game_dir("legal");
+		let over = ("play 1", "GAME_OVER", 1, Some(&["play 1"][..]));
+		write_trail(
+			&dir.join(games::VANILLA),
+			&[START, ("play 1", "GAME_OVER", 1, None)],
+			None,
+		);
+		write_trail(&dir.join(games::CLIENT), &[START, over], Some("complete"));
+		let g = compare(&dir, "g", None).unwrap();
+		assert_eq!(g["differing_steps"], 0);
+		assert_eq!(g["legal"]["unrecorded"]["vanilla"], 1);
+		assert_eq!(g["identical"], false);
+		fs::remove_dir_all(&run).unwrap();
+	}
+
+	#[test]
+	fn a_fixture_that_plays_on_must_reach_its_game_over() {
+		let (run, dir) = game_dir("endless");
+		let f = fixtures::FIXTURES.iter().find(|f| f.play_on).unwrap();
+		// Cut at the win: the judge sees a win, but the fixture plays on to the game over in Endless Mode.
+		let won = ("play 1", "ROUND_EVAL", 9, Some(&["play 1"][..]));
+		let boss = ("load x", "SELECTING_HAND", 8, None);
+		write_trail(&dir.join(games::VANILLA), &[boss, won], None);
+		write_trail(&dir.join(games::CLIENT), &[boss, won], Some("complete"));
+		let g = compare(&dir, "g", Some(f)).unwrap();
+		assert_eq!(g["vanilla_finished"], false);
+		assert_eq!(g["fixture_passed"], false);
+		fs::remove_dir_all(&run).unwrap();
+	}
+
+	#[test]
 	fn a_fixtures_report_with_a_bad_or_repeated_row_fails() {
 		let run = temp_run("rows");
-		let row = |name: &str| json!({"result": {"name": name, "expected": {"judge_won": true}}});
-		let four: Vec<Value> = fixtures::FIXTURES.iter().map(|f| row(f.name)).collect();
+		let row = |f: &fixtures::Fixture| json!({"result": {"name": f.name, "expected": f.expected_json()}});
+		let four: Vec<Value> = fixtures::FIXTURES.iter().map(row).collect();
 		let write = |rows: &[Value]| {
-			fs::write(
-				run.join("fixtures-report.json"),
-				json!({"fixtures": rows, "passed": true}).to_string(),
-			)
-			.unwrap();
+			let report = json!({"version": fixtures::FIXTURES_VERSION, "fixtures": rows, "passed": true});
+			fs::write(run.join("fixtures-report.json"), report.to_string()).unwrap();
 		};
 		write(&four);
-		assert!(fixtures::run_expectations(&run).is_ok());
+		assert_eq!(fixtures::run_passed(&run), Ok(true));
 		let mut extra = four.clone();
 		extra.push(json!({"result": {}}));
 		write(&extra);
-		assert!(fixtures::run_expectations(&run).is_err(), "a row it cannot read");
+		assert!(fixtures::run_passed(&run).is_err(), "a row it cannot read");
 		let mut repeated = four.clone();
-		repeated.push(row(fixtures::FIXTURES[0].name));
+		repeated.push(row(&fixtures::FIXTURES[0]));
 		write(&repeated);
-		assert!(fixtures::run_expectations(&run).is_err(), "a fixture twice");
+		assert!(fixtures::run_passed(&run).is_err(), "a fixture twice");
+		write(&four[1..]);
+		assert!(fixtures::run_passed(&run).is_err(), "three of the four");
 		fs::remove_dir_all(&run).unwrap();
 	}
 }
