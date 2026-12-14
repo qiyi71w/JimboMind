@@ -61,6 +61,11 @@ pub fn judge(steps: &[Step]) -> Judge {
 	j
 }
 
+/// Whether a vanilla trail reaches its game's end: the game is over, or the judge saw it won (games stop at the win).
+fn finished(steps: &[Step]) -> bool {
+	steps.last().is_some_and(|s| s.state["state"] == "GAME_OVER") || judge(steps).won
+}
+
 /// The game's own `won` flag (recorded, never used to judge): at the end, and the first step it was true at.
 fn won_flag(steps: &[Step]) -> Value {
 	let first = steps.iter().position(|s| s.state["won"] == true);
@@ -148,9 +153,10 @@ fn codes_shown(codes: impl Iterator<Item = String>) -> Vec<String> {
 /// Compares one game; `expected` is the fixture's expected judge result, if the game is a fixture's.
 fn compare(dir: &Path, id: &str, expected: Option<bool>) -> Result<Value, String> {
 	let (vanilla, _) = games::read_trail(&dir.join(games::VANILLA))?;
+	let vanilla_finished = finished(&vanilla);
 	let client_path = dir.join(games::CLIENT);
 	if !client_path.is_file() {
-		return Ok(json!({"id": id, "replayed": false}));
+		return Ok(json!({"id": id, "replayed": false, "vanilla_finished": vanilla_finished}));
 	}
 	let (client, end) = games::read_trail(&client_path)?;
 	let compared = vanilla.len().min(client.len());
@@ -193,6 +199,8 @@ fn compare(dir: &Path, id: &str, expected: Option<bool>) -> Result<Value, String
 		}
 	}
 	let complete = end.as_ref().is_some_and(|e| e["end"] == "complete");
+	// Whole games only: the vanilla trail reaches its game's end and the client replayed all of it.
+	let whole = complete && vanilla_finished;
 	let (vj, cj) = (judge(&vanilla), judge(&client));
 	let identical = complete
 		&& client.len() == vanilla.len()
@@ -211,17 +219,17 @@ fn compare(dir: &Path, id: &str, expected: Option<bool>) -> Result<Value, String
 		.collect();
 	legal_differing.truncate(STEPS_LISTED);
 	let mut rec = json!({
-		"id": id, "replayed": true, "client_end": end, "complete": complete,
+		"id": id, "replayed": true, "client_end": end, "complete": complete, "vanilla_finished": vanilla_finished,
 		"steps": {"vanilla": vanilla.len(), "client": client.len(), "compared": compared},
 		"differing_steps": differing.len(), "differences": listed, "identical": identical,
 		"legal": {"differing": legal_differing, "unrecorded_on_client": legal_unrecorded},
 		"patterns": patterns.iter().map(|(p, (n, ex))| json!({"pattern": p, "steps": n, "example": ex}))
 			.collect::<Vec<_>>(),
-		// Judged on both sides' whole games only: a client trail cut short is reported as incomplete instead.
+		// Judged on whole games only: a trail cut short on either side is reported instead.
 		"judges": {
 			"vanilla": {"won": vj.won, "final_ante": vj.ante()},
 			"client": {"won": cj.won, "final_ante": cj.ante()},
-			"agree": complete.then_some(vj.won == cj.won),
+			"agree": whole.then_some(vj.won == cj.won),
 		},
 		"won_flag": {"vanilla": won_flag(&vanilla), "client": won_flag(&client)},
 	});
@@ -232,7 +240,7 @@ fn compare(dir: &Path, id: &str, expected: Option<bool>) -> Result<Value, String
 	if let Some(want) = expected {
 		rec["expected_judge_won"] = json!(want);
 		rec["fixture_passed"] =
-			json!(complete && cj.won == want && vj.won == want && rec["client_fixture"]["edits_match"] == true);
+			json!(whole && cj.won == want && vj.won == want && rec["client_fixture"]["edits_match"] == true);
 	}
 	Ok(rec)
 }
@@ -242,20 +250,24 @@ fn compare(dir: &Path, id: &str, expected: Option<bool>) -> Result<Value, String
 /// replayed to its end with the same states, legal sets and judge results on both sides (and, for a fixtures run,
 /// the expected ones).
 pub fn report(run: &Path) -> Result<bool, Box<dyn Error>> {
-	let exp = expected(run)?;
+	let mut exp = expected(run)?;
 	let mut games_out = Vec::new();
 	let mut missing = Vec::new();
 	for id in &exp.ids {
 		let dir = run.join("games").join(id);
 		if dir.join(games::HISTORY).is_file() {
-			games_out.push(compare(&dir, id, exp.judge_won.get(id).copied())?);
+			let g = compare(&dir, id, exp.judge_won.get(id).copied())?;
+			if g["vanilla_finished"] == false {
+				exp.vanilla_problems
+					.push(format!("{id}: the vanilla trail ends before its game does"));
+			}
+			games_out.push(g);
 		} else {
 			missing.push(id.clone());
 		}
 	}
 	let planned: BTreeSet<&String> = exp.ids.iter().collect();
-	let unplanned: Vec<String> = games::game_dirs(run)
-		.unwrap_or_default()
+	let unplanned: Vec<String> = games::game_dirs(run)?
 		.iter()
 		.filter_map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
 		.filter(|n| !planned.contains(n))
@@ -465,6 +477,58 @@ mod tests {
 		assert!(g["judges"]["agree"].is_null());
 		assert_eq!(g["legal"]["differing"][0]["vanilla_only"], json!(["skip"]));
 		assert_eq!(g["identical"], false);
+		fs::remove_dir_all(&run).unwrap();
+	}
+
+	#[test]
+	fn a_vanilla_trail_short_of_its_end_is_not_judged() {
+		use std::io::Write as _;
+		let run = temp_run("short");
+		let dir = run.join("games").join("g");
+		fs::create_dir_all(&dir).unwrap();
+		let start = json!({"ante": 1, "state": "BLIND_SELECT"});
+		let round = json!({"ante": 1, "state": "SELECTING_HAND"});
+		for name in [games::VANILLA, games::CLIENT] {
+			let mut t = games::Trail::create(&dir.join(name)).unwrap();
+			t.push("start S b_red 8", &start, None).unwrap();
+			t.push("select", &round, None).unwrap();
+			t.finish().unwrap();
+		}
+		// The replay played the whole history to its end: a stopped vanilla game (a step limit) looks complete.
+		let mut member = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+		member.write_all(b"{\"end\": \"complete\"}\n").unwrap();
+		let mut bytes = fs::read(dir.join(games::CLIENT)).unwrap();
+		bytes.extend(member.finish().unwrap());
+		fs::write(dir.join(games::CLIENT), bytes).unwrap();
+		let g = compare(&dir, "g", None).unwrap();
+		assert_eq!(g["complete"], true);
+		assert_eq!(g["vanilla_finished"], false);
+		assert!(g["judges"]["agree"].is_null());
+		fs::remove_dir_all(&run).unwrap();
+	}
+
+	#[test]
+	fn a_fixtures_report_with_a_bad_or_repeated_row_fails() {
+		let run = temp_run("rows");
+		let row = |name: &str| json!({"result": {"name": name, "expected": {"judge_won": true}}});
+		let four: Vec<Value> = fixtures::FIXTURES.iter().map(|f| row(f.name)).collect();
+		let write = |rows: &[Value]| {
+			fs::write(
+				run.join("fixtures-report.json"),
+				json!({"fixtures": rows, "passed": true}).to_string(),
+			)
+			.unwrap();
+		};
+		write(&four);
+		assert!(fixtures::run_expectations(&run).is_ok());
+		let mut extra = four.clone();
+		extra.push(json!({"result": {}}));
+		write(&extra);
+		assert!(fixtures::run_expectations(&run).is_err(), "a row it cannot read");
+		let mut repeated = four.clone();
+		repeated.push(row(fixtures::FIXTURES[0].name));
+		write(&repeated);
+		assert!(fixtures::run_expectations(&run).is_err(), "a fixture twice");
 		fs::remove_dir_all(&run).unwrap();
 	}
 }

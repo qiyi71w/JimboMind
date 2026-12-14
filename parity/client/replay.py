@@ -94,18 +94,27 @@ def bridge_source() -> dict:
     return {"version": dist.version, "direct_url": json.loads(direct) if direct else None}
 
 
-def client_meta(env, game: Path, mods: Path, mod_src: Path, cfg) -> dict:
+def static_meta(game: Path, mods: Path, mod_src: Path, cfg) -> dict:
+    """The client as installed, read without starting the game."""
     return {
         "python": sys.version.split()[0],
         "antezero_bridge": bridge_source(),
         "balatrobot_python": importlib.metadata.version("balatrobot"),
-        "az_info": env.client.az_info(),
-        "lovely": lovely_version(mods),
         "game_files": {p.name: sha256_file(p) for p in sorted(game.iterdir()) if p.is_file()},
-        "mods": {name: sha256_tree(mods / name) for name in ("smods", "balatrobot", "AnteZero") if (mods / name).is_dir()},
+        "mods": {name: sha256_tree(mods / name) for name in ("smods", "balatrobot") if (mods / name).is_dir()},
         "companion_source": {"path": str(mod_src), "tree": sha256_tree(mod_src)},
         "launch": {"gamespeed": cfg.gamespeed, "fps_cap": cfg.fps_cap, "render_on_api": cfg.render_on_api,
                    "headless": cfg.headless, "fast": cfg.fast, "allow_eval": cfg.allow_eval},
+    }
+
+
+def client_meta(env, game: Path, mods: Path, mod_src: Path, cfg) -> dict:
+    """The client as it runs: the installed parts, the companion the bridge installed, Lovely and the companion's
+    report (`az_info`)."""
+    return static_meta(game, mods, mod_src, cfg) | {
+        "companion_installed": sha256_tree(mods / "AnteZero"),
+        "lovely": lovely_version(mods),
+        "az_info": env.client.az_info(),
         "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
 
@@ -120,6 +129,11 @@ def identity(meta: dict) -> dict:
     out = {k: v for k, v in meta.items() if k not in ("started", "az_info")}
     out["az_info"] = {k: meta["az_info"].get(k) for k in AZ_IDENTITY}
     return out
+
+
+def static_identity(meta: dict) -> dict:
+    return {k: meta.get(k) for k in ("python", "antezero_bridge", "balatrobot_python", "game_files", "mods",
+                                     "companion_source", "launch")}
 
 
 def complete(path: Path) -> bool:
@@ -242,13 +256,17 @@ def main(argv: list[str] | None = None) -> int:
     launch = importlib.import_module("antezero_bridge.launch")  # the package's `launch` name is the function
     cfg = launch.LaunchConfig(port=a.port, allow_eval=True)
 
+    meta_path = a.run / "client-meta.json"
+    recorded = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else None
+    if recorded is not None and static_identity(recorded) != static_identity(static_meta(a.game, mods, a.mod_src, cfg)):
+        print(f"{a.run} was replayed on another client; replay into a new run", flush=True)
+        return 2
     gdirs = sorted(p for p in (a.run / "games").iterdir() if (p / HISTORY).is_file())
     if a.only:
         gdirs = [p for p in gdirs if p.name in a.only]
     todo = [p for p in gdirs if not complete(p / CLIENT)]
     print(f"{len(gdirs)} games, {len(todo)} to replay", flush=True)
     r = Replayer(cfg)
-    meta_path = a.run / "client-meta.json"
     checked = False
     try:
         for gdir in todo:
@@ -257,12 +275,11 @@ def main(argv: list[str] | None = None) -> int:
                     r.ensure()
                     if not checked:
                         meta = client_meta(r.env, a.game, mods, a.mod_src, cfg)
-                        if meta_path.exists():
-                            if identity(json.loads(meta_path.read_text(encoding="utf-8"))) != identity(meta):
-                                print(f"{a.run} was replayed on another client; replay into a new run", flush=True)
-                                return 2
-                        else:
+                        if recorded is None:
                             meta_path.write_text(json.dumps(meta, indent=1) + "\n", encoding="utf-8")
+                        elif identity(recorded) != identity(meta):
+                            print(f"{a.run} was replayed on another client; replay into a new run", flush=True)
+                            return 2
                         checked = True
                     end = r.game(gdir)
                     print(f"{gdir.name}: {end}", flush=True)
