@@ -4,9 +4,14 @@
     python scripted.py illegal              # an action the mask forbids
     python scripted.py exit-after-one       # answers one ACT, then exits
     python scripted.py random-legal         # uniform over playable legal actions, seeded per game (real simulator)
+    python scripted.py visible-hash         # a playable legal action chosen by a hash of the visible state
+    python scripted.py budgeted UNITS COST  # first legal as its pure model; its aid spends COST samples on the second
+    python scripted.py slow MS              # first legal; slow outside the primitives on decision 2, inside on 3
     python scripted.py spy LOG random-legal # random-legal, logging argv, environment, cwd and every byte received
     python scripted.py stall                # says HELLO, then stops reading its input
+    python scripted.py raw MODE             # answers every ACT with a broken reply: odd, short or overspend
 """
+import hashlib
 import json
 import os
 import sys
@@ -14,13 +19,19 @@ import time
 
 import numpy as np
 
-from jimbomind import protocol
+from jimbomind import budget, protocol
 
 MAX_PICKS = protocol.MAX_PICKS
 # The selection verbs of AnteZero's lean actions, in verb order: play, discard, ten uses, eight pack picks, the joker
 # reorder and eleven declared hands.
 VERB_ACTIONS = [0, 1, *range(71, 81), *range(32, 40), 140, *range(141, 152)]
 VERB_OF = {a: v for v, a in enumerate(VERB_ACTIONS)}
+
+
+def first_legal(mask):
+    out = np.full((len(mask), 1 + MAX_PICKS), -1, np.int32)
+    out[:, 0] = mask.argmax(1)
+    return out
 
 
 class FirstLegal:
@@ -30,15 +41,13 @@ class FirstLegal:
     def begin(self, slot, agent_seed):
         pass
 
-    def act(self, slots, obs, sel, mask, specs, hctx):
-        out = np.full((len(slots), 1 + MAX_PICKS), -1, np.int32)
-        out[:, 0] = mask.argmax(1)
-        return out
+    def act(self, slots, obs, sel, mask, specs, hctx, visible, prims):
+        return first_legal(mask)
 
 
 class Illegal(FirstLegal):
-    def act(self, slots, obs, sel, mask, specs, hctx):
-        out = super().act(slots, obs, sel, mask, specs, hctx)
+    def act(self, slots, obs, sel, mask, specs, hctx, visible, prims):
+        out = first_legal(mask)
         out[:, 0] = mask.argmin(1)
         return out
 
@@ -47,11 +56,60 @@ class ExitAfterOne(FirstLegal):
     def __init__(self):
         self.n = 0
 
-    def act(self, slots, obs, sel, mask, specs, hctx):
+    def act(self, slots, obs, sel, mask, specs, hctx, visible, prims):
         self.n += 1
         if self.n > 1:
             os._exit(3)
-        return super().act(slots, obs, sel, mask, specs, hctx)
+        return first_legal(mask)
+
+
+class Budgeted(FirstLegal):
+    """Its pure model takes the first legal action (one forward per decision, the free one); its aid spends `cost`
+    more shared-network samples per decision to take the second legal action instead. `units` per game."""
+
+    def __init__(self, units, cost):
+        self.units, self.cost = float(units), int(cost)
+
+    def identity(self):
+        return {"agent": {"kind": "test-budgeted", "budget": self.units}, "device": "cpu"}
+
+    def act(self, slots, obs, sel, mask, specs, hctx, visible, prims):
+        greedy = prims.forward(slots, first_legal, mask)
+
+        def aid(i, s):
+            prims.forward([s] * self.cost, lambda: None)
+            row = greedy[i].copy()
+            row[0] = np.flatnonzero(mask[i])[1]
+            return row
+
+        return budget.with_fallback(greedy, slots, prims, aid)
+
+
+class Slow(FirstLegal):
+    """First legal. In games of even slots, the game's second decision spends `ms` milliseconds outside the
+    primitives (in its decision block), the third the same time inside a primitive."""
+
+    def __init__(self, ms):
+        self.seconds, self.n = float(ms) / 1000, {}
+
+    def identity(self):
+        return {"agent": {"kind": "test-slow", "budget": 10}, "device": "cpu"}
+
+    def begin(self, slot, agent_seed):
+        self.n[slot] = 0
+
+    def act(self, slots, obs, sel, mask, specs, hctx, visible, prims):
+        out = prims.forward(slots, first_legal, mask)
+        for s in slots.tolist():
+            self.n[s] += 1
+            if s % 2:
+                continue
+            with prims.decision(s):
+                if self.n[s] == 2:
+                    time.sleep(self.seconds)
+                elif self.n[s] == 3:
+                    prims.forward([s], time.sleep, self.seconds)
+        return out
 
 
 class RandomLegal:
@@ -68,25 +126,67 @@ class RandomLegal:
     def begin(self, slot, agent_seed):
         self.rng[slot] = np.random.default_rng(agent_seed)
 
-    def act(self, slots, obs, sel, mask, specs, hctx):
+    def act(self, slots, obs, sel, mask, specs, hctx, visible, prims):
         out = np.full((len(slots), 1 + MAX_PICKS), -1, np.int32)
         for i, s in enumerate(slots):
-            choices = []
-            for a in np.flatnonzero(mask[i]):
-                v = VERB_OF.get(int(a))
-                if v is None:
-                    choices.append((int(a), []))
-                    continue
-                lo, hi, first = (int(x) for x in specs[i, v])
-                cards = [c for c in range(32) if first >> c & 1][:lo]
-                if a < 140 and len(cards) == lo and hi >= lo:
-                    choices.append((int(a), cards))
-            if not choices:
-                choices = [(int(np.flatnonzero(mask[i])[0]), [])]
+            choices = playable(mask[i], specs[i])
             a, picks = choices[self.rng[int(s)].integers(len(choices))]
             out[i, 0] = a
             out[i, 1:1 + len(picks)] = picks
         return out
+
+
+def playable(mask, specs):
+    """The legal actions with their fewest cards; declared hands and the reorder only when nothing else is legal."""
+    choices = []
+    for a in np.flatnonzero(mask):
+        v = VERB_OF.get(int(a))
+        if v is None:
+            choices.append((int(a), []))
+            continue
+        lo, hi, first = (int(x) for x in specs[v])
+        cards = [c for c in range(32) if first >> c & 1][:lo]
+        if a < 140 and len(cards) == lo and hi >= lo:
+            choices.append((int(a), cards))
+    return choices or [(int(np.flatnonzero(mask)[0]), [])]
+
+
+class VisibleHash(RandomLegal):
+    """A playable legal action chosen by the SHA-256 of the decision's visible state."""
+
+    def act(self, slots, obs, sel, mask, specs, hctx, visible, prims):
+        out = np.full((len(slots), 1 + MAX_PICKS), -1, np.int32)
+        for i in range(len(slots)):
+            choices = playable(mask[i], specs[i])
+            a, picks = choices[int(hashlib.sha256(visible[i]).hexdigest(), 16) % len(choices)]
+            out[i, 0] = a
+            out[i, 1:1 + len(picks)] = picks
+        return out
+
+
+def raw(mode):
+    """Says HELLO, then answers every ACT with a broken REPLY: `odd` (7 bytes), `short` (the actions without the
+    usage, 4-byte aligned) or `overspend` (a well-formed reply claiming 99 units per decision)."""
+    ch = protocol.Channel(0, 1)
+    protocol.send_hello(ch, {"agent": {"kind": f"test-raw-{mode}"}, "device": "cpu"})
+    while True:
+        try:
+            kind, body = ch.recv()
+        except protocol.ProtocolError:
+            return
+        if kind == protocol.QUIT:
+            return
+        if kind != protocol.ACT:
+            continue
+        mask = protocol.decode_act(body)[3]
+        actions, usage = first_legal(mask), np.zeros((len(mask), len(budget.USAGE)))
+        if mode == "odd":
+            ch.send(protocol.REPLY, b"\0" * 7)
+        elif mode == "short":
+            ch.send(protocol.REPLY, actions)
+        else:
+            usage[:, budget.USAGE.index("units")] = 99
+            protocol.send_reply(ch, actions, usage)
 
 
 def spy(log):
@@ -105,14 +205,17 @@ def spy(log):
 
 
 POLICIES = {"first-legal": FirstLegal, "illegal": Illegal, "exit-after-one": ExitAfterOne,
-            "random-legal": RandomLegal}
+            "random-legal": RandomLegal, "visible-hash": VisibleHash, "budgeted": Budgeted, "slow": Slow}
 
 if __name__ == "__main__":
     args = sys.argv[1:]
     if args[0] == "stall":
         protocol.send_hello(protocol.Channel(0, 1), {"agent": {"kind": "test-stall"}, "device": "cpu"})
         time.sleep(3600)
+    if args[0] == "raw":
+        raw(args[1])
+        sys.exit(0)
     if args[0] == "spy":
         spy(args[1])
         args = args[2:]
-    protocol.serve(POLICIES[args[0]]())
+    protocol.serve(POLICIES[args[0]](*args[1:]))

@@ -1,0 +1,63 @@
+# 可见局面
+
+评测框架在每个决策把可见局面连同网络观测和合法动作交给智能体。[术语表](../GLOSSARY.md)把可见局面定义为由玩家可见信息组成的结构化局面记录。本文是模拟器侧投影 `visible-v1`（`jimbomind.visible`）的字段白名单，并逐项对照术语表中的「玩家可见信息」：玩家在当前决策前能从界面、规则和本局已公开的历史中获知或推导的信息，包括原版界面给出的操作可用状态；未揭示的牌序、未来商店、本局种子和内部随机状态不在此列。
+
+投影的输入是模拟器的局面导出（`Game.state_json()`，格式与原版的 `az_state` 相同）和底层引擎的合法动作。框架从封装层取一份局面副本（分叉的 `BalatroCoreEnv.game()`）生成投影，输出只含下表列出的字段。智能体收到的是紧凑、按键名排序的 JSON（`visible.encode`），不变性检验也逐字节比较这份 JSON。白名单以外的导出字段一律不输出。
+
+## 字段
+
+依据一栏对应术语表的四个来源：**界面**（当前画面上看得到）、**规则**（牌组、赌注和已兑换优惠券决定的规则参数）、**历史**（本局已公开的历史）、**操作**（原版界面给出的操作可用状态）。
+
+| 字段 | 内容 | 依据 |
+| --- | --- | --- |
+| `format` | 投影版本 `visible-v1` | — |
+| `back`、`stake`、`win_ante`、`modifiers`、`starting_params`、`starting_deck_size` | 牌组、赌注及其规则参数 | 规则 |
+| `state` | 当前画面（选盲注、出牌、商店、各类卡包等） | 界面 |
+| `ante`、`round`、`dollars`、`interest_cap`、`interest_amount`、`bankrupt_at`、`rental_rate`、`perishable_rounds`、`ecto_minus`、`probabilities` | 底注、回合、金钱及利息、透支上限、租赁与易腐规则、外质减手牌、概率倍数 | 界面、规则 |
+| `skips`、`hands_played`、`unused_discards` | 本局跳过盲注数、出牌数、未用弃牌数 | 历史 |
+| `blind` | 当前盲注：名称、目标分数、倍率、奖金、Boss 效果状态（禁用、已出牌型、限定牌型、手数与弃牌数修正） | 界面 |
+| `blind_states`、`blind_choices`、`blind_tags`、`boss_rerolled`、`blind_selected`、`blind_on_deck`、`facing_blind`、`last_blind_boss` | 本底注三个盲注的状态、本底注的 Boss、跳过奖励标签、是否重掷过 Boss | 界面 |
+| `bosses_used` | 本局出现过的各 Boss 次数 | 历史 |
+| `chips`、`hands_left`、`discards_left`、`hands_played_round`、`discards_used`、`round_dollars`、`rr_hands`、`rr_discards`、`temp_handsize`、`round_bonus`、`most_played` | 本回合得分、剩余手数与弃牌数、回合结算金额、每回合基础手数与弃牌数、临时手牌上限、下回合加成、最常打出的牌型 | 界面、历史 |
+| `hands` | 各牌型的等级、筹码、倍率、打出次数、是否已解锁显示 | 界面 |
+| `used_vouchers`、`planets_used`、`consumeable_usage_total`、`gros_michel_extinct`、`last_tarot_planet`、`last_hand_played`、`locked`、`tags_locked` | 已兑换的优惠券、用过的星球牌、各类消耗牌使用次数、大麦克香蕉是否已灭绝、最后一张塔罗或星球牌、上一手牌型、解锁档案 | 历史、规则 |
+| `hand_limit`、`hand_real_limit`、`joker_limit`、`joker_real_limit`、`consumable_limit`、`consumable_real_limit`、`sort_mode` | 手牌、小丑、消耗牌槽位上限，手牌排序方式 | 界面 |
+| `pack_interrupt`、`pack_size`、`pack_choices` | 打开的卡包从哪个画面打开、卡包张数、剩余可选张数 | 界面 |
+| `shop_open`、`shop_free`、`shop_d6ed`、`reroll_cost`、`reroll_cost_increase`、`free_rerolls`、`rr_reroll_cost`、`temp_reroll_cost`、`shop_joker_max`、`discount_percent`、`edition_rate`、`joker_rate`、`tarot_rate`、`planet_rate`、`spectral_rate`、`playing_card_rate`、`first_shop_buffoon` | 商店价格、重掷费用与免费次数、商店槽位、各类卡牌出现率、首个商店的小丑包是否已出现 | 界面、规则 |
+| `hand` | 手牌，按位置排列。面朝下的牌只给 `{"facing": "back"}` 和是否被选中 | 界面 |
+| `discard` | 本回合弃牌堆中玩家见过的牌，按弃牌顺序排列 | 历史 |
+| `unseen` | 玩家分辨不出的牌：抽牌堆、手牌中面朝下的牌、面朝下进入弃牌堆的牌，合成一个多重集，按规范顺序排列 | 界面（牌组剩余构成） |
+| `jokers` | 小丑，按位置排列；面朝下的小丑只给 `{"facing": "back"}` | 界面 |
+| `consumables` | 消耗牌 | 界面 |
+| `pack_cards` | 打开的卡包里的牌；没有打开的卡包时为 `null` | 界面 |
+| `shop_jokers`、`shop_vouchers`、`shop_booster`、`used_packs` | 商店货架、优惠券、卡包及本商店已打开的卡包；只在商店画面或从商店打开的卡包中给出，其余时候为 `null` | 界面 |
+| `voucher` | 本底注的优惠券；只在商店展示过之后给出（规则同模拟器的 `voucher_seen`：从本局第一个商店起，到击败 Boss、下一底注优惠券掷出为止），否则为 `null` | 界面、历史 |
+| `tags` | 持有的标签及轨道标签对应的牌型 | 界面 |
+| `orbital` | 本底注盲注选择画面上轨道标签对应的牌型 | 界面 |
+| `idol`、`idol_card`、`mail`、`mail_card`、`ancient`、`castle` | 偶像、邮寄返利、远古小丑、城堡本回合的目标；只在玩家能看到对应小丑（持有、在商店或卡包中）时给出，否则为 `null` | 界面 |
+| `available` | 当前允许的操作：底层引擎每个合法动作的动作名，涉及槽位的动作带槽位号（如 `buy 0`、`use 1`），不含选牌组合 | 操作 |
+
+每张可见牌只给以下字段：
+
+| 牌的种类 | 字段 |
+| --- | --- |
+| 所有牌 | `key`、`edition`、`debuff`、`base_cost`、`extra_cost`、`cost`、`sell_cost`、`couponed` |
+| 扑克牌另加 | `card`、`rank`、`suit`、`seal`、`perma_bonus`、`forced_selection`、`played_this_ante`；手牌另加 `highlighted` |
+| 小丑另加 | `mult`、`x_mult`、`extra_value`、`eternal`、`rental`、`extra`、`invis_rounds`、`yorick_discards`、`caino_xmult`、`loyalty_remaining`、`to_do_poker_hand`、`steel_tally`、`stone_tally`、`driver_tally`、`nine_tally`、`perishable`、`perish_tally`，即小丑牌面与说明上显示的数值 |
+| 消耗牌、优惠券、卡包另加 | `extra_value`、`booster_pos` |
+
+## 不输出的内容
+
+| 导出字段 | 不输出的原因 |
+| --- | --- |
+| `rng`（含种子和各随机流状态） | 本局种子、内部随机状态 |
+| `deck` 的顺序；面朝下的牌是哪一张 | 未揭示的牌序（构成以 `unseen` 多重集给出） |
+| 商店画面以外的 `shop_*`、`used_packs`；展示前的 `voucher` | 未来商店 |
+| 对应小丑不可见时的 `idol`、`mail`、`ancient`、`castle` 等；`orbital_choices` 中未显示的项 | 界面上看不到的本回合目标 |
+| `sort_id`、各张牌的 `sort_id`、`hands_played_at_create`、`times_played`、`suit_nominal_original`、`added_to_deck`、`queue_negative_removal`、`wheel_flipped` | 内部计数与标记，其中卡牌创建计数会泄露未展示的生成次数 |
+| `joker_buffer`、`consumeable_buffer`、`dollar_buffer`、`won`、`win_notified`、`used_jokers`、`challenge`、`vouchers_in_shop`、`boosters_in_shop` | 结算过程中的临时量、终局标志，或可能含未展示内容的集合；常量字段 |
+
+## 检验
+
+- 投影的单元测试在模拟器对局上核对：种子和随机状态不出现，面朝下的牌只占位，`unseen` 的张数等于抽牌堆加面朝下的牌，优惠券在商店展示前不给出，商店内容只在商店给出，各小丑的本回合目标只在该小丑可见时给出。
+- [隐藏信息不变性检验](evaluation.md#隐藏信息不变性检验)用 `resample_hidden` 重抽隐藏部分，要求可见局面逐字节不变。它只能发现被重抽的隐藏项，覆盖不到投影漏放的其他字段；那部分靠上面的白名单审查。

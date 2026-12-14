@@ -3,15 +3,16 @@ ends. A run that stops midway resumes by playing only the openings without a rec
 of each opening id.
 
 A record holds the opening, the judge's result and how the game ended, faults and replays, the actions with their
-card picks, compute and wall time, and the bindings: agent identity (C4), GPU, simulator version (C3), action layer
-and evaluation settings.
+card picks, compute (the counting primitives' use against the budget, wall time outside the primitives) and wall
+time, and the bindings: agent identity (C4), GPU, simulator version (C3), action layer, visible-state format and
+evaluation settings.
 """
 import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-RECORD_FORMAT = "record-v1"
+RECORD_FORMAT = "record-v2"
 RECORDS = "records.jsonl"
 
 # How a game ended. WON and LOST are natural endings (a softlock is a LOST game with `softlock` set); the faults

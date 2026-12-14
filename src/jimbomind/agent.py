@@ -2,9 +2,10 @@
 
     python -m jimbomind.agent --checkpoint runs/100/ckpt.pt [--device auto|cpu|cuda] [--autocast auto|bf16|none]
 
-It reads observations and legal actions on stdin and answers actions on stdout (`jimbomind.protocol`). Like
-AnteZero's own greedy evaluation it takes the most likely legal action and, pick by pick, the most likely cards, under
-bfloat16 autocast on CUDA. It draws no random numbers, so the per-game agent seeds go unused.
+It reads visible states, observations and legal actions on stdin and answers actions on stdout (`jimbomind.protocol`).
+Like AnteZero's own greedy evaluation it takes the most likely legal action and, pick by pick, the most likely cards,
+under bfloat16 autocast on CUDA. Its one forward per decision goes through the shared-network primitive, where each
+decision's first sample is free: its budget is 0. It draws no random numbers, so the per-game agent seeds go unused.
 """
 import argparse
 import hashlib
@@ -13,7 +14,7 @@ from importlib import metadata
 
 import numpy as np
 
-from . import protocol
+from . import budget, protocol
 
 
 def weights_sha256(state_dict) -> str:
@@ -66,8 +67,8 @@ class GreedyPolicy:
                 "model_config": {k: list(v) if isinstance(v, tuple) else v for k, v in mc.items()},
                 "inference": {"policy": "pure_model_greedy", "autocast": autocast,
                               "tf32": self.dev.type == "cuda", "aids": []},
-                "budget": None,
-                "conversion_factor": None,
+                "budget": 0,
+                "conversion_factor": budget.CONVERSION,
                 "code": {"antezero_agent": antezero_agent_source()},
             },
             "device": torch.cuda.get_device_name(self.dev) if self.dev.type == "cuda" else "cpu",
@@ -79,7 +80,13 @@ class GreedyPolicy:
     def begin(self, slot, agent_seed):
         """Greedy play draws no random numbers: nothing to seed."""
 
-    def act(self, slots, obs, sel, mask, specs, hctx):
+    def act(self, slots, obs, sel, mask, specs, hctx, visible, prims):
+        out = prims.forward(slots, self._forward, obs, sel, mask, specs, hctx)
+        if out.shape[1] != 1 + protocol.MAX_PICKS:
+            raise RuntimeError(f"the network picked {out.shape[1] - 1} cards per action, expected {protocol.MAX_PICKS}")
+        return out
+
+    def _forward(self, obs, sel, mask, specs, hctx):
         torch, dev = self.torch, self.dev
         with torch.inference_mode():
             x = torch.cat([torch.from_numpy(obs), torch.from_numpy(sel)], 1).to(dev)
@@ -88,10 +95,7 @@ class GreedyPolicy:
             hctx_t = torch.from_numpy(hctx).to(dev)
             a, _, _, pk, _, _ = self.model.act(x, m, spec_t, hctx_t, hctx, amp=self.amp,
                                                pick_fn=self.model.pick_cards, greedy=True)
-            out = torch.cat([a[:, None], pk], 1).cpu().numpy().astype(np.int32)
-        if out.shape[1] != 1 + protocol.MAX_PICKS:
-            raise RuntimeError(f"the network picked {out.shape[1] - 1} cards per action, expected {protocol.MAX_PICKS}")
-        return out
+            return torch.cat([a[:, None], pk], 1).cpu().numpy().astype(np.int32)
 
 
 def main(argv=None):

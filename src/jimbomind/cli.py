@@ -1,4 +1,5 @@
-"""`jimbomind`: evaluate checkpoints on the development panel, report, compare and replay runs."""
+"""`jimbomind`: evaluate checkpoints on the development panel, report, compare and replay runs, check that agents see
+only player-visible information, and measure the counting primitives' conversion factor."""
 import argparse
 import json
 import sys
@@ -81,6 +82,45 @@ def cmd_bucket(a):
         print(f"{s}\t{buckets.bucket(s)}")
 
 
+def cmd_invariance_points(a):
+    from . import invariance, versions
+    from .simenv import EvalSettings
+
+    doc = invariance.collect_points(panel.load_panel(a.panel), EvalSettings(reorder_mask=a.reorder_mask),
+                                    versions.simulator_version(a.sim_wheel), per_deck=a.per_deck, seed=a.seed,
+                                    log=lambda m: print(m, file=sys.stderr))
+    Path(a.out).write_text(json.dumps(doc, indent=1) + "\n")
+    print(f"{len(doc['points'])} decision points written to {a.out}"
+          + (f"; categories short: {doc['shortfall']}" if doc["shortfall"] else ""))
+
+
+def cmd_invariance(a):
+    from . import harness, invariance, versions
+    from .simenv import EvalSettings
+
+    points = invariance.load_points(a.points)
+    settings = EvalSettings(reorder_mask=points["action_layer"]["reorder_mask"])
+    res = invariance.check(points, harness.agent_command(a.checkpoint, a.device, a.autocast), settings,
+                           versions.simulator_version(a.sim_wheel), salt=a.salt,
+                           log=lambda m: print(m, file=sys.stderr))
+    Path(a.out).write_text(json.dumps(res, indent=1) + "\n")
+    print(f"{'PASSED' if res['passed'] else 'FAILED'}: {res['points']} points, {res['perturbations']} perturbations "
+          f"({res['discarded_perturbations']} discarded and drawn again), {res['differences']} differences")
+    for f in res["failures"][:20]:
+        print(f"  point {f['point']} {f['opening']} ({f['category']}) perturbation {f['perturbation']}: "
+              f"{', '.join(f['differs'])} {f['visible_keys'] or ''}")
+    return 0 if res["passed"] else 1
+
+
+def cmd_measure_conversion(a):
+    from . import conversion, versions
+
+    res = conversion.measure(panel.load_panel(a.panel), a.checkpoint, versions.simulator_version(a.sim_wheel),
+                             games=a.games, repeats=a.repeats, forwards=a.forwards, device=a.device,
+                             autocast=a.autocast, log=lambda m: print(m, file=sys.stderr))
+    _write_or_print(json.dumps(res, indent=1) + "\n", a.out)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="jimbomind", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -131,6 +171,37 @@ def main(argv=None):
     b = sub.add_parser("bucket", help=f"the seed bucket ({buckets.BUCKET_VERSION}) of each seed")
     b.add_argument("seeds", nargs="+")
     b.set_defaults(fn=cmd_bucket)
+
+    ip = sub.add_parser("invariance-points", help="draw the decision points of the hidden-information check")
+    ip.add_argument("--sim-wheel", required=True)
+    ip.add_argument("--out", required=True)
+    ip.add_argument("--panel", help="panel manifest (default: the packaged development panel v1)")
+    ip.add_argument("--per-deck", type=int, default=20)
+    ip.add_argument("--seed", type=int, default=0, help="the driver's random seed")
+    ip.add_argument("--reorder-mask", action="store_true")
+    ip.set_defaults(fn=cmd_invariance_points)
+
+    iv = sub.add_parser("invariance", help="hidden-information invariance check of a checkpoint's pure-model agent")
+    iv.add_argument("--checkpoint", required=True)
+    iv.add_argument("--sim-wheel", required=True)
+    iv.add_argument("--points", required=True, help="decision points from `jimbomind invariance-points`")
+    iv.add_argument("--out", required=True, help="result JSON")
+    iv.add_argument("--device", default="auto")
+    iv.add_argument("--autocast", default="auto", choices=["auto", "bf16", "none"])
+    iv.add_argument("--salt", help="salt of the agent seeds (hex); default: a random one, kept in the result")
+    iv.set_defaults(fn=cmd_invariance)
+
+    mc = sub.add_parser("measure-conversion", help="time a simulator call against a shared-network forward")
+    mc.add_argument("--checkpoint", required=True)
+    mc.add_argument("--sim-wheel", required=True)
+    mc.add_argument("--panel")
+    mc.add_argument("--games", type=int, default=30)
+    mc.add_argument("--repeats", type=int, default=9)
+    mc.add_argument("--forwards", type=int, default=1000)
+    mc.add_argument("--device", default="auto")
+    mc.add_argument("--autocast", default="auto", choices=["auto", "bf16", "none"])
+    mc.add_argument("--out")
+    mc.set_defaults(fn=cmd_measure_conversion)
 
     a = ap.parse_args(argv)
     sys.exit(a.fn(a) or 0)

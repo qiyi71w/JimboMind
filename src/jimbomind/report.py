@@ -1,5 +1,5 @@
-"""Reports of evaluation runs: per-deck and all-deck win rates with intervals, fault and action-limit counts, and the
-paired difference of two runs on the same openings.
+"""Reports of evaluation runs: per-deck and all-deck win rates with intervals, fault and action-limit counts, the
+computation used against the per-game budget, and the paired difference of two runs on the same openings.
 
 Every registered opening counts: a deck with openings still unplayed gets no win rate, an incomplete run gets no
 all-deck estimate, and faults are losses. A run whose evaluation settings are not the standard ones (the game's own
@@ -60,10 +60,33 @@ def build_report(run_dir) -> dict:
         "mean_actions": sum(r["n_actions"] for r in rs) / len(rs) if rs else None,
         "max_actions": max((r["n_actions"] for r in rs), default=None),
         "gpu": sorted({r["gpu"] for r in rs if r["gpu"]}),
+        "compute": _compute(rs),
         "agent": run["agent"], "run_version": run["run_version"], "action_layer": run["action_layer"],
         "eval_settings": run["eval_settings"], "judge": run["judge"],
     }
     return out
+
+
+def _compute(rs) -> dict:
+    """The computation of a run's games: units used against the budget, refused primitive calls, and the decisions
+    whose wall time outside the primitives was over the limit (on the machine and GPU the run names)."""
+    cs = [r["compute"] for r in rs]
+    units = [c["budgeted"]["units"] for c in cs]
+    return {
+        "budget": cs[0]["budget"] if cs else None,
+        "decisions": sum(c["decisions"] for c in cs),
+        "first_forwards": sum(c["first_forwards"] for c in cs),
+        "mean_units": sum(units) / len(units) if units else None,
+        "max_units": max(units, default=None),
+        "network_samples": sum(c["budgeted"]["network_samples"] for c in cs),
+        "other_network_units": sum(c["budgeted"]["other_network_units"] for c in cs),
+        "simulator_calls": sum(c["budgeted"]["simulator_calls"] for c in cs),
+        "refused_calls": sum(c["refused_calls"] for c in cs),
+        "outside_limit_seconds": cs[0]["outside_limit_seconds"] if cs else None,
+        "decisions_over_outside_limit": sum(c["decisions_over_outside_limit"] for c in cs),
+        "games_over_outside_limit": sum(c["decisions_over_outside_limit"] > 0 for c in cs),
+        "max_outside_seconds": max((c["max_outside_seconds"] for c in cs), default=None),
+    }
 
 
 def _outcomes(run_dir):
@@ -112,6 +135,13 @@ def render(rep: dict) -> str:
     lines.append(f"action limit exceeded {rep['action_limit_exceeded']}  agent faults {rep['agent_faults'] or 0}  "
                  f"env faults {len(rep['env_faults'])}  softlocks {rep['softlocks']}  "
                  f"replayed {rep['replayed_games']}")
+    c = rep["compute"]
+    if c["decisions"]:
+        lines.append(f"budget {c['budget']} units/game  used per game: mean {c['mean_units']:.4g}, max "
+                     f"{c['max_units']:.4g}  refused calls {c['refused_calls']}")
+        lines.append(f"decisions over the {1000 * c['outside_limit_seconds']:.0f} ms outside-primitive limit: "
+                     f"{c['decisions_over_outside_limit']} of {c['decisions']} (in {c['games_over_outside_limit']} "
+                     f"games; max {1000 * c['max_outside_seconds']:.1f} ms)")
     for f in rep["env_faults"]:
         lines.append(f"  env fault {f['id']}: {f['messages'][-1]}")
     return "\n".join(lines)

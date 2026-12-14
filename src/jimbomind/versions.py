@@ -1,15 +1,16 @@
 """The simulator version a run uses (C3): the source commit and the SHA-256 of the wheel that is installed.
 
-Before the project's fork exists the simulator is unmodified AnteZero at UPSTREAM_COMMIT, built locally into an abi3
-wheel. `simulator_version(wheel)` hashes the wheel and checks, file by file, that the installed `antezero_sim`
-package is that wheel's, so the recorded hash names the code that actually ran.
+The simulator is the project's fork of AnteZero at FORK_COMMIT (it adds what the visible state and the
+hidden-information check need), built locally into an abi3 wheel. `simulator_version(wheel)` hashes the wheel and
+checks, file by file, that the installed `antezero_sim` package is that wheel's, so the recorded hash names the code
+that actually ran.
 """
 import hashlib
 import zipfile
 from pathlib import Path
 
-UPSTREAM_REPO = "https://github.com/namecallfilter/antezero"
-UPSTREAM_COMMIT = "4475dadcdebca50653143f1a6d8185f82c69ddc3"
+FORK_REPO = "https://github.com/qiyi71w/antezero"
+FORK_COMMIT = "da62799052b707766feb8c1b0699ab74829441b0"
 PACKAGE = "antezero_sim"
 
 
@@ -45,5 +46,5 @@ def check_installed(wheel, package_dir=None):
 def simulator_version(wheel) -> dict:
     """The C3 version of the installed simulator, after checking it is `wheel`'s build."""
     check_installed(wheel)
-    return {"simulator": "antezero", "source": UPSTREAM_REPO, "commit": UPSTREAM_COMMIT, "fork": False,
+    return {"simulator": "antezero", "source": FORK_REPO, "commit": FORK_COMMIT, "fork": True,
             "wheel_sha256": sha256_file(wheel)}

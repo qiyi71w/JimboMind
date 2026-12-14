@@ -1,15 +1,18 @@
 """The evaluation harness: plays openings with an agent running in a separate process and records each game.
 
-The harness owns the environments and the judge. The agent process (`jimbomind.protocol`) receives only network
-observations and legal actions, plus a per-game seed for its own random numbers derived from the evaluation salt and
-the opening's sequence number; it starts in an empty temporary directory with an allow-listed environment and no
-argument besides those of its command.
+The harness owns the environments and the judge. The agent process (`jimbomind.protocol`) receives only the visible
+state, network observation and legal actions of each decision, plus per game a seed for its own random numbers
+derived from the evaluation salt and the opening's sequence number, and the game's computation budget (the agent's
+declared budget, afresh for every game); it starts in an empty temporary directory with an allow-listed environment
+and no argument besides those of its command. Each reply reports what the decisions used of the counting primitives
+(`jimbomind.budget`): the record of a game sums it, counts the decisions whose wall time outside the primitives was
+over the limit, and a game whose reported use goes over its budget ends as an agent fault.
 
 Games run `batch` at a time; each step sends the decisions of every running game in one message. A game ends when the
 judge sees the win (evaluation stops at the win), when the environment ends it, or on a fault:
 
-- agent fault (an illegal action, the agent process failing or timing out, or reaching the action limit without the
-  game ending): a loss, not replayed;
+- agent fault (an illegal action, the agent process failing or timing out, reaching the action limit without the
+  game ending, or reporting more use than the budget): a loss, not replayed;
 - environment fault (the simulator raising): the opening is replayed from the start, at most twice; a third failure
   is a loss listed as an environment fault, with every failure message kept for the defect register.
 
@@ -30,12 +33,12 @@ from pathlib import Path
 
 import numpy as np
 
-from . import protocol, records
+from . import budget, protocol, records, visible
 from .judge import JUDGE_VERSION, Judge
 from .simenv import EvalSettings, SimEnv
 
 RUN_FILE = "run.json"
-RUN_FORMAT = "run-v1"
+RUN_FORMAT = "run-v2"
 MAX_REPLAYS = 2
 # The only variables the agent process inherits: what Python and CUDA need to start.
 AGENT_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "PYTHONPATH",
@@ -85,15 +88,16 @@ class AgentProcess:
             raise AgentFailure(f"agent error: {bytes(body).decode(errors='replace')}")
         return kind, body
 
-    def begin(self, slot, seed):
+    def begin(self, slot, seed, units):
         try:
-            protocol.send_begin(self.ch, slot, seed, timeout=self.act_timeout)
+            protocol.send_begin(self.ch, slot, seed, units, timeout=self.act_timeout)
         except (OSError, protocol.ProtocolError) as e:
             raise AgentFailure(f"cannot write to the agent: {e}") from e
 
-    def act(self, slots, obs, sel, mask, specs, hctx):
+    def act(self, slots, obs, sel, mask, specs, hctx, visible_states):
+        """(actions, usage) for the decisions of `slots`."""
         try:
-            protocol.send_act(self.ch, slots, obs, sel, mask, specs, hctx, timeout=self.act_timeout)
+            protocol.send_act(self.ch, slots, obs, sel, mask, specs, hctx, visible_states, timeout=self.act_timeout)
         except (OSError, protocol.ProtocolError) as e:
             raise AgentFailure(f"cannot write to the agent: {e}") from e
         kind, body = self._recv(self.act_timeout)
@@ -128,6 +132,29 @@ class Game:
     judge: Judge = None
     actions: list = field(default_factory=list)
     t0: float = 0.0
+    usage: np.ndarray = field(default_factory=lambda: np.zeros(len(budget.USAGE)))   # this attempt's, summed
+    over_limit: int = 0                               # decisions over the outside-primitive wall-time limit
+    max_outside: float = 0.0
+
+
+def agent_budget(identity) -> float:
+    """The per-game budget (units) an agent identity declares; none declared is 0."""
+    return float(identity.get("budget") or 0)
+
+
+def compute_record(g: Game, units: float) -> dict:
+    """The `compute` field of a game's record: its decisions and what they used of the counting primitives."""
+    u = dict(zip(budget.USAGE, g.usage.tolist()))
+    return {"decisions": len(g.actions), "first_forwards": int(u["first_forward"]), "budget": units,
+            "budgeted": {"units": u["units"], "network_samples": u["network_samples"],
+                         "other_network_units": u["other_network_units"],
+                         "simulator_calls": int(u["simulator_calls"])},
+            "refused_calls": int(u["refused"]),
+            "primitive_seconds": round(u["primitive_seconds"], 6), "outside_seconds": round(u["outside_seconds"], 6),
+            "outside_limit_seconds": budget.OUTSIDE_LIMIT_SECONDS, "decisions_over_outside_limit": g.over_limit,
+            "max_outside_seconds": round(g.max_outside, 6),
+            # `decisions` are the recorded game's; `all_attempts` adds those of attempts lost to environment faults.
+            "all_attempts": {"decisions": g.spent_decisions + len(g.actions)}}
 
 
 def play_order(salt: bytes, openings):
@@ -144,7 +171,7 @@ def _binding(panel, openings, settings, run_version, per_deck):
     return {"run_format": RUN_FORMAT, "panel": {"name": panel.name, "sha256": panel.sha256},
             "openings": {"per_deck": per_deck, "count": len(openings), "by_deck": by_deck,
                          "ids_sha256": hashlib.sha256(ids).hexdigest()},
-            "run_version": run_version, "action_layer": settings.action_layer(),
+            "run_version": run_version, "action_layer": settings.action_layer(), "visible_state": visible.FORMAT,
             "eval_settings": settings.eval_settings(), "judge": JUDGE_VERSION, "record_format": records.RECORD_FORMAT}
 
 
@@ -203,6 +230,9 @@ def evaluate(run_dir, panel, openings, agent_cmd, settings: EvalSettings, run_ve
 _STOP = (KeyboardInterrupt, SystemExit)
 
 
+_UNITS, _OUTSIDE = budget.USAGE.index("units"), budget.USAGE.index("outside_seconds")
+
+
 def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env_factory, log):
     log(f"{run_dir}: {len(pending)} of {run['openings']['count']} openings to play")
     salt_b = bytes.fromhex(run["salt"])
@@ -216,6 +246,7 @@ def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env
     rows = lambda s: (obs[s], sel[s], mask[s], specs[s], hctx[s])   # noqa: E731
     envs = [env_factory(settings) for _ in range(k)]
     slots = [None] * k
+    seen = [None] * k   # the encoded visible state of each slot's game
     played, t_start = 0, time.monotonic()
 
     def finish(s, ending, *, final_ante, won=False, softlock=False, fault=None):
@@ -230,15 +261,11 @@ def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env
             "fault": fault, "replays": len(g.env_faults), "env_fault_messages": g.env_faults,
             "action_limit_exceeded": bool(fault and fault["kind"] == "action_limit"),
             "n_actions": len(g.actions), "actions": g.actions,
-            # Pure model: one network forward per decision, outside any budget; the agent has no budgeted primitive.
-            # `decisions` are the recorded game's; `all_attempts` adds those of attempts lost to environment faults.
-            "compute": {"decisions": len(g.actions), "first_forwards": len(g.actions),
-                        "budgeted": {"network_samples": 0, "simulator_calls": 0},
-                        "all_attempts": {"decisions": g.spent_decisions + len(g.actions)}},
+            "compute": compute_record(g, agent_budget(run["agent"])),
             "wall_seconds": round(g.spent_seconds + time.monotonic() - g.t0, 3),
             "agent": run["agent"], "gpu": agent.hello["device"] if agent.hello else None,
             "agent_seed": agent_seed(salt_b, g.opening.index),
-            "run_version": run_version, "action_layer": settings.action_layer(),
+            "run_version": run_version, "action_layer": settings.action_layer(), "visible_state": visible.FORMAT,
             "eval_settings": settings.eval_settings(),
         }
         records.append(run_dir, rec)
@@ -268,16 +295,18 @@ def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env
                     g.t0 = time.monotonic()
                     try:
                         g.judge = Judge(envs[s].reset(g.opening.deck, g.opening.seed, rows(s)))
+                        seen[s] = envs[s].visible()
                     except _STOP:
                         raise
                     except BaseException as e:   # noqa: BLE001 -- Rust panics arrive as PyO3's PanicException
                         env_fault(s, g, e, decided=False)
                         continue
-                    agent.begin(s, agent_seed(salt_b, g.opening.index))
+                    agent.begin(s, agent_seed(salt_b, g.opening.index), agent_budget(run["agent"]))
             live = [s for s in range(k) if slots[s] is not None]
             if not live:
                 continue
-            reply = agent.act(np.asarray(live), obs[live], sel[live], mask[live], specs[live], hctx[live])
+            reply, usage = agent.act(np.asarray(live), obs[live], sel[live], mask[live], specs[live], hctx[live],
+                                     [seen[s] for s in live])
         except AgentFailure as e:
             live = [s for s in range(k) if slots[s] is not None]
             log(f"agent failure: {e}; {len(live)} games in progress count as agent faults")
@@ -288,14 +317,23 @@ def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env
             if pending:
                 _check_agent(run_dir, run, agent.start())
             continue
-        for s, row in zip(live, reply):
+        units = agent_budget(run["agent"])
+        for s, row, used in zip(live, reply, usage):
             g = slots[s]
+            g.usage += used
+            g.over_limit += bool(used[_OUTSIDE] > budget.OUTSIDE_LIMIT_SECONDS)
+            g.max_outside = max(g.max_outside, float(used[_OUTSIDE]))
             a = int(row[0])
             picks = []
             for p in row[1:]:
                 if p < 0:
                     break
                 picks.append(int(p))
+            if g.usage[_UNITS] > units + 1e-6:
+                finish(s, records.AGENT_FAULT, final_ante=g.judge.ante,
+                       fault={"class": "agent", "kind": "budget_exceeded",
+                              "message": f"used {g.usage[_UNITS]:.6g} units of a {units:.6g}-unit budget"})
+                continue
             try:
                 info = envs[s].step(a, picks, rows(s))
             except _STOP:
@@ -316,5 +354,12 @@ def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env
                 finish(s, records.AGENT_FAULT, final_ante=ante,
                        fault={"class": "agent", "kind": "action_limit",
                               "message": f"not over after {len(g.actions)} actions"})
+            else:
+                try:
+                    seen[s] = envs[s].visible()
+                except _STOP:
+                    raise
+                except BaseException as e:   # noqa: BLE001 -- Rust panics arrive as PyO3's PanicException
+                    env_fault(s, g, e, decided=False)
     log(f"{played} games recorded in {time.monotonic() - t_start:.0f} s")
     return played

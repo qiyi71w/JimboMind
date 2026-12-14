@@ -7,7 +7,7 @@ import pytest
 pytest.importorskip("antezero_sim")
 
 from conftest import agent_cmd   # noqa: E402
-from jimbomind import harness, protocol, records   # noqa: E402
+from jimbomind import harness, protocol, records, visible   # noqa: E402
 from jimbomind.panel import load_panel   # noqa: E402
 from jimbomind.replay import matches, replay   # noqa: E402
 from jimbomind.simenv import EvalSettings, SimEnv   # noqa: E402
@@ -15,7 +15,7 @@ from jimbomind.simenv import EvalSettings, SimEnv   # noqa: E402
 VERSION = {"simulator": "installed antezero_sim"}
 
 
-def test_agent_process_gets_only_observations_and_legal_actions(tmp_path, monkeypatch):
+def test_agent_process_gets_only_visible_states_observations_and_legal_actions(tmp_path, monkeypatch):
     p = load_panel()
     openings = p.subset(1)[:4]
     seeds = [o.seed.encode() for o in openings]
@@ -40,13 +40,15 @@ def test_agent_process_gets_only_observations_and_legal_actions(tmp_path, monkey
         body = bytes.fromhex(f["body"])
         assert not any(s in body for s in seeds)
         if f["kind"] == "B":
-            slot, agent_seed = protocol.decode_begin(body)
-            assert agent_seed in allowed_seeds
+            slot, agent_seed, units = protocol.decode_begin(body)
+            assert agent_seed in allowed_seeds and units == 0
         elif f["kind"] == "A":
-            # Exactly the observation and legal-action arrays: decode_act refuses any trailing byte.
-            slots, obs, sel, mask, specs, hctx = protocol.decode_act(memoryview(body))
+            # Exactly the arrays and the visible states: decode_act refuses any byte more or less.
+            slots, obs, sel, mask, specs, hctx, states = protocol.decode_act(memoryview(body))
             assert (obs.shape[1], sel.shape[1], mask.shape[1], specs.shape[1], hctx.shape[1]) == dims
             assert mask.any(1).all()
+            assert len(states) == len(slots)
+            assert all(visible.decode(v)["format"] == visible.FORMAT for v in states)
     assert len(records.read(tmp_path / "run").by_id) == 4
 
 

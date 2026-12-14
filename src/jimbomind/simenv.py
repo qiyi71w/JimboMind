@@ -1,12 +1,14 @@
 """The simulator side of an evaluation: AnteZero's wrapper environment (`antezero_sim.BalatroCoreEnv`, the one the
-trainer uses) under the evaluation settings.
+trainer uses) under the evaluation settings, and the visible state of its game (`jimbomind.visible`).
 
 Evaluation games are Gold stake, stop at the win (Endless Mode off), always hide face-down cards, and by default keep
 the game's own softlocks (`disable_softlocks` off): a game the wrapper leaves without a legal action is an ordinary
 loss.
 """
+import json
 from dataclasses import dataclass
 
+from . import visible
 from .panel import GOLD
 
 DEV_ACTION_LIMIT = 3000
@@ -70,3 +72,17 @@ class SimEnv:
         info = self._core.step_into(int(action), list(picks), *rows)
         info["softlock"] = bool(info["dead_end"] or (info["terminated"] and rows[0][self._pack_col] > 0))
         return info
+
+    def game(self):
+        """A copy of the full game (`antezero_sim.Game`), hidden state included: for the harness's own use, never
+        for the agent."""
+        return self._core.game()
+
+    def visible(self) -> bytes:
+        """The visible state of the game as it is now, encoded (`jimbomind.visible`)."""
+        game = self._core.game()
+        return visible.encode(visible.project(json.loads(game.state_json()), game.legal_codes()))
+
+    def resample_hidden(self, seed: str, rows):
+        """Resamples what the player cannot know of the game (`Game.resample_hidden`) and rewrites `rows`."""
+        self._core.resample_hidden_into(seed, *rows)

@@ -3,18 +3,19 @@
 ## 依赖
 
 - Linux x86_64，Python ≥ 3.12，[uv](https://docs.astral.sh/uv/)，构建 wheel 时需要 Docker。
-- 模拟器：未改动的 AnteZero，上游提交 `4475dadcdebca50653143f1a6d8185f82c69ddc3`。Rust 扩展 `antezero_sim` 在本机 manylinux 容器中编成一份 `abi3` wheel；运行版本记为"上游提交 + 该 wheel 的 SHA-256"。wheel 不进仓库。
-- 智能体代码：同一提交的 `antezero-agent` Python 包（网络结构与检查点格式），从 Git 直接安装，不带依赖（它声明的 `wandb` 等训练依赖评测用不到）。
+- 模拟器：本项目的 AnteZero 分叉 [`qiyi71w/antezero`](https://github.com/qiyi71w/antezero)，提交 `da62799052b707766feb8c1b0699ab74829441b0`。它在上游 `4475dad` 之上改了三处：训练开局只用训练桶种子；封装层能交出局面副本（`BalatroCoreEnv.game()`），也能原地重抽隐藏信息（`resample_hidden_into`）；封装层观测中的本底注优惠券要等商店展示后才给出。Rust 扩展 `antezero_sim` 在本机 manylinux 容器中编成一份 `abi3` wheel；运行版本记为"分叉提交 + 该 wheel 的 SHA-256"。wheel 不进仓库。
+- 智能体代码：同一提交的 `antezero-agent` Python 包（网络结构与检查点格式，与上游 `4475dad` 相同），从 Git 直接安装，不带依赖（它声明的 `wandb` 等训练依赖评测用不到）。
 - 智能体进程需要 `torch`（`jimbomind[agent]`）。
 
 ## 构建模拟器 wheel
 
 ```bash
-git clone https://github.com/namecallfilter/antezero antezero
-git -C antezero checkout 4475dadcdebca50653143f1a6d8185f82c69ddc3
+git clone https://github.com/qiyi71w/antezero antezero
+git -C antezero checkout da62799052b707766feb8c1b0699ab74829441b0
 mkdir -p wheel-build
 docker run --rm -v "$PWD/antezero:/io:ro" -v "$PWD/wheel-build:/out" -e CARGO_TARGET_DIR=/out/target \
-  -e OWNER="$(id -u):$(id -g)" --entrypoint sh ghcr.io/pyo3/maturin:latest \
+  -e OWNER="$(id -u):$(id -g)" --entrypoint sh \
+  ghcr.io/pyo3/maturin@sha256:50bf2ff99eeff7b09332bad9baf4a5e925e2502304ae2f88f48ce8c06fd9957c \
   -c 'maturin build --release --locked -m sim/py/Cargo.toml -o /out/wheels; rc=$?; chown -R "$OWNER" /out; exit $rc' \
   && sha256sum wheel-build/wheels/antezero_sim-*.whl
 ```
@@ -26,7 +27,7 @@ docker run --rm -v "$PWD/antezero:/io:ro" -v "$PWD/wheel-build:/out" -e CARGO_TA
 ```bash
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python wheel-build/wheels/antezero_sim-*.whl --no-deps \
-  "antezero-agent @ git+https://github.com/namecallfilter/antezero@4475dadcdebca50653143f1a6d8185f82c69ddc3#subdirectory=agent"
+  "antezero-agent @ git+https://github.com/qiyi71w/antezero@da62799052b707766feb8c1b0699ab74829441b0#subdirectory=agent"
 uv pip install --python .venv/bin/python -e ".[agent]"
 ```
 

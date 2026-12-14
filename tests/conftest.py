@@ -84,6 +84,9 @@ def fake_env_factory(scenarios, obs_width=4):
                 info["truncated"] = True
             return info
 
+        def visible(self):
+            return b'{"format":"fake","step":%d}' % self.n
+
     FakeEnv.attempts = attempts
     return FakeEnv
 
