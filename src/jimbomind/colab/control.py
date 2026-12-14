@@ -733,7 +733,7 @@ class Controller:
     def watch(self, task, token) -> tuple:
         s = self.state["session"]
         last_sync = last_usage = 0.0
-        seen_ck = seen_seg = -1
+        seen_ck = seen_seg = seen_rec = -1
         stop_reason, stop_sent = None, None
         gpu_mem_max = 0
         res = self.results(task)
@@ -774,13 +774,13 @@ class Controller:
             elif stop_sent and status == "running" and now - stop_sent > self.cfg.stop_timeout_minutes * 60:
                 self.conn.run(f"kill -TERM $(cat {ROOT}/task/pid) 2>/dev/null || true")
                 stop_sent = now
-            ck, seg = int(st.get("checkpoints", 0)), int(st.get("segments", 0))
-            if ck != seen_ck or seg != seen_seg or now - last_sync >= self.cfg.sync_minutes * 60 \
-                    or status != "running":
+            ck, seg, rec = int(st.get("checkpoints", 0)), int(st.get("segments", 0)), int(st.get("records", 0))
+            if ck != seen_ck or seg != seen_seg or (task["kind"] == "eval" and rec != seen_rec) \
+                    or now - last_sync >= self.cfg.sync_minutes * 60 or status != "running":
                 self.sync(task)
-                seen_ck, seen_seg, last_sync = ck, seg, now
+                seen_ck, seen_seg, seen_rec, last_sync = ck, seg, rec, now
                 self.note_recovery(task)
-                drill = self.interrupt_due(task)
+                drill = self.interrupt_due(task) if status == "running" and stop_reason is None else None
                 if drill:
                     return drill
             if status.startswith("exit"):
