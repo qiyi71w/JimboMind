@@ -33,7 +33,7 @@ NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 DEFAULTS = {
-    "policy": "release", "idle_release_minutes": 60.0, "lanes": 2, "grab_period_seconds": 55.0, "grab_hours": 3.0,
+    "policy": "release", "idle_release_minutes": 60.0, "lanes": 8, "grab_period_seconds": 55.0, "grab_hours": 3.0,
     "session_hours": 23.0, "sync_minutes": 10.0, "poll_seconds": 30.0, "usage_minutes": 5.0,
     "reconnect_seconds": 120.0, "stop_timeout_minutes": 40.0, "cap_margin_minutes": 10.0, "loss_limit": 2,
     "settle_seconds": 90.0, "upload_tries": 3, "upload_retry_seconds": 60.0, "rclone": "rclone", "python": "3.12",
