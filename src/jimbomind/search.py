@@ -17,13 +17,14 @@ decision's observation and legal actions. The environment's game is never copied
   under the current joker order, the network's own order and every order a reorder can make, `max_scorings` scorings
   at most (orders drawn from the agent's random numbers when there are more). The best order is taken only if it
   scores more than the network's own choice.
-
 Every computation of an aid goes through the counting primitives of the request (`budget.Primitives`), charged to
 the game: shared-network forwards at 1 unit a sample (`forward`; card picks for a candidate action included), and
-simulator calls (`simulate`): decoding the decision into its skeleton (1), drawing a world and starting it (1 a
-world), each action taken in a world (1), each scoring of a play under a joker order (1). An aid spends at most the
-allowance its decision got (`Decision.allow`); once the game's budget cannot pay a call, the primitive refuses it and
-the decision keeps the greedy action (`budget.with_fallback`).
+simulator calls (`simulate`), each paid before it runs: decoding the decision into its skeleton (1), each draw of a
+world's hidden parts, the world started in the draw that keeps what the game allows (1 a draw, a draw made again
+included), each action taken in a world (1), and in the solver, for each joker order, the reorder action (1) and the
+play scored after it (1). An aid spends at most the allowance its decision got (`Decision.allow`); once the game's
+budget cannot pay a call, the primitive refuses it and the decision keeps the greedy action
+(`budget.with_fallback`).
 """
 import itertools
 import math
@@ -39,6 +40,7 @@ PLAYS = (0, *range(141, 152))
 # The wrapper's actions that take cards, in verb order (the rows of the card-pick specs).
 VERB_ACTIONS = (0, 1, *range(71, 81), *range(32, 40), REORDER, *range(141, 152))
 _EPS = 1e-9
+_REDRAW = object()   # a world's draw changed what the game allows: draw again
 
 
 def search_env(reorder_mask: bool):
@@ -120,16 +122,25 @@ class Decision:
         return self.prims.simulate(self.slot, fn, *args, calls=calls, **kwargs)
 
     def world(self):
-        """A world drawn for the decision, or None if the drawn one does not show the decision's inputs. Decoding the
-        decision (once) and each world count a simulator call."""
+        """A world drawn for the decision, or None if the drawn one does not show the decision's inputs or the
+        allowance cannot pay another draw. Decoding the decision (once) and each draw count a simulator call; a draw
+        that changes what the game allows is drawn again (`skeleton.fill`), DecodeError after `MAX_REDRAWS` more."""
         if self._skeleton is None:
             h = self.game.history
             self._skeleton = self.simulate(skeleton.skeleton, self.state, self.rows[0], rng=self.game.rng,
                                            face_down_jokers=h.face_down_jokers(self.state), sold=h.sold, calls=1)
-        return self.simulate(self._start_world, calls=1)
+        for _ in range(skeleton.MAX_REDRAWS + 1):
+            if not self.affords(budget.SIMULATOR_CALL_UNITS):
+                return None
+            w = self.simulate(self._draw_world, calls=1)
+            if w is not _REDRAW:
+                return w
+        raise skeleton.DecodeError(f"no draw in {skeleton.MAX_REDRAWS + 1} kept the operations the game allows")
 
-    def _start_world(self):
-        filled = skeleton.fill(self._skeleton, self.state["available"], self.game.rng)
+    def _draw_world(self):
+        filled = skeleton.draw(self._skeleton, self.state["available"], self.game.rng)
+        if filled is None:
+            return _REDRAW
         rows = [np.zeros_like(r) for r in self.rows]
         self.env.reset_game_into(filled, *rows, jokers_reordered=self.game.history.jokers_reordered)
         if not all(np.array_equal(a, b) for a, b in zip(rows, self.rows)):
@@ -294,11 +305,12 @@ def joker_order(d: Decision, cfg: dict):
         return None
     ref = [None] if own is None else [None, own]
     orders = _Orders(len(jokers), m, cfg["max_scorings"] - len(ref), d.game.rng)
-    calls = len(ref) + orders.count
-    n_worlds = max(1, min(cfg["worlds"], cfg["max_scorings"] // calls))
+    scorings = len(ref) + orders.count
+    calls = 2 * scorings - 1    # a play scored under each order, after a reorder under all but the current one
+    n_worlds = max(1, min(cfg["worlds"], cfg["max_scorings"] // scorings))
     if not orders.count or not d.affords((2 + n_worlds * (1 + calls)) * budget.SIMULATOR_CALL_UNITS):
         return None
-    scores = np.zeros(calls)
+    scores = np.zeros(scorings)
     for _ in range(n_worlds):
         w = d.world()
         if w is None:

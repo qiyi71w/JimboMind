@@ -73,7 +73,7 @@ pytest.importorskip("antezero_sim")
 import antezero_sim   # noqa: E402
 from agents.scripted import FakeAided   # noqa: E402
 from conftest import agent_cmd   # noqa: E402
-from jimbomind import invariance, roundtrip, search, visible   # noqa: E402
+from jimbomind import invariance, roundtrip, search, skeleton, visible   # noqa: E402
 from jimbomind.panel import Panel, load_panel   # noqa: E402
 from jimbomind.simenv import EvalSettings, SimEnv   # noqa: E402
 
@@ -173,8 +173,9 @@ def test_joker_order_solver_moves_added_mult_before_multiplied_mult(points):
         d = search.Decision(0, state, tuple(rows), play, logp, game, prims, policy.forward, policy.env, allow=10)
         out = search.joker_order(d, policy.cfg["joker_order"])
         u = dict(zip(budget.USAGE, prims.usage(0.0)[0]))
-        # The skeleton, one world, then the play under the current order and under the two orders of two jokers.
-        assert u["simulator_calls"] == 1 + 1 + 3 and u["network_samples"] == 0
+        # The skeleton, one world, then the play under the current order and, after a reorder, under each of the two
+        # orders of two jokers.
+        assert u["simulator_calls"] == 1 + 1 + 3 + 2 and u["network_samples"] == 0
         if expect is None:
             assert out is None
             continue
@@ -187,6 +188,37 @@ def test_joker_order_solver_moves_added_mult_before_multiplied_mult(points):
                 assert not twin.step(search.REORDER, order, twin_rows)["illegal"]
             scores.append(twin.step(0, pair, twin_rows)["hand_score"])
         assert scores[1] > scores[0]
+
+
+def test_every_draw_of_a_world_is_charged_those_made_again_included(points, monkeypatch):
+    # An eternal Joker and a Jolly Joker turned face down (The Amber Acorn): a draw that moves the eternal one to the
+    # slot the player can sell changes what the game allows and is made again.
+    policy = FakeAided({"budget": 10, "aids": ["lookahead"]})
+    real, rows, _ = _hand_game(points, ("inject_joker 0 0 1", "inject_joker 5 0 0"))
+    game = search.GameState(3)
+    game.history.saw(visible.decode(real.visible()))
+    dump = json.loads(real.game().state_json())
+    for c in dump["jokers"]:
+        c["facing"] = "back"
+    turned = antezero_sim.Game("REAL", dump["back"], dump["stake"])
+    turned.load_state(json.dumps(dump))
+    real.reset_game(turned, rows)
+    state = visible.decode(real.visible())
+    game.history.saw(state)
+    draws, draw = [], skeleton.draw
+    monkeypatch.setattr(skeleton, "draw", lambda *a: draws.append(draw(*a)) or draws[-1])
+    prims = budget.Primitives([0], {0: budget.Meter(10)})
+    logp = policy.forward(*(r[None] for r in rows))[1][0]
+    d = search.Decision(0, state, tuple(rows), search._row(1), logp, game, prims, policy.forward, policy.env,
+                        allow=10)
+    assert all(d.world() is not None for _ in range(8))
+    assert any(x is None for x in draws), "a draw was made again"
+    u = dict(zip(budget.USAGE, prims.usage(0.0)[0]))
+    assert u["simulator_calls"] == 1 + len(draws)
+    # A decision whose allowance pays for no more draws gets no world, and nothing runs unpaid.
+    d.allow = d.allow - d.left()
+    n = len(draws)
+    assert d.world() is None and len(draws) == n
 
 
 CONFIGS = {

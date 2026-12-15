@@ -138,6 +138,35 @@ def test_after_a_face_down_joker_is_sold_the_one_left_is_drawn_among_those_the_s
             assert [j["key"] for j in dump["jokers"]] == ["j_four_fingers"]
 
 
+def test_face_down_jokers_none_of_which_can_be_sold_keep_what_the_agent_remembers_of_them(points):
+    # Both jokers eternal, turned face down: no joker can be sold.
+    game, dump = _hand_point(points, ("inject_joker 0 0 1", "inject_joker 5 0 1"))
+    history = skeleton.History()
+    history.saw(visible.decode(_start(game)[0].visible()))
+    for c in dump["jokers"]:
+        c["facing"] = "back"
+    turned = antezero_sim.Game("REAL", dump["back"], dump["stake"])
+    turned.load_state(json.dumps(dump))
+    real, rows = _start(turned)
+    history.saw(visible.decode(real.visible()))
+    cases = [(visible.decode(real.visible()), rows, history, ["j_joker", "j_jolly"])]
+    # Joker sold from slot 0, the eternal Jolly Joker left: again none can be sold.
+    state, rows, history, truth = _one_sold(points, ("inject_joker 0 0 0", "inject_joker 5 0 1"))
+    assert history.sold == [1] and truth == "j_jolly"
+    cases.append((state, rows, history, ["j_jolly"]))
+    for state, rows, history, keys in cases:
+        assert not any(a.startswith("sell_joker") for a in state["available"])
+        rng = np.random.default_rng(0)
+        for _ in range(3):
+            filled = skeleton.fill(skeleton.skeleton(state, rows[0], rng=rng,
+                                                     face_down_jokers=history.face_down_jokers(state),
+                                                     sold=history.sold), state["available"], rng)
+            twin, twin_rows = _start(filled)
+            assert _same(rows, twin_rows) and visible.decode(twin.visible()) == state
+            jokers = json.loads(filled.state_json())["jokers"]
+            assert sorted(j["key"] for j in jokers) == keys and all(j["ability"]["eternal"] for j in jokers)
+
+
 def test_a_reorder_the_agent_just_made_leaves_none_legal_in_the_skeleton(points):
     game, _ = _hand_point(points)
     real, rows = _start(game)

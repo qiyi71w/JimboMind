@@ -156,9 +156,10 @@ class _Decision:
         - a face-down joker sold since the jokers turned is one whose sell value is the dollars the sale brought, or
           any one the player can sell if none is; an eternal joker cannot be sold;
         - selling shows which slots hold an eternal joker (the game does not let the player sell one, face down or
-          not): the eternal jokers left go there, the others elsewhere.
+          not): the eternal jokers left go there, the others elsewhere. Where no joker can be sold (every joker is
+          eternal, or the game lets none be sold now) the remembered jokers fill the slots, eternal ones first.
 
-        A slot left over holds a plain Joker, eternal where the slot cannot be sold. `fill` shuffles the face-down
+        A slot left over holds a plain Joker, eternal unless the slot can be sold. `fill` shuffles the face-down
         jokers among the slots that fit them."""
         if self._down is not None:
             return self._down
@@ -177,8 +178,8 @@ class _Decision:
         other = [c for c in left if not c.get("eternal")]
         self._down = {}
         for i in slots:
-            locked = selling and f"sell_joker {i}" not in s["available"]
-            remembered = eternal if locked else other
+            locked = not selling or f"sell_joker {i}" not in s["available"]
+            remembered = (eternal if locked else other) if selling else (eternal or other)
             self._down[i] = remembered.pop(0) if remembered else dict(self.plain_joker(), eternal=locked)
         return self._down
 
@@ -313,16 +314,23 @@ def draw_seed(rng: np.random.Generator) -> str:
     return "".join(SEED_CHARS[i] for i in rng.integers(len(SEED_CHARS), size=8))
 
 
+def draw(game, available, rng: np.random.Generator):
+    """One draw of `fill`: a copy of the skeleton `game` with its hidden parts drawn anew from a seed drawn from
+    `rng`, or None if the draw changes what the game allows (`available` of the visible state)."""
+    filled = game.clone()
+    filled.resample_hidden(draw_seed(rng))
+    return filled if visible.available(filled.legal_codes()) == available else None
+
+
 def fill(game, available, rng: np.random.Generator):
     """A copy of the skeleton `game` with its hidden parts drawn anew (`Game.resample_hidden`: the random streams,
     the draw order, which unseen cards lie face down or were discarded face down, the order of the face-down jokers,
     an unseen voucher) from seeds drawn from the agent's random numbers `rng`. A draw that changes what the game
     allows (`available` of the visible state, e.g. an eternal joker moved to a slot the player can sell) is drawn
-    again, as the invariance check does; DecodeError after `MAX_REDRAWS` more."""
+    again (`draw`), as the invariance check does; DecodeError after `MAX_REDRAWS` more."""
     for _ in range(MAX_REDRAWS + 1):
-        filled = game.clone()
-        filled.resample_hidden(draw_seed(rng))
-        if visible.available(filled.legal_codes()) == available:
+        filled = draw(game, available, rng)
+        if filled is not None:
             return filled
     raise DecodeError(f"no draw in {MAX_REDRAWS + 1} kept the operations the game allows")
 
