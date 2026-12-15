@@ -23,6 +23,21 @@ def _write_or_print(text, out):
         sys.stdout.write(text)
 
 
+def _agent_command(a, settings):
+    """The agent process of the checkpoint `a.checkpoint`: the pure model, or with `a.inference` (a configuration
+    file, `jimbomind.inference`) the aided agent, its search environments on the action layer of `settings`."""
+    from . import harness, inference
+
+    cmd = harness.agent_command(a.checkpoint, a.device, a.autocast)
+    if a.inference:
+        try:
+            cfg = inference.load(a.inference, reorder_mask=settings.reorder_mask)
+        except inference.ConfigError as e:
+            raise SystemExit(f"{a.inference}: {e}")
+        cmd += ["--inference", json.dumps(cfg, sort_keys=True)]
+    return cmd
+
+
 def cmd_eval(a):
     from . import harness, report, versions
     from .simenv import EvalSettings
@@ -31,7 +46,7 @@ def cmd_eval(a):
     openings = p.subset(a.per_deck)
     settings = EvalSettings(action_limit=a.action_limit, disable_softlocks=a.disable_softlocks,
                             reorder_mask=a.reorder_mask)
-    harness.evaluate(a.out, p, openings, harness.agent_command(a.checkpoint, a.device, a.autocast), settings,
+    harness.evaluate(a.out, p, openings, _agent_command(a, settings), settings,
                      versions.simulator_version(a.sim_wheel), per_deck=a.per_deck, salt=a.salt, batch=a.batch)
     rep = report.build_report(a.out)
     (Path(a.out) / "report.json").write_text(json.dumps(rep, indent=1) + "\n")
@@ -103,12 +118,12 @@ def cmd_invariance_points(a):
 
 
 def cmd_invariance(a):
-    from . import harness, invariance, versions
+    from . import invariance, versions
     from .simenv import EvalSettings
 
     points = invariance.load_points(a.points)
     settings = EvalSettings(reorder_mask=points["action_layer"]["reorder_mask"])
-    res = invariance.check(points, harness.agent_command(a.checkpoint, a.device, a.autocast), settings,
+    res = invariance.check(points, _agent_command(a, settings), settings,
                            versions.simulator_version(a.sim_wheel), salt=a.salt,
                            log=lambda m: print(m, file=sys.stderr))
     Path(a.out).write_text(json.dumps(res, indent=1) + "\n")
@@ -122,12 +137,14 @@ def cmd_invariance(a):
 
 
 def cmd_roundtrip(a):
-    from . import harness, invariance, roundtrip, versions
+    from . import invariance, roundtrip, versions
     from .simenv import EvalSettings
 
     points = invariance.load_points(a.points)
     settings = EvalSettings(reorder_mask=points["action_layer"]["reorder_mask"])
-    agent = harness.agent_command(a.checkpoint, a.device, a.autocast) if a.checkpoint else None
+    if a.inference and not a.checkpoint:
+        raise SystemExit("--inference needs --checkpoint")
+    agent = _agent_command(a, settings) if a.checkpoint else None
     res = roundtrip.check(points, settings, versions.simulator_version(a.sim_wheel), agent_cmd=agent, salt=a.salt,
                           log=lambda m: print(m, file=sys.stderr))
     Path(a.out).write_text(json.dumps(res, indent=1) + "\n")
@@ -243,7 +260,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="jimbomind", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    e = sub.add_parser("eval", help="play a panel (or its per-deck prefix) with a checkpoint, greedy pure model")
+    inference_help = "inference configuration file (JSON, see jimbomind.inference): the aided agent; none: pure model"
+    e = sub.add_parser("eval", help="play a panel (or its per-deck prefix) with a checkpoint's agent")
     e.add_argument("--checkpoint", required=True, help="AnteZero 4475dad checkpoint (ckpt.pt, model.pt or run dir)")
     e.add_argument("--sim-wheel", required=True, help="the antezero_sim wheel installed in this environment")
     e.add_argument("--out", required=True, help="run directory; rerunning the command resumes it")
@@ -257,6 +275,7 @@ def main(argv=None):
     e.add_argument("--disable-softlocks", action="store_true",
                    help="let the wrapper skip packs the game would be stuck in (off for every evaluation reading)")
     e.add_argument("--reorder-mask", action="store_true", help="AnteZero's mask of joker reorders that do nothing")
+    e.add_argument("--inference", help=inference_help)
     e.set_defaults(fn=cmd_eval)
 
     r = sub.add_parser("report", help="per-deck and all-deck win rates of a run")
@@ -299,7 +318,7 @@ def main(argv=None):
     ip.add_argument("--reorder-mask", action="store_true")
     ip.set_defaults(fn=cmd_invariance_points)
 
-    iv = sub.add_parser("invariance", help="hidden-information invariance check of a checkpoint's pure-model agent")
+    iv = sub.add_parser("invariance", help="hidden-information invariance check of a checkpoint's agent")
     iv.add_argument("--checkpoint", required=True)
     iv.add_argument("--sim-wheel", required=True)
     iv.add_argument("--points", required=True, help="decision points from `jimbomind invariance-points`")
@@ -307,6 +326,7 @@ def main(argv=None):
     iv.add_argument("--device", default="auto")
     iv.add_argument("--autocast", default="auto", choices=["auto", "bf16", "none"])
     iv.add_argument("--salt", help="salt of the agent seeds (hex); default: a random one, kept in the result")
+    iv.add_argument("--inference", help=inference_help)
     iv.set_defaults(fn=cmd_invariance)
 
     rt = sub.add_parser("roundtrip", help="decode round-trip check: decode, fill and re-encode each decision point")
@@ -317,6 +337,7 @@ def main(argv=None):
     rt.add_argument("--device", default="auto")
     rt.add_argument("--autocast", default="auto", choices=["auto", "bf16", "none"])
     rt.add_argument("--salt", help="salt of the fill seeds (hex); default: a random one, kept in the result")
+    rt.add_argument("--inference", help=inference_help)
     rt.set_defaults(fn=cmd_roundtrip)
 
     mc = sub.add_parser("measure-conversion", help="time a simulator call against a shared-network forward")

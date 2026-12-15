@@ -128,10 +128,13 @@ class Game:
     opening: object
     env_faults: list = field(default_factory=list)   # messages of the failed attempts so far
     spent_decisions: int = 0                          # decisions of the failed attempts
-    spent_seconds: float = 0.0                        # and their wall time
+    spent_seconds: float = 0.0                        # and their wall time,
+    spent_over_limit: int = 0                         # their decisions over the outside-primitive wall-time limit
+    spent_max_outside: float = 0.0                    # and their longest time outside the primitives
     judge: Judge = None
     actions: list = field(default_factory=list)
     t0: float = 0.0
+    decisions: int = 0                                # this attempt's decisions: the agent's replies
     usage: np.ndarray = field(default_factory=lambda: np.zeros(len(budget.USAGE)))   # this attempt's, summed
     over_limit: int = 0                               # decisions over the outside-primitive wall-time limit
     max_outside: float = 0.0
@@ -143,9 +146,10 @@ def agent_budget(identity) -> float:
 
 
 def compute_record(g: Game, units: float) -> dict:
-    """The `compute` field of a game's record: its decisions and what they used of the counting primitives."""
+    """The `compute` field of a game's record: its decisions and what they used of the counting primitives. A
+    decision counts once the agent has replied, as its use does, whether or not its action was then taken."""
     u = dict(zip(budget.USAGE, g.usage.tolist()))
-    return {"decisions": len(g.actions), "first_forwards": int(u["first_forward"]), "budget": units,
+    return {"decisions": g.decisions, "first_forwards": int(u["first_forward"]), "budget": units,
             "budgeted": {"units": u["units"], "network_samples": u["network_samples"],
                          "other_network_units": u["other_network_units"],
                          "simulator_calls": int(u["simulator_calls"])},
@@ -153,8 +157,10 @@ def compute_record(g: Game, units: float) -> dict:
             "primitive_seconds": round(u["primitive_seconds"], 6), "outside_seconds": round(u["outside_seconds"], 6),
             "outside_limit_seconds": budget.OUTSIDE_LIMIT_SECONDS, "decisions_over_outside_limit": g.over_limit,
             "max_outside_seconds": round(g.max_outside, 6),
-            # `decisions` are the recorded game's; `all_attempts` adds those of attempts lost to environment faults.
-            "all_attempts": {"decisions": g.spent_decisions + len(g.actions)}}
+            # The fields above are the recorded attempt's; `all_attempts` adds the attempts lost to environment faults.
+            "all_attempts": {"decisions": g.spent_decisions + g.decisions,
+                             "decisions_over_outside_limit": g.spent_over_limit + g.over_limit,
+                             "max_outside_seconds": round(max(g.spent_max_outside, g.max_outside), 6)}}
 
 
 def play_order(salt: bytes, openings):
@@ -280,17 +286,16 @@ def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env
         if played % 100 == 0:
             log(f"{played} games recorded ({time.monotonic() - t_start:.0f} s)")
 
-    def env_fault(s, g, err, decided):
-        """An attempt failed in the simulator (`decided`: after the agent chose an action): replay from the start, or
-        record the loss after MAX_REPLAYS replays."""
+    def env_fault(s, g, err):
+        """An attempt failed in the simulator: replay from the start, or record the loss after MAX_REPLAYS replays."""
         envs[s] = env_factory(settings)
         msg = f"{type(err).__name__}: {err}"
         if len(g.env_faults) < MAX_REPLAYS:
             slots[s] = None
-            pending.appendleft(Game(g.opening, [*g.env_faults, msg], g.spent_decisions + len(g.actions) + decided,
-                                    g.spent_seconds + time.monotonic() - g.t0))
+            pending.appendleft(Game(g.opening, [*g.env_faults, msg], g.spent_decisions + g.decisions,
+                                    g.spent_seconds + time.monotonic() - g.t0,
+                                    g.spent_over_limit + g.over_limit, max(g.spent_max_outside, g.max_outside)))
         else:
-            g.spent_decisions += decided
             finish(s, records.ENV_FAULT, final_ante=g.judge.ante if g.judge else 0,
                    fault={"class": "env", "kind": "simulator_error", "message": msg})
 
@@ -306,7 +311,7 @@ def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env
                     except _STOP:
                         raise
                     except BaseException as e:   # noqa: BLE001 -- Rust panics arrive as PyO3's PanicException
-                        env_fault(s, g, e, decided=False)
+                        env_fault(s, g, e)
                         continue
                     agent.begin(s, agent_seed(salt_b, g.opening.index), agent_budget(run["agent"]))
             live = [s for s in range(k) if slots[s] is not None]
@@ -327,6 +332,7 @@ def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env
         units = agent_budget(run["agent"])
         for s, row, used in zip(live, reply, usage):
             g = slots[s]
+            g.decisions += 1
             g.usage += used
             g.over_limit += bool(used[_OUTSIDE] > budget.OUTSIDE_LIMIT_SECONDS)
             g.max_outside = max(g.max_outside, float(used[_OUTSIDE]))
@@ -346,7 +352,7 @@ def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env
             except _STOP:
                 raise
             except BaseException as e:   # noqa: BLE001 -- Rust panics arrive as PyO3's PanicException
-                env_fault(s, g, e, decided=True)
+                env_fault(s, g, e)
                 continue
             g.actions.append([a, *picks])
             ante = int(info["ante"])
@@ -367,6 +373,6 @@ def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env
                 except _STOP:
                     raise
                 except BaseException as e:   # noqa: BLE001 -- Rust panics arrive as PyO3's PanicException
-                    env_fault(s, g, e, decided=False)
+                    env_fault(s, g, e)
     log(f"{played} games recorded in {time.monotonic() - t_start:.0f} s")
     return played

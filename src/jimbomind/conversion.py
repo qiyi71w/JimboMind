@@ -78,7 +78,7 @@ def time_forwards(policy, positions, n, batch=1, warmup=50) -> list:
 
     def one(i):
         idx = [(i * batch + j) % m for j in range(batch)]
-        return policy._forward(*(s[idx] for s in stacked))
+        return policy.forward(*(s[idx] for s in stacked))
 
     for i in range(warmup):
         one(i)
