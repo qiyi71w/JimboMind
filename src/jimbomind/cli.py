@@ -87,9 +87,9 @@ def cmd_vanilla(a):
 
 
 def cmd_pair(a):
-    from . import pairing
+    from . import pairing, versions
 
-    rep = pairing.pair(a.sim_run, a.vanilla_run)
+    rep = pairing.pair(a.sim_run, a.vanilla_run, versions.simulator_version(a.sim_wheel))
     if a.out:
         Path(a.out).write_text(json.dumps(rep, indent=1) + "\n")
     print(json.dumps(rep, indent=1) if a.json else pairing.render(rep), end="")
@@ -389,6 +389,8 @@ def main(argv=None):
     pa = sub.add_parser("pair", help="pair a vanilla run with a simulator run game by game, and decide the gate")
     pa.add_argument("sim_run")
     pa.add_argument("vanilla_run")
+    pa.add_argument("--sim-wheel", required=True,
+                    help="the antezero_sim wheel installed in this environment; it must be the simulator run's")
     pa.add_argument("--out", help="write the pairing report (JSON) here")
     pa.add_argument("--json", action="store_true")
     pa.set_defaults(fn=cmd_pair)

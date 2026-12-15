@@ -102,7 +102,7 @@ def test_pairing_classifies_planted_deviations_and_lists_unfinished_comparisons(
     assert recs["BBBBBBBB"]["n_actions"] == 2 and recs["CCCCCCCC"]["n_actions"] == 0
     assert {f["id"] for f in build_report(van)["interface_deviations"]} == {"b_red/BBBBBBBB", "b_red/CCCCCCCC"}
 
-    rep = pairing.pair(sim, van)
+    rep = pairing.pair(sim, van, SIM_VERSION)
     cls = {g["id"].split("/")[1]: g for g in rep["games"]}
     assert cls["AAAAAAAA"]["class"] == "none" and cls["AAAAAAAA"]["first_divergence"] is None
     assert cls["FFFFFFFF"]["class"] == "none"
@@ -136,7 +136,7 @@ def test_an_opening_that_runs_out_of_environment_replays_pairs_as_an_environment
     # The record keeps the vanilla side of the attempt that failed last, not the replacement environment's nothing.
     assert len(b["vanilla"]["input_digests"]) == 2 and b["vanilla"]["rule_deviations"][0]["decision"] == 1
 
-    rep = pairing.pair(sim, van)
+    rep = pairing.pair(sim, van, SIM_VERSION)
     cls = {g["id"].split("/")[1]: g for g in rep["games"]}
     assert (cls["BBBBBBBB"]["class"], cls["BBBBBBBB"]["reason"]) == ("environment", "vanilla")
     assert cls["BBBBBBBB"]["flip"] is None and not cls["BBBBBBBB"]["unfinished"]
@@ -154,9 +154,29 @@ def test_pairing_refuses_runs_that_do_not_pair(tmp_path):
                      log=lambda m: None)   # several decisions per message
     run(van, p, VANILLA_VERSION, mirror({}))
     with pytest.raises(ValueError, match="one decision per message"):
-        pairing.pair(sim, van)
+        pairing.pair(sim, van, SIM_VERSION)
     with pytest.raises(ValueError, match="not a vanilla run"):
-        pairing.pair(sim, sim)
+        pairing.pair(sim, sim, SIM_VERSION)
+
+
+def test_pairing_refuses_a_simulator_run_of_another_simulator_than_the_installed_one(tmp_path, monkeypatch):
+    version = {**SIM_VERSION, "wheel_sha256": "a" * 64}
+    p = make_panel(["AAAAAAAA"])
+    sim, van = tmp_path / "sim", tmp_path / "van"
+    run(sim, p, version, SimEnv)
+    run(van, p, VANILLA_VERSION, mirror({}))
+
+    class NoReplay(SimEnv):
+        def __init__(self, settings):
+            raise AssertionError("replayed before the simulator version was checked")
+
+    monkeypatch.setattr(pairing, "SimEnv", NoReplay)
+    # Another build of the same commit, and another commit.
+    for installed in ({**version, "wheel_sha256": "b" * 64}, {**version, "commit": "1" * 40}):
+        with pytest.raises(ValueError, match="the installed one"):
+            pairing.pair(sim, van, installed)
+    monkeypatch.setattr(pairing, "SimEnv", SimEnv)
+    assert pairing.pair(sim, van, version)["classes"] == {"none": 1}
 
 
 def test_an_agent_that_draws_random_numbers_pairs_only_with_a_run_of_the_same_salt(tmp_path):
@@ -169,11 +189,11 @@ def test_an_agent_that_draws_random_numbers_pairs_only_with_a_run_of_the_same_sa
     pure = {**sim_run["agent"], "inference": {"policy": PURE_MODEL}}
     other_salt = {**van_run, "salt": "22" * 16}
     # An aided agent's per-game seeds come from the salt and the opening: only the same salt pairs.
-    pairing.check_runs({**sim_run, "agent": aided}, {**van_run, "agent": aided})
+    pairing.check_runs({**sim_run, "agent": aided}, {**van_run, "agent": aided}, SIM_VERSION)
     with pytest.raises(ValueError, match="same salt"):
-        pairing.check_runs({**sim_run, "agent": aided}, {**other_salt, "agent": aided})
+        pairing.check_runs({**sim_run, "agent": aided}, {**other_salt, "agent": aided}, SIM_VERSION)
     # The pure model draws no random numbers: any salts pair.
-    pairing.check_runs({**sim_run, "agent": pure}, {**other_salt, "agent": pure})
+    pairing.check_runs({**sim_run, "agent": pure}, {**other_salt, "agent": pure}, SIM_VERSION)
 
 
 def test_vanilla_launches_the_agent_eval_launches_for_the_same_inference_config(tmp_path, monkeypatch):

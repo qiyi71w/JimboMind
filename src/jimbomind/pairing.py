@@ -46,15 +46,20 @@ def _run(run_dir) -> dict:
     return json.loads((Path(run_dir) / RUN_FILE).read_text())
 
 
-def check_runs(sim_run: dict, van_run: dict):
-    """Raises ValueError unless the two runs can be paired."""
+def check_runs(sim_run: dict, van_run: dict, simulator_version: dict):
+    """Raises ValueError unless the two runs can be paired with the installed simulator, of version
+    `simulator_version` (C3, `versions.simulator_version`): the simulator side's records are replayed on it."""
     problems = []
     if "vanilla" not in van_run["run_version"]:
         problems.append("the vanilla run is not a vanilla run")
     elif "vanilla" in sim_run["run_version"]:
         problems.append("the simulator run is a vanilla run")
-    elif sim_run["run_version"].get("commit") != van_run["run_version"]["simulator"]["commit"]:
-        problems.append("the runs read and encode states with different simulator commits")
+    else:
+        if sim_run["run_version"] != simulator_version:
+            problems.append(f"the simulator run was played on simulator {sim_run['run_version']}, the installed one "
+                            f"is {simulator_version}: its records replay only on their own simulator")
+        if sim_run["run_version"].get("commit") != van_run["run_version"]["simulator"]["commit"]:
+            problems.append("the runs read and encode states with different simulator commits")
     if sim_run["agent"] != van_run["agent"]:
         problems.append("the runs have different agents (C4 identity)")
     elif sim_run["agent"].get("inference", {}).get("policy") != PURE_MODEL and sim_run["salt"] != van_run["salt"]:
@@ -151,9 +156,10 @@ def _spread(xs) -> dict:
             "max": round(xs[-1], 3)}
 
 
-def pair(sim_dir, van_dir) -> dict:
+def pair(sim_dir, van_dir, simulator_version) -> dict:
+    """The pairing report of two runs; `simulator_version` is the installed simulator's (`check_runs`)."""
     sim_run, van_run = _run(sim_dir), _run(van_dir)
-    check_runs(sim_run, van_run)
+    check_runs(sim_run, van_run, simulator_version)
     sims, vans = records.read(sim_dir).by_id, records.read(van_dir).by_id
     if len(vans) != van_run["openings"]["count"]:
         raise ValueError(f"the vanilla run has {len(vans)} of its {van_run['openings']['count']} games")

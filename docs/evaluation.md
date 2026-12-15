@@ -179,7 +179,7 @@
 
 配对要求两侧对智能体逐决策调用（每条消息一个决策，`--per-decision`；`vanilla` 总是如此），这样网络在输入相同的地方给出相同的选择。原版运行的版本字段记下游戏文件的哈希、桥的构建标识和读回所用的模拟器提交；它必须与模拟器运行的分叉提交相同。每局记录另有 `vanilla`：原版引擎的单局耗时（开局与执行命令，不含推理和读回）、读取合法动作与桥的耗时、执行的命令数、帧偏移计数、各类决策点数、规则偏差、结束对局的接口偏差，以及每个决策点智能体输入的摘要（可见局面与五个数组的 SHA-256，取前 16 位十六进制）。重放用尽、以环境故障结束的局，`vanilla` 是最后一次失败尝试的。报告单列接口偏差的局。
 
-`jimbomind pair SIM_RUN VANILLA_RUN` 逐开局配对同一冻结智能体在同一批开局上的模拟器运行（`eval --per-decision --openings`）与原版运行。两次运行的智能体标识、评测设置、动作层、可见局面版本、判定器、面板和分叉提交必须相同。纯模型以外的智能体每局的随机数种子由评测盐和开局序号派生，所以这时两次运行还要用同一个评测盐（`--salt`）；纯模型不抽随机数，盐可以不同。对每个开局：
+`jimbomind pair SIM_RUN VANILLA_RUN --sim-wheel WHEEL` 逐开局配对同一冻结智能体在同一批开局上的模拟器运行（`eval --per-decision --openings`）与原版运行。两次运行的智能体标识、评测设置、动作层、可见局面版本、判定器、面板和分叉提交必须相同。纯模型以外的智能体每局的随机数种子由评测盐和开局序号派生，所以这时两次运行还要用同一个评测盐（`--salt`）；纯模型不抽随机数，盐可以不同。模拟器一侧的记录要在已安装的模拟器上重放：`--sim-wheel` 给出的 wheel 要与已安装的一致，且已安装的模拟器版本（分叉提交与 wheel 的 SHA-256）必须与模拟器运行的相同，否则拒绝配对。对每个开局：
 
 - 两侧判定器各自的胜负，以及是否翻转；
 - 第一个分歧点：智能体输入不同（模拟器一侧的摘要按记录重放算出）、输入相同而动作不同，或一侧先结束；
@@ -210,7 +210,7 @@ jimbomind eval --checkpoint CKPT --sim-wheel WHEEL --out RUN [--per-deck N | --o
 jimbomind vanilla --checkpoint CKPT --bridge EXE --lua51 DLL --scripts DIR --out RUN [--per-deck N | --openings IDS.json] \
   [--workers 8] [--device auto|cpu|cuda] [--autocast auto|bf16|none] [--salt HEX] [--action-limit 3000] \
   [--reorder-mask] [--inference CONFIG] [--inject-wrong-action K] [--inject-wrong-state K]
-jimbomind pair SIM_RUN VANILLA_RUN [--out FILE] [--json]
+jimbomind pair SIM_RUN VANILLA_RUN --sim-wheel WHEEL [--out FILE] [--json]
 jimbomind report RUN [--json]
 jimbomind paired RUN_A RUN_B [--json]
 jimbomind contrast [--json] -- WEIGHT:RUN WEIGHT:RUN ...

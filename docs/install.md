@@ -31,7 +31,7 @@ uv pip install --python .venv/bin/python wheel-build/wheels/antezero_sim-*.whl -
 uv pip install --python .venv/bin/python -e ".[agent]"
 ```
 
-`jimbomind eval` 和 `jimbomind replay` 的 `--sim-wheel` 必须指向已安装的那份 wheel：框架逐文件核对后，才把它的哈希写进记录。
+`jimbomind eval`、`jimbomind replay` 和 `jimbomind pair` 的 `--sim-wheel` 必须指向已安装的那份 wheel：框架逐文件核对后，才把它的哈希写进记录，或与要重放的运行的版本比对。
 
 训练驱动（`python -m jimbomind.train`）另需 `jimbomind[train]`（pyyaml、zstandard），以及分叉同一提交的 `agent/` 目录（基线配置、嵌入初值表、人类起始池）。Colab 运行时上的环境由控制端从归档安装，见 [Colab 训练与运行器](colab.md)。
 
