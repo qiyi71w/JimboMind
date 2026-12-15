@@ -23,11 +23,12 @@ stateDiagram-v2
 
 | 文件 | 内容 | 公开 |
 | --- | --- | --- |
-| `batches/<NNN>/batch.json` | 批次记录：批序号、批大小、声明类型、各智能体的 C4 身份与产物哈希、冻结的动作上限、状态与历史、发布记录、场地、各次消耗前检查 | 否 |
+| `batches/<NNN>/batch.json` | 批次记录：批序号、批大小、声明类型、各智能体的 冻结智能体身份与产物哈希、冻结的动作上限、状态与历史、发布记录、场地、各次消耗前检查 | 否 |
 | `batches/<NNN>/salt` | 盐值（十六进制） | 揭示时 |
 | `batches/<NNN>/openings.json` | 开局清单 | 揭示时 |
 | `batches/<NNN>/commitment.json` | 承诺，原样发布 | 是 |
-| `batches/<NNN>/reveal.json`、`verification.json` | 揭示内容与核对结果 | 是 |
+| `batches/<NNN>/reveal.json` | 揭示内容：盐值，清单与承诺的哈希 | 是 |
+| `batches/<NNN>/verification.json` | 揭示时的核对结果，含本机运行目录路径；第三方用 `heldout verify` 自行核对 | 否 |
 | `batches/<NNN>/preflight/phase<1\|2>-<NNN>.json` | 每次消耗前检查的完整结果 | 随复核材料 |
 | `register.json` | 一次机会登记 | 否 |
 | `agents.json` | 各冻结智能体的正式动作上限 | 否 |
@@ -52,7 +53,7 @@ stateDiagram-v2
 | `better-than-previous` | 新旧智能体在同一批上的配对差下界 > 0 | 被评智能体；同时记录上一个智能体 |
 | `pure-model-above-best-public` | 纯模型胜率按同一规则过线 | 同一网络关闭全部辅助的纯模型 |
 
-- 每个智能体要给出它在开发面板 v1 上完整、按标准设置跑完的运行目录（`--dev-run`、`--previous-dev-run`、`--pure-model-dev-run`），C4 身份取自其中的 `run.json`。产物哈希是 C4 身份按键排序、无空格写成 JSON 后的 SHA-256。
+- 每个智能体要给出它在开发面板 v1 上完整、按标准设置跑完的运行目录（`--dev-run`、`--previous-dev-run`、`--pure-model-dev-run`），冻结智能体身份取自其中 `run.json` 的 `agent`：智能体进程报告的网络权重哈希、模型配置、推理配置（启用的推理辅助与分配方式及其参数）、声明的单局预算和换算系数。其中任一项变化，就是另一个冻结智能体。产物哈希是冻结智能体身份按键排序、无空格写成 JSON 后的 SHA-256。
 - `better-than-previous` 的上一个智能体，必须是最近一个有有效正式结果（过线或有效未过线）的被评智能体。
 - 正式动作上限 = 该智能体开发面板运行中最长一局动作数的 3 倍，在它的第一批生成时冻结，之后各批沿用，不再重算。开发面板上超出 3,000 步上限的局按 3,000 计，数量记在 `agents.json` 中。
 
@@ -82,14 +83,14 @@ stateDiagram-v2
 
 | 项 | 要求 |
 | --- | --- |
-| `budget` | C4 身份声明了单局预算，换算系数是冻结的 `conversion-v1`。评测框架按声明的预算为每局开账、拒绝超出预算的用量 |
+| `budget` | 冻结智能体身份声明了单局预算，换算系数是冻结的 `conversion-v1`。评测框架按声明的预算为每局开账、拒绝超出预算的用量 |
 | `action_limit` | 正式动作上限已冻结，且与批次记录一致 |
 | `endgame_fixtures` | 终局夹具报告（`fixtures-report.json`）为 `endgame-fixtures-v1`、4 个夹具三层通过；跑夹具的对拍工具与现在所用工具（`jimbomind-parity version` 的输出）的可执行文件哈希相同，游戏文件（`lua51.dll` 与脚本树）哈希相同；当前判定器版本是夹具检验过的 `judge-v1`；夹具运行在带模组客户端上的比对报告（`client-report.json`，`--client-report`）表明 4 个夹具全部完整重放、两侧判定一致、夹具检查无失败，报告记下的客户端是钉定的整套（Lovely 0.9.0，Steamodded 1.0.0~BETA-1503a 及其安装目录哈希，BalatroBot 1.5.2 的安装目录哈希与 Python 包版本）；开发者手打夹具的记录存在。其中任一项变了，就要重跑夹具和手打 |
 | `invariance` | 该智能体的隐藏信息不变性检验结果（`invariance-v1`）：用这批的检查盐运行，通过、零差异、五类局面都有，至少 300 个决策点、每点 4 次扰动，投影版本为当前的 `visible-v1`，按声明预算运行 |
 | `decode_roundtrip` | 该智能体的解码往返检验结果：用这批的检查盐运行，通过、零差异 |
 | `commitment_published` | 已记录发布，发布的内容就是这批的承诺 |
 
-不变性检验与解码往返检验的结果按其中的 `agent`（C4 身份）对应到智能体，并且必须为这一批重做：结果中的 `salt` 须等于这批的检查盐（`heldout status --batch N` 的 `check_salt`，由批次盐值派生，批次生成之前无从得知），例如 `jimbomind invariance --salt <check_salt> ...`。解码往返检验的结果文件须是一个 JSON 对象，至少含 `passed`（布尔）、`differences`（差异数）、`agent`（被检验智能体的 C4 身份）和 `salt`（运行所用的盐）。
+不变性检验与解码往返检验的结果按其中的 `agent`（冻结智能体身份）对应到智能体，并且必须为这一批重做：结果中的 `salt` 须等于这批的检查盐（`heldout status --batch N` 的 `check_salt`，由批次盐值派生，批次生成之前无从得知），例如 `jimbomind invariance --salt <check_salt> ...`。解码往返检验的结果文件须是一个 JSON 对象，至少含 `passed`（布尔）、`differences`（差异数）、`agent`（被检验智能体的 冻结智能体身份）和 `salt`（运行所用的盐）。
 
 ### 第二阶段
 
@@ -101,7 +102,7 @@ stateDiagram-v2
 | `gate` | 把关结果在这批开局上（面板名与清单哈希）、由被评智能体对局，并且通过 |
 | `material_deviation` | 场地为模拟器时：把关未发现实质偏差，且这个模拟器版本（`--sim-wheel` 的 SHA-256）的准入对拍（`--admission-run`）通过。场地为原版时不要求 |
 
-把关结果文件须是一个 JSON 对象，至少含 `passed`（布尔）、`panel`（`{"name", "sha256"}`）、`agent`（C4 身份）和 `material_deviations`（未解决的实质偏差列表）。第二阶段同时记下场地（`--venue simulator|vanilla`）。
+把关结果文件须是一个 JSON 对象，至少含 `passed`（布尔）、`panel`（`{"name", "sha256"}`）、`agent`（冻结智能体身份）和 `material_deviations`（未解决的实质偏差列表）。第二阶段同时记下场地（`--venue simulator|vanilla`）。
 
 ## 一次机会登记
 
