@@ -213,11 +213,13 @@ def _write_run(run_dir, run):
 
 
 def _open_run(run_dir, binding, salt):
-    """run.json: written on the first start; on a resume it must bind the same evaluation. Returns its content."""
+    """run.json: written on the first start; on a resume it must bind the same evaluation, every field of it: an
+    optional field (such as `agent_calls` or a vanilla run's `inject`) that only one of the two holds differs too.
+    Returns its content."""
     p = Path(run_dir) / RUN_FILE
     if p.exists():
         run = json.loads(p.read_text())
-        diff = sorted(k for k in binding if run.get(k) != binding[k])
+        diff = sorted(k for k in (set(binding) | set(run)) - {"salt", "agent"} if run.get(k) != binding.get(k))
         if diff:
             raise SystemExit(f"{run_dir} holds another evaluation (differs in {', '.join(diff)}); use a new directory")
         if salt is not None and salt != run["salt"]:

@@ -112,6 +112,34 @@ def test_resume_refuses_a_different_evaluation(run_dir):
                          env_factory=fake_env_factory(scenarios), log=lambda m: None)
 
 
+@pytest.mark.parametrize("first, again", [
+    ((True, None), (False, None)),                               # --per-decision dropped
+    ((False, None), (True, None)),                               # --per-decision added
+    ((True, {"inject": {"wrong_action": 2}}), (True, None)),     # an injection dropped
+    ((True, None), (True, {"inject": {"wrong_action": 2}})),     # an injection added
+])
+def test_resume_refuses_adding_or_dropping_per_decision_or_an_injection(tmp_path, first, again):
+    scenarios = {s: {"end": "win", "length": 3} for s in ("AAAAAAAA", "BBBBBBBB", "CCCCCCCC")}
+    p = make_panel(list(scenarios))
+    run_dir = tmp_path / "run"
+
+    def evaluate(per_decision, extra, agent=("first-legal",)):
+        harness.evaluate(run_dir, p, p.openings, agent_cmd(*agent), EvalSettings(), VERSION,
+                         env_factory=fake_env_factory(scenarios), log=lambda m: None, per_decision=per_decision,
+                         binding_extra=extra)
+
+    evaluate(*first)
+    f = run_dir / records.RECORDS
+    f.write_text(f.read_text().splitlines(keepends=True)[0])   # interrupted after the first game
+    spy = tmp_path / "spy.log"
+    with pytest.raises(SystemExit, match="another evaluation"):
+        evaluate(*again, agent=("spy", str(spy), "first-legal"))
+    assert not spy.exists() and len(records.read(run_dir).by_id) == 1   # no agent started, nothing appended
+    # The same binding resumes, a run without either option in its own mode.
+    evaluate(*first)
+    assert len(records.read(run_dir).by_id) == 3
+
+
 def test_report_keeps_first_record_of_a_duplicated_opening(run_dir):
     recs, _ = play(run_dir, {"AAAAAAAA": {"end": "win", "length": 3}})
     (r,) = recs.values()
