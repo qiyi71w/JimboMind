@@ -73,11 +73,20 @@ VENUES = ("simulator", "vanilla")
 INVARIANCE_POINTS = 20 * len(panel.DECKS)
 INVARIANCE_PERTURBATIONS = 4
 # The endgame-fixture evidence holds while the parity tool build and the game files are the ones it was run with (the
-# fixtures report's tool identity), the judge is the one it checked and the modded client ran the pinned mods. A new
-# judge version means rerunning the fixtures and the manual playthrough, then naming that judge here.
+# fixtures report's tool identity), the judge is the one it checked and the modded client, which replayed every
+# fixture, ran the pinned mods. A new judge version means rerunning the fixtures and the manual playthrough, then
+# naming that judge here.
 FIXTURES_VERSION = "endgame-fixtures-v1"
 FIXTURES_JUDGE = "judge-v1"
-MOD_PINS = {"lovely": "Lovely 0.9.0", "smods": "1.0.0~BETA-1503a", "balatrobot": "1.5.2"}
+# The pinned modded client (Lovely 0.9.0, Steamodded 1.0.0~BETA-1503a, BalatroBot 1.5.2) as its client identity
+# records it: versions and the SHA-256 of each installed mod tree.
+MOD_PINS = {
+    "lovely": "Lovely 0.9.0",
+    "smods_version": "1.0.0~BETA-1503a",
+    "smods_tree": "6d283c78eb3fbc06fe3c0ca46e4214bcbf4a323ec355758dc6d1748147bc36d3 (165 files)",
+    "balatrobot_tree": "f579b5898f149a3481d8a2d2ee1a9c1614d9a59585c627beecb399d658a9d8cb (54 files)",
+    "balatrobot_python": "1.5.2",
+}
 
 
 class Refused(Exception):
@@ -497,9 +506,15 @@ def _first_json(text):
     return json.JSONDecoder().raw_decode(text.lstrip())[0]
 
 
-def _check_fixtures(fixtures_report, parity_identity, client_meta, manual_confirmation):
-    _need(fixtures_report and parity_identity and client_meta and manual_confirmation,
-          "needs the fixtures report, the identity of the parity tool in use, the client identity of the fixtures run "
+def _client_mods(client) -> dict:
+    return {"lovely": client["lovely"], "smods_version": client["az_info"]["smods_version"],
+            "smods_tree": client["mods"]["smods"], "balatrobot_tree": client["mods"]["balatrobot"],
+            "balatrobot_python": client["balatrobot_python"]}
+
+
+def _check_fixtures(fixtures_report, parity_identity, client_report, manual_confirmation):
+    _need(fixtures_report and parity_identity and client_report and manual_confirmation,
+          "needs the fixtures report, the identity of the parity tool in use, the client report of the fixtures run "
           "and the manual playthrough record")
     rep = _read_json(fixtures_report)
     _need(rep["version"] == FIXTURES_VERSION and rep["passed"] is True and len(rep["fixtures"]) == 4,
@@ -514,15 +529,18 @@ def _check_fixtures(fixtures_report, parity_identity, client_meta, manual_confir
     _need(judge.JUDGE_VERSION == FIXTURES_JUDGE,
           f"the fixtures checked {FIXTURES_JUDGE}, the judge is now {judge.JUDGE_VERSION}: rerun the fixtures and the "
           "manual playthrough")
-    meta = _read_json(client_meta)
-    mods = {"lovely": meta["lovely"], "smods": meta["az_info"]["smods_version"],
-            "balatrobot": meta["balatrobot_python"]}
+    cr = _read_json(client_report)
+    _need(cr["kind"] == "fixtures" and cr["games"] == cr["replayed"] == 4 and cr["incomplete"] == 0
+          and not cr["missing"] and not cr["unplanned"] and not cr["vanilla_problems"]
+          and cr["judge_disagreements"] == 0 and cr["fixtures_failed"] == 0,
+          "the client report is not a complete replay of the 4 fixtures with agreeing judges")
+    mods = _client_mods(cr["client"])
     _need(mods == MOD_PINS, f"the fixtures' client ran {mods}, the pins are {MOD_PINS}: rerun the fixtures and the "
                             "manual playthrough")
     _need(Path(manual_confirmation).is_file(), f"no manual playthrough record at {manual_confirmation}")
     return (f"{FIXTURES_VERSION} passed on parity tool {built['tool']['exe_sha256'][:12]}, the same game files, "
-            f"{FIXTURES_JUDGE} and the pinned mods",
-            [evidence(fixtures_report), evidence(parity_identity), evidence(client_meta),
+            f"{FIXTURES_JUDGE}, and replayed on the client with the pinned mods",
+            [evidence(fixtures_report), evidence(parity_identity), evidence(client_report),
              evidence(manual_confirmation)])
 
 
@@ -586,7 +604,7 @@ def _save_preflight(store, rec, phase, items, extra):
 
 
 def preflight_phase1(store: Store, n, *, invariance=(), roundtrip=(), fixtures_report=None, parity_identity=None,
-                     client_meta=None, manual_confirmation=None) -> dict:
+                     client_report=None, manual_confirmation=None) -> dict:
     """The venue-independent checks, done before the first real use of the batch's openings (only while it is
     committed): declared budgets enforced, action limits frozen, endgame-fixture evidence present and applicable,
     zero-difference invariance and decode round-trip checks run for this batch by every agent of the batch, and the
@@ -597,7 +615,7 @@ def preflight_phase1(store: Store, n, *, invariance=(), roundtrip=(), fixtures_r
     items = [
         _item("budget", lambda: _check_budget(rec)),
         _item("action_limit", lambda: _check_action_limit(store, rec)),
-        _item("endgame_fixtures", lambda: _check_fixtures(fixtures_report, parity_identity, client_meta,
+        _item("endgame_fixtures", lambda: _check_fixtures(fixtures_report, parity_identity, client_report,
                                                           manual_confirmation)),
         _item("invariance", lambda: _check_per_agent(rec, invariance, "hidden-information invariance",
                                                      _invariance_problems, salt)),

@@ -10,9 +10,11 @@ from jimbomind.heldout import Refused
 from jimbomind.simenv import EvalSettings
 
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "init.defaultBranch=main"]
-# The fixtures run's client identity, with the pinned mods.
-CLIENT_META = {"lovely": "Lovely 0.9.0", "az_info": {"smods_version": "1.0.0~BETA-1503a"},
-               "balatrobot_python": "1.5.2"}
+# The client report of a fixtures run on the modded client: complete, with the pinned mods.
+CLIENT = {"lovely": "Lovely 0.9.0", "az_info": {"smods_version": "1.0.0~BETA-1503a"}, "balatrobot_python": "1.5.2",
+          "mods": {"smods": heldout.MOD_PINS["smods_tree"], "balatrobot": heldout.MOD_PINS["balatrobot_tree"]}}
+CLIENT_REPORT = {"kind": "fixtures", "games": 4, "replayed": 4, "incomplete": 0, "missing": [], "unplanned": [],
+                 "judge_disagreements": 0, "fixtures_failed": 0, "vanilla_problems": [], "client": CLIENT}
 
 
 def identity(name, units=0):
@@ -109,7 +111,7 @@ class Env:
         inputs["fixtures_report"] = self.write("fixtures-report.json", {
             "version": "endgame-fixtures-v1", "passed": True, "fixtures": [{}] * 4, "tool": tool})
         inputs["parity_identity"] = self.write("parity-version.txt", json.dumps(tool) + "\nthe vanilla game loads\n")
-        inputs["client_meta"] = self.write("client-meta.json", CLIENT_META)
+        inputs["client_report"] = self.write("client-report.json", CLIENT_REPORT)
         inputs["manual_confirmation"] = self.write("manual.md", "four fixtures played by hand\n")
         return {**inputs, **override}
 
@@ -495,9 +497,11 @@ def test_fixture_evidence_must_match_the_judge_and_the_mod_pins(env, monkeypatch
         return [i["item"] for i in doc["items"] if not i["passed"]]
 
     assert failed() == []
-    assert failed(client_meta=None) == ["endgame_fixtures"]
-    assert failed(client_meta=env.write("cm.json", {**CLIENT_META, "lovely": "Lovely 0.10.0"})) == [
-        "endgame_fixtures"]
+    assert failed(client_report=None) == ["endgame_fixtures"]
+    for change in [{"incomplete": 1}, {"replayed": 3}, {"kind": "smoke"}, {"judge_disagreements": 1},
+                   {"client": {**CLIENT, "lovely": "Lovely 0.10.0"}},
+                   {"client": {**CLIENT, "mods": {**CLIENT["mods"], "balatrobot": "0" * 64 + " (54 files)"}}}]:
+        assert failed(client_report=env.write("cr.json", {**CLIENT_REPORT, **change})) == ["endgame_fixtures"], change
     monkeypatch.setattr(judge, "JUDGE_VERSION", "judge-v2")
     assert failed() == ["endgame_fixtures"]
 
