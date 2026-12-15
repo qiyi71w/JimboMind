@@ -29,8 +29,10 @@ def test_every_point_decodes_fills_and_encodes_to_the_real_inputs_and_plays_on_t
     res = roundtrip.check(points, EvalSettings(), VERSION, agent_cmd=agent_cmd("random-legal"))
     assert res["passed"] and res["differences"] == 0, res["failures"][:3]
     assert sum(res["rollouts"]["endings"].values()) == res["points"] == 10
-    # The test agent's card picks are not always ones the rules take; every rollout still ends.
-    assert "unfinished" not in res["rollouts"]["endings"]
+    # The test agent's card picks are not always ones the rules take; every rollout still ends, and some play on to
+    # the end of the round or the game.
+    endings = res["rollouts"]["endings"]
+    assert "unfinished" not in endings and endings.get("round_won", 0) + endings.get("game_over", 0) >= 1
 
 
 def _rows():

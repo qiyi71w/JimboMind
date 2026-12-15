@@ -312,6 +312,11 @@ def _roundtrip(env, n, without=(), **change):
         "visible_state": visible.FORMAT, "agent": identity("A1", 64)})]}),
     ("decode_roundtrip", lambda env, n: _roundtrip(env, n, without=["decoder"])),
     ("decode_roundtrip", lambda env, n: _roundtrip(env, n, decoder="skeleton-obsolete")),
+    ("decode_roundtrip", lambda env, n: _roundtrip(env, n, format="roundtrip-v0")),
+    ("decode_roundtrip", lambda env, n: _roundtrip(env, n, passed=False, differences=1)),
+    ("decode_roundtrip", lambda env, n: _roundtrip(env, n, uncovered_categories=["shop"])),
+    ("decode_roundtrip", lambda env, n: _roundtrip(env, n, points=150)),
+    ("decode_roundtrip", lambda env, n: _roundtrip(env, n, visible_state="visible-v0")),
     ("endgame_fixtures", lambda env, n: {"parity_identity": env.write("p.txt", json.dumps(
         {"tool": {"exe_sha256": "f" * 64}, "vanilla": {"lua51_sha256": "l" * 64, "scripts_sha256": "s" * 64}}))}),
     ("endgame_fixtures", lambda env, n: {"fixtures_run": fixtures_run(env.tmp / "f-bad", report={"passed": False})}),
