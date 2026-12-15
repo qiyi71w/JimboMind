@@ -56,7 +56,7 @@
 
 智能体的每个回复带上各决策的动作，以及该决策对计数原语的使用量和墙钟。
 
-智能体进程以空的临时目录为工作目录启动，只继承白名单中的环境变量（`PATH`、`HOME`、`LANG`、`LC_ALL`、`LD_LIBRARY_PATH`、`CUDA_VISIBLE_DEVICES`、`PYTHONPATH`、`VIRTUAL_ENV`、`TMPDIR`）。启动参数只有检查点路径、设备和 autocast 设置。环境句柄、游戏种子和随机状态都留在评测框架进程里；可见局面由框架从局面副本投影生成，只含白名单字段。
+智能体进程以空的临时目录为工作目录启动，只继承白名单中的环境变量（`PATH`、`HOME`、`LANG`、`LC_ALL`、`LD_LIBRARY_PATH`、`CUDA_VISIBLE_DEVICES`、`PYTHONPATH`、`VIRTUAL_ENV`、`TMPDIR`）。启动参数只有检查点路径、设备和 autocast 设置；[辅助智能体](inference.md)另有补全后的推理配置（JSON 文本）。环境句柄、游戏种子和随机状态都留在评测框架进程里；可见局面由框架从局面副本投影生成，只含白名单字段。
 
 开局的开始顺序是按评测盐打乱的排列，所以从对局的先后或所在槽位推不出它是公开面板里的哪一个开局。
 
@@ -75,6 +75,7 @@
 - 每局开始时，框架按智能体声明的预算为这一局开一份新账；15 副牌组用同一预算，一局没用完的部分作废，不带到下一局。
 - 原语先记账再执行。这一局付不起时，原语拒绝调用（`BudgetExhausted`），调用不会执行。`with_fallback` 帮助智能体在推理辅助被拒绝或预算已用完时保留纯模型的贪心动作；预算用尽不判负。
 - 原语之外的代码（手写规则、编排、观测特征）不计数，但要计墙钟：一次请求的总耗时减去原语耗时，就是原语之外的时间。只为某个决策做的工作放在 `decision(slot)` 块里，计入该决策；块外的时间由这次请求的各决策平分。某个决策原语之外的时间超过 10 ms（参照硬件上的上限）时，记录和报告会列出它。超时本身不判负。在其他硬件上测出的墙钟只作报告。
+- 推理辅助怎样使用这些原语、怎样在决策之间分配预算，见[推理辅助](inference.md)。
 - 框架核对回复中的用量：某局用量超出预算时，这一局记为智能体故障（`budget_exceeded`）。
 
 ### 换算系数
@@ -136,7 +137,7 @@
 - 开局（ID、牌组、种子、面板与序号），判定器给出的胜负（`won`），终局底注，结局与卡死标记；
 - 故障类别和信息、重放次数与每次失败信息、是否超出动作上限；
 - 动作数，以及含选牌的完整动作序列；
-- 计算用量：决策数、首次前向数、单局预算，计入预算的用量（总单位、共享网络样本、其他网络折算单位、模拟器调用次数），被拒绝的原语调用次数，原语内外的墙钟，以及原语之外超过 10 ms 的决策数和最大值。`all_attempts` 另计因环境故障作废的各次尝试的决策数；
+- 计算用量：决策数、首次前向数、单局预算，计入预算的用量（总单位、共享网络样本、其他网络折算单位、模拟器调用次数），被拒绝的原语调用次数，原语内外的墙钟，以及原语之外超过 10 ms 的决策数和最大值。一个决策在智能体回复后即计数，与它的用量同时计入；回复后这一局因超出预算或模拟器异常而结束时，这个决策照样计数，尽管它的动作没有执行。这些字段都是被记录那次尝试的；`all_attempts` 另把因环境故障作废的各次尝试加进去，给出全部尝试的决策数、原语之外超时的决策数和最大值；
 - 墙钟：该开局各次尝试的经过时间之和（批量对局时，每次尝试从开局到结束的经过时间）；
 - 智能体标识：权重哈希、模型配置、推理配置、声明预算、换算系数，以及 GPU 型号；
 - 绑定字段：模拟器版本（分叉提交与已安装 wheel 的 SHA-256）、动作层配置（含 `reorder_mask`）、可见局面版本、评测设置。
@@ -156,7 +157,7 @@
 - 全牌组金注胜率取 15 副牌组胜率的算术平均。方差按牌组分层：Var = Σ_d s_d² / n_d / 15²，其中 s_d² 是该牌组 0/1 结果的样本方差（分母 n_d − 1）。95% 区间用正态近似。每副牌组至少要有 2 局。
 - 两次运行在同一批开局上比较时，取逐局差值（−1、0、1），按同样方式分层。两次运行的开局集合必须完全相同。
 - 单副牌组的胜率附 Wilson 95% 区间（全胜或全负时仍有宽度）。
-- 报告列出各牌组的已记录局数与应有局数、胜局数、胜率及区间，以及超出动作上限的局数、各类智能体故障数、环境故障列表、卡死数和重放过的局数，并汇总计算用量：每局用量的均值与最大值、被拒绝的调用次数，以及原语之外超过墙钟上限的决策数和所在局数。计数原语之前的运行目录（`record-v1`）没有用量记录，报告中计算用量为空，其余照常。还有开局没跑完的牌组不给胜率和区间；运行未完成时不给全牌组估计。
+- 报告列出各牌组的已记录局数与应有局数、胜局数、胜率及区间，以及超出动作上限的局数、各类智能体故障数、环境故障列表、卡死数和重放过的局数，并汇总计算用量：每局用量的均值与最大值、被拒绝的调用次数，以及原语之外超过墙钟上限的决策数和所在局数（按全部尝试计，含因环境故障作废的尝试）。计数原语之前的运行目录（`record-v1`）没有用量记录，报告中计算用量为空，其余照常。还有开局没跑完的牌组不给胜率和区间；运行未完成时不给全牌组估计。
 - 评测设置不是标准设置（保留游戏自身的卡死、每局 3,000 个动作）时，报告与配对比较的 JSON 中 `standard_settings` 为假，文本输出标注 `not a standard reading`，例如打开 `--disable-softlocks` 的对照读数。
 
 ## 原版评测与逐局配对
@@ -194,7 +195,7 @@
 ```bash
 jimbomind eval --checkpoint CKPT --sim-wheel WHEEL --out RUN [--per-deck N | --openings IDS.json] [--batch 256] \
   [--device auto|cpu|cuda] [--autocast auto|bf16|none] [--salt HEX] [--action-limit 3000] \
-  [--disable-softlocks] [--reorder-mask] [--per-decision]
+  [--disable-softlocks] [--reorder-mask] [--per-decision] [--inference CONFIG]
 jimbomind vanilla --checkpoint CKPT --bridge EXE --lua51 DLL --scripts DIR --out RUN [--per-deck N | --openings IDS.json] \
   [--workers 8] [--device auto|cpu|cuda] [--autocast auto|bf16|none] [--salt HEX] [--action-limit 3000] \
   [--reorder-mask] [--inject-wrong-action K] [--inject-wrong-state K]
@@ -207,13 +208,14 @@ jimbomind init-checkpoint --out FILE [--seed N]
 jimbomind bucket SEED ...
 jimbomind invariance-points --sim-wheel WHEEL --out POINTS [--per-deck 20] [--seed 0] [--reorder-mask]
 jimbomind invariance --checkpoint CKPT --sim-wheel WHEEL --points POINTS --out RESULT \
-  [--device auto|cpu|cuda] [--autocast auto|bf16|none] [--salt HEX]
+  [--device auto|cpu|cuda] [--autocast auto|bf16|none] [--salt HEX] [--inference CONFIG]
 jimbomind roundtrip --sim-wheel WHEEL --points POINTS --out RESULT [--checkpoint CKPT] \
-  [--device auto|cpu|cuda] [--autocast auto|bf16|none] [--salt HEX]
+  [--device auto|cpu|cuda] [--autocast auto|bf16|none] [--salt HEX] [--inference CONFIG]
 jimbomind measure-conversion --checkpoint CKPT --sim-wheel WHEEL [--games 30] [--repeats 9] [--forwards 1000] [--out FILE]
 ```
 
 - `--checkpoint` 可以是训练器的 `ckpt.pt`、`model.pt`，也可以是运行目录（优先取 `model.pt`）。
+- `--inference` 给出推理配置文件时，智能体是该检查点上的[辅助智能体](inference.md)；不给就是纯模型贪心。`roundtrip` 要同时给 `--checkpoint`。
 - `eval` 结束时把报告写入 `RUN/report.json` 并打印摘要。
 - `init-checkpoint` 写出 AnteZero 基线形状（d256 × 6 层 × 8 头，HL-Gauss 64 档价值头）的随机初始化检查点，格式与训练器的 `model.pt` 相同，用于工程冒烟。
 - `invariance` 和 `roundtrip` 不通过时退出码为 1。

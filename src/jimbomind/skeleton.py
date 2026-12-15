@@ -19,7 +19,9 @@ shared network plays from, and `SimEnv.clone` copies that environment for each l
 
 Two things the agent knows from its own game, kept in its `History` (one per game, made anew at BEGIN): the jokers
 lying face down (The Amber Acorn turns them face down; the visible state shows only their backs), as it saw them
-before they turned, and whether its last action was a joker reorder, which leaves no second reorder legal.
+before they turned, with the dollars each face-down joker it sold since brought in, and whether its last action was a
+joker reorder, which leaves no second reorder legal. Which of the remembered jokers the face-down slots still hold,
+where the visible evidence leaves that open, is drawn from the agent's random numbers.
 """
 import json
 import string
@@ -99,7 +101,7 @@ def _other(c, sort_id, *, held, hands_played, face_down=False):
 class _Decision:
     """The two inputs of one decision, checked against each other, and the dumps built from them."""
 
-    def __init__(self, state, obs, face_down_jokers):
+    def __init__(self, state, obs, face_down_jokers, sold, rng):
         import antezero_sim
 
         if state.get("format") != visible.FORMAT:
@@ -116,6 +118,9 @@ class _Decision:
             raise DecodeError(f"{len(state['unseen'])} unseen cards are not a draw pile of {n_deck}, {n_down} "
                               f"face-down hand cards and {self.n_discarded_down} cards discarded face down")
         self.face_down_jokers = list(face_down_jokers or ())
+        self.sold = list(sold)
+        self.rng = rng
+        self._down = None
         self.template = json.loads(antezero_sim.Game("SKELETON", state["back"], state["stake"]).state_json())
 
     @staticmethod
@@ -145,20 +150,38 @@ class _Decision:
         return score, chips, mult, blind
 
     def face_down_slots(self):
-        """The joker each face-down slot holds in the skeleton, by slot. Selling shows which slots hold an eternal
-        joker (the game does not let the player sell one, face down or not): the remembered eternal jokers go there,
-        the others elsewhere, in the order remembered; a slot left over holds a plain Joker, eternal where the slot
-        cannot be sold. `fill` shuffles the face-down jokers among the slots that fit them."""
+        """The joker each face-down slot holds in the skeleton, by slot, drawn once from the agent's random numbers
+        among the remembered jokers (`face_down_jokers`) the visible evidence allows:
+
+        - a face-down joker sold since the jokers turned is one whose sell value is the dollars the sale brought, or
+          any one the player can sell if none is; an eternal joker cannot be sold;
+        - selling shows which slots hold an eternal joker (the game does not let the player sell one, face down or
+          not): the eternal jokers left go there, the others elsewhere. Where no joker can be sold (every joker is
+          eternal, or the game lets none be sold now) the remembered jokers fill the slots, eternal ones first.
+
+        A slot left over holds a plain Joker, eternal unless the slot can be sold. `fill` shuffles the face-down
+        jokers among the slots that fit them."""
+        if self._down is not None:
+            return self._down
         s = self.state
         slots = [i for i, c in enumerate(s["jokers"]) if c.get("facing") == "back"]
-        eternal = [c for c in self.face_down_jokers if c.get("eternal")]
-        other = [c for c in self.face_down_jokers if not c.get("eternal")]
-        out = {}
+        left = list(self.face_down_jokers)
+        if slots and len(left) > 1:
+            left = [left[k] for k in self.rng.permutation(len(left))]
+        for dollars in self.sold:
+            sellable = [c for c in left if not c.get("eternal")]
+            sold = [c for c in sellable if c.get("sell_cost") == dollars] or sellable
+            if sold:
+                left.remove(sold[0])
+        selling = any(a.startswith("sell_joker ") for a in s["available"])
+        eternal = [c for c in left if c.get("eternal")]
+        other = [c for c in left if not c.get("eternal")]
+        self._down = {}
         for i in slots:
-            locked = f"sell_joker {i}" not in s["available"]
-            remembered = eternal if locked else other
-            out[i] = remembered.pop(0) if remembered else dict(self.plain_joker(), eternal=locked)
-        return out
+            locked = not selling or f"sell_joker {i}" not in s["available"]
+            remembered = (eternal if locked else other) if selling else (eternal or other)
+            self._down[i] = remembered.pop(0) if remembered else dict(self.plain_joker(), eternal=locked)
+        return self._down
 
     def dump(self, unseen_played) -> dict:
         """The skeleton's state dump, the unseen cards having been played `unseen_played` times."""
@@ -270,17 +293,19 @@ def _encode(game):
     return _ENCODER["rows"][0].copy()
 
 
-def decode(state: dict, obs, *, face_down_jokers=None) -> dict:
+def decode(state: dict, obs, *, rng: np.random.Generator, face_down_jokers=None, sold=()) -> dict:
     """The skeleton of the decision whose visible state is `state` and network observation `obs`, as a state dump.
     `face_down_jokers`: the jokers lying face down as the agent saw them before they turned (visible cards, a
-    multiset; `History.face_down_jokers`). Raises DecodeError if the inputs disagree."""
-    d = _Decision(state, obs, face_down_jokers)
+    multiset; `History.face_down_jokers`); `sold`: the dollars each face-down joker sold since brought in
+    (`History.sold`); `rng`: the agent's random numbers, which draw what the face-down slots hold where the evidence
+    leaves it open. Raises DecodeError if the inputs disagree."""
+    d = _Decision(state, obs, face_down_jokers, sold, rng)
     return d.dump(d.unseen_played())
 
 
-def skeleton(state: dict, obs, *, face_down_jokers=None):
+def skeleton(state: dict, obs, *, rng: np.random.Generator, face_down_jokers=None, sold=()):
     """The skeleton game (`antezero_sim.Game`) of a decision, hidden parts still placeholders; see `decode`."""
-    d = _Decision(state, obs, face_down_jokers)
+    d = _Decision(state, obs, face_down_jokers, sold, rng)
     return d._game(d.unseen_played())
 
 
@@ -289,33 +314,60 @@ def draw_seed(rng: np.random.Generator) -> str:
     return "".join(SEED_CHARS[i] for i in rng.integers(len(SEED_CHARS), size=8))
 
 
+def draw(game, available, rng: np.random.Generator):
+    """One draw of `fill`: a copy of the skeleton `game` with its hidden parts drawn anew from a seed drawn from
+    `rng`, or None if the draw changes what the game allows (`available` of the visible state)."""
+    filled = game.clone()
+    filled.resample_hidden(draw_seed(rng))
+    return filled if visible.available(filled.legal_codes()) == available else None
+
+
 def fill(game, available, rng: np.random.Generator):
     """A copy of the skeleton `game` with its hidden parts drawn anew (`Game.resample_hidden`: the random streams,
     the draw order, which unseen cards lie face down or were discarded face down, the order of the face-down jokers,
     an unseen voucher) from seeds drawn from the agent's random numbers `rng`. A draw that changes what the game
     allows (`available` of the visible state, e.g. an eternal joker moved to a slot the player can sell) is drawn
-    again, as the invariance check does; DecodeError after `MAX_REDRAWS` more."""
+    again (`draw`), as the invariance check does; DecodeError after `MAX_REDRAWS` more."""
     for _ in range(MAX_REDRAWS + 1):
-        filled = game.clone()
-        filled.resample_hidden(draw_seed(rng))
-        if visible.available(filled.legal_codes()) == available:
+        filled = draw(game, available, rng)
+        if filled is not None:
             return filled
     raise DecodeError(f"no draw in {MAX_REDRAWS + 1} kept the operations the game allows")
 
 
+def _sold_face_down(last: dict, state: dict) -> bool:
+    """Whether the step from the visible state `last` to `state` sold one face-down joker: one face-down joker fewer,
+    the face-up ones the same, and dollars gained."""
+    def down(s):
+        return sum(1 for c in s["jokers"] if c.get("facing") == "back")
+
+    def up(s):
+        return sorted(json.dumps(c, sort_keys=True) for c in s["jokers"] if c.get("facing") != "back")
+
+    return (down(last) - down(state) == 1 and len(last["jokers"]) - len(state["jokers"]) == 1
+            and up(last) == up(state) and state["dollars"] > last["dollars"])
+
+
 class History:
     """What an agent knows of its own game beyond the current decision: the jokers it saw face up before they turned
-    face down, and whether its last action was a joker reorder. It lives in the agent process, one per game, made
-    anew at the game's BEGIN; it holds only the visible states the agent received and the actions it chose."""
+    face down, the dollars each face-down joker it sold since brought in, and whether its last action was a joker
+    reorder. It lives in the agent process, one per game, made anew at the game's BEGIN; it holds only the visible
+    states the agent received and the actions it chose."""
 
     def __init__(self):
         self.jokers = []          # the jokers of the last visible state that showed them all face up
+        self.sold = []            # since then, the dollars each sale of a face-down joker brought in
         self.jokers_reordered = False
+        self._last = None
 
     def saw(self, state: dict):
         """Records the visible state of a decision, before acting on it."""
+        last, self._last = self._last, state
         if all(c.get("facing") != "back" for c in state["jokers"]):
             self.jokers = list(state["jokers"])
+            self.sold = []
+        elif last is not None and _sold_face_down(last, state):
+            self.sold.append(state["dollars"] - last["dollars"])
 
     def acted(self, action: int):
         """Records the action chosen at the last decision."""

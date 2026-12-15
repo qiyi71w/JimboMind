@@ -60,7 +60,8 @@ def decode_point(point, settings, rng):
     seen = env.visible()
     state = visible.decode(seen)
     history.saw(state)
-    game = skeleton.skeleton(state, rows[0], face_down_jokers=history.face_down_jokers(state))
+    game = skeleton.skeleton(state, rows[0], rng=rng, face_down_jokers=history.face_down_jokers(state),
+                             sold=history.sold)
     filled = skeleton.fill(game, state["available"], rng)
     twin = SimEnv(settings)
     twin_rows = invariance._rows(SimEnv.dims())

@@ -71,11 +71,22 @@ def build_report(run_dir) -> dict:
     return out
 
 
+def _all_attempts(c):
+    """(decisions, decisions over the outside-primitive limit, longest time outside) of a game over all its attempts,
+    those lost to environment faults included. Records written before lost attempts' timing was kept have only their
+    decisions; their timing is the recorded attempt's."""
+    a = c["all_attempts"]
+    return (a["decisions"], a.get("decisions_over_outside_limit", c["decisions_over_outside_limit"]),
+            a.get("max_outside_seconds", c["max_outside_seconds"]))
+
+
 def _compute(rs) -> dict:
     """The computation of a run's games: units used against the budget, refused primitive calls, and the decisions
-    whose wall time outside the primitives was over the limit (on the machine and GPU the run names)."""
+    whose wall time outside the primitives was over the limit (on the machine and GPU the run names), counted over
+    every attempt."""
     cs = [r["compute"] for r in rs]
     units = [c["budgeted"]["units"] for c in cs]
+    every = [_all_attempts(c) for c in cs]
     return {
         "budget": cs[0]["budget"] if cs else None,
         "decisions": sum(c["decisions"] for c in cs),
@@ -87,9 +98,10 @@ def _compute(rs) -> dict:
         "simulator_calls": sum(c["budgeted"]["simulator_calls"] for c in cs),
         "refused_calls": sum(c["refused_calls"] for c in cs),
         "outside_limit_seconds": cs[0]["outside_limit_seconds"] if cs else None,
-        "decisions_over_outside_limit": sum(c["decisions_over_outside_limit"] for c in cs),
-        "games_over_outside_limit": sum(c["decisions_over_outside_limit"] > 0 for c in cs),
-        "max_outside_seconds": max((c["max_outside_seconds"] for c in cs), default=None),
+        "decisions_all_attempts": sum(e[0] for e in every),
+        "decisions_over_outside_limit": sum(e[1] for e in every),
+        "games_over_outside_limit": sum(e[1] > 0 for e in every),
+        "max_outside_seconds": max((e[2] for e in every), default=None),
     }
 
 
@@ -144,8 +156,9 @@ def render(rep: dict) -> str:
         lines.append(f"budget {c['budget']} units/game  used per game: mean {c['mean_units']:.4g}, max "
                      f"{c['max_units']:.4g}  refused calls {c['refused_calls']}")
         lines.append(f"decisions over the {1000 * c['outside_limit_seconds']:.0f} ms outside-primitive limit: "
-                     f"{c['decisions_over_outside_limit']} of {c['decisions']} (in {c['games_over_outside_limit']} "
-                     f"games; max {1000 * c['max_outside_seconds']:.1f} ms)")
+                     f"{c['decisions_over_outside_limit']} of {c['decisions_all_attempts']} (in "
+                     f"{c['games_over_outside_limit']} games, every attempt; max {1000 * c['max_outside_seconds']:.1f} "
+                     "ms)")
     for f in rep["env_faults"]:
         lines.append(f"  env fault {f['id']}: {f['messages'][-1]}")
     if rep["interface_deviations"]:

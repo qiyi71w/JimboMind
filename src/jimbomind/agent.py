@@ -1,11 +1,20 @@
-"""The pure-model agent process: an AnteZero 4475dad checkpoint playing greedily, one network forward per decision.
+"""The agent process: an AnteZero 4475dad checkpoint, as the pure model or with inference aids.
 
     python -m jimbomind.agent --checkpoint runs/100/ckpt.pt [--device auto|cpu|cuda] [--autocast auto|bf16|none]
+                              [--inference CONFIG_JSON]
 
 It reads visible states, observations and legal actions on stdin and answers actions on stdout (`jimbomind.protocol`).
-Like AnteZero's own greedy evaluation it takes the most likely legal action and, pick by pick, the most likely cards,
-under bfloat16 autocast on CUDA. Its one forward per decision goes through the shared-network primitive, where each
-decision's first sample is free: its budget is 0. It draws no random numbers, so the per-game agent seeds go unused.
+The pure model, like AnteZero's own greedy evaluation, takes the most likely legal action and, pick by pick, the most
+likely cards, under bfloat16 autocast on CUDA. Its one forward per decision goes through the shared-network
+primitive, where each decision's first sample is free: its budget is 0. It draws no random numbers, so the per-game
+agent seeds go unused.
+
+With `--inference` (a configuration as JSON text, `jimbomind.inference`) the agent is the pure model plus inference
+aids (`jimbomind.search`) within the configuration's per-game budget. At each game's BEGIN it makes the game's
+`skeleton.History` and seeds the game's random numbers from the BEGIN's agent seed, both anew. Each decision takes
+the pure model's forward first; then, in the decision's block of the counting primitives, the agent records the
+visible state in the History, the allocation gives the decision its allowance, and the aids spend it through the
+primitives; a decision whose game has no budget left, or whose aid a primitive refuses, keeps the greedy action.
 """
 import argparse
 import hashlib
@@ -14,7 +23,7 @@ from importlib import metadata
 
 import numpy as np
 
-from . import budget, protocol
+from . import budget, inference, protocol, search, skeleton, visible
 
 
 def weights_sha256(state_dict) -> str:
@@ -43,12 +52,15 @@ def antezero_agent_source():
 
 
 class GreedyPolicy:
+    """The pure model."""
+
     def __init__(self, checkpoint, device="auto", autocast="auto"):
         import torch
         import antezero_sim
         from antezero_agent import models
+        from antezero_agent.models import hand_select
 
-        self.torch = torch
+        self.torch, self.hand_select = torch, hand_select
         self.dev = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device)
         if autocast == "auto":
             autocast = "bf16" if self.dev.type == "cuda" else "none"
@@ -81,21 +93,101 @@ class GreedyPolicy:
         """Greedy play draws no random numbers: nothing to seed."""
 
     def act(self, slots, obs, sel, mask, specs, hctx, visible, prims):
-        out = prims.forward(slots, self._forward, obs, sel, mask, specs, hctx)
+        return self._checked(prims.forward(slots, self.forward, obs, sel, mask, specs, hctx)[0])
+
+    @staticmethod
+    def _checked(out):
         if out.shape[1] != 1 + protocol.MAX_PICKS:
             raise RuntimeError(f"the network picked {out.shape[1] - 1} cards per action, expected {protocol.MAX_PICKS}")
         return out
 
-    def _forward(self, obs, sel, mask, specs, hctx):
-        torch, dev = self.torch, self.dev
+    def forward(self, obs, sel, mask, specs, hctx, actions=None):
+        """A forward of the shared network over decisions' rows, as AnteZero's greedy `Policy.act`: (action rows int32
+        [n, 1 + MAX_PICKS]: the most likely legal action, or `actions[k]`, with its most likely cards pick by pick;
+        log-probabilities float32 [n, actions] of the legal actions; values float32 [n])."""
+        torch, dev, model = self.torch, self.dev, self.model
         with torch.inference_mode():
             x = torch.cat([torch.from_numpy(obs), torch.from_numpy(sel)], 1).to(dev)
             m = torch.from_numpy(mask.view(bool)).to(dev)
             spec_t = torch.from_numpy(specs).to(dev).long()
             hctx_t = torch.from_numpy(hctx).to(dev)
-            a, _, _, pk, _, _ = self.model.act(x, m, spec_t, hctx_t, hctx, amp=self.amp,
-                                               pick_fn=self.model.pick_cards, greedy=True)
-            return torch.cat([a[:, None], pk], 1).cpu().numpy().astype(np.int32)
+            with torch.autocast("cuda", torch.bfloat16, enabled=self.amp):
+                out = model(x, extra=True)
+                lp_a, _ = model.action_dist(out[0], out[3], m)
+            a = lp_a.argmax(1) if actions is None else torch.as_tensor(np.asarray(actions), dtype=torch.long,
+                                                                      device=dev)
+            vi = model.sel_vmap[a]
+            lo_, hi_, el_ = spec_t.gather(1, vi.clamp(min=0)[:, None, None].expand(-1, 1, 3)).squeeze(1).unbind(1)
+            hi_ = torch.where(vi >= 0, hi_, torch.full_like(hi_, -1))
+            tgt = torch.where((vi >= 0) & (hi_ >= 0), model.sel_ht[vi.clamp(min=0)], -1)
+            msk = self.hand_select.HandMasker(hctx_t, tgt, boss=True, ctx_host=hctx)
+            with torch.autocast("cuda", torch.bfloat16, enabled=self.amp):
+                pk = model.pick_cards(out[2].float(), out[3].float(), vi, lo_, hi_, el_, hand_info=out[4],
+                                      masker=msk, record=True, joker_h=out[5].float(), greedy=True)[0]
+            rows = torch.cat([a[:, None], pk], 1).cpu().numpy().astype(np.int32)
+            return rows, lp_a.float().cpu().numpy(), model.value(out[1]).float().cpu().numpy()
+
+
+def _gap(logp, mask) -> float:
+    """The difference between the probabilities of the two most likely legal actions (1 with one legal action)."""
+    p = np.sort(np.exp(logp[mask.view(bool)].astype(np.float64)))
+    return float(p[-1] - p[-2]) if len(p) > 1 else 1.0
+
+
+class AidedPolicy(GreedyPolicy):
+    """The pure model plus the inference aids of `config` (`jimbomind.inference`)."""
+
+    def __init__(self, checkpoint, config: dict, device="auto", autocast="auto"):
+        super().__init__(checkpoint, device, autocast)
+        self.cfg = inference.normalize(config)
+        agent = self._identity["agent"]
+        agent["kind"] = "antezero-4475dad-aided"
+        agent["inference"] = {
+            "policy": "pure_model_plus_aids", "autocast": agent["inference"]["autocast"],
+            "tf32": agent["inference"]["tf32"], "aids": self.cfg["aids"],
+            **{k: self.cfg[k] for k in (*self.cfg["aids"], "allocation")},
+            "search": {"decoder": skeleton.FORMAT, "reorder_mask": self.cfg["reorder_mask"]},
+        }
+        agent["budget"] = self.cfg["budget"]
+        self.env = search.search_env(self.cfg["reorder_mask"])
+        self.games = {}
+
+    def begin(self, slot, agent_seed):
+        self.games[slot] = search.GameState(agent_seed)
+
+    def act(self, slots, obs, sel, mask, specs, hctx, visible_states, prims):
+        greedy, logp, _ = prims.forward(slots, self.forward, obs, sel, mask, specs, hctx)
+        greedy = self._checked(greedy)
+        slots = [int(s) for s in slots]
+        states = []
+        for i, s in enumerate(slots):
+            with prims.decision(s):
+                states.append(visible.decode(visible_states[i]))
+                self.games[s].history.saw(states[-1])
+        cfg = self.cfg
+
+        def aid(i, s):
+            g, state = self.games[s], states[i]
+            allow = inference.allowance(cfg["allocation"], budget=cfg["budget"], remaining=prims.remaining(s),
+                                        decision=g.decisions, state=state, gap=_gap(logp[i], mask[i]))
+            if allow <= 0:
+                return None
+            d = search.Decision(s, state, (obs[i], sel[i], mask[i], specs[i], hctx[i]), greedy[i], logp[i], g, prims,
+                                self.forward, self.env, allow)
+            try:
+                row = search.joker_order(d, cfg["joker_order"]) if "joker_order" in cfg["aids"] else None
+                if row is None and "lookahead" in cfg["aids"]:
+                    row = search.lookahead(d, cfg["lookahead"])
+            except skeleton.DecodeError:
+                return None
+            return row
+
+        out = budget.with_fallback(greedy, slots, prims, aid)
+        for i, s in enumerate(slots):
+            with prims.decision(s):
+                self.games[s].history.acted(int(out[i, 0]))
+                self.games[s].decisions += 1
+        return out
 
 
 def main(argv=None):
@@ -103,8 +195,13 @@ def main(argv=None):
     p.add_argument("--checkpoint", required=True, help="AnteZero 4475dad ckpt.pt / model.pt, or a run directory")
     p.add_argument("--device", default="auto")
     p.add_argument("--autocast", default="auto", choices=["auto", "bf16", "none"])
+    p.add_argument("--inference", help="inference configuration (JSON text, jimbomind.inference); none: pure model")
     a = p.parse_args(argv)
-    protocol.serve(GreedyPolicy(a.checkpoint, a.device, a.autocast))
+    if a.inference:
+        policy = AidedPolicy(a.checkpoint, json.loads(a.inference), a.device, a.autocast)
+    else:
+        policy = GreedyPolicy(a.checkpoint, a.device, a.autocast)
+    protocol.serve(policy)
 
 
 if __name__ == "__main__":

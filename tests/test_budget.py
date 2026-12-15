@@ -74,6 +74,31 @@ def test_a_reply_claiming_more_than_the_budget_is_an_agent_fault(run_dir):
     r = play(run_dir, {"AAAAAAAA": {"end": "loss", "length": 4}}, ("raw", "overspend"))
     (rec,) = r.values()
     assert rec["ending"] == records.AGENT_FAULT and rec["fault"]["kind"] == "budget_exceeded"
+    # Over the budget at its first decision: the decision counts, as its forward does, though no action was taken.
+    c = rec["compute"]
+    assert rec["n_actions"] == 0 and c["decisions"] == c["first_forwards"] == c["all_attempts"]["decisions"] == 1
+
+
+def test_decisions_and_their_timing_count_over_the_attempts_environment_faults_replay(run_dir):
+    # Batch 1: each game, every attempt of it, starts in slot 0, where the agent is slow outside the primitives on
+    # its second decision. The simulator fails at the third step of LASTFAIL's every attempt and of ONCEFAIL's first.
+    r = play(run_dir, {"LASTFAIL": {"end": "win", "length": 5, "crash_attempts": 99},
+                       "ONCEFAIL": {"end": "win", "length": 5, "crash_attempts": 1}}, ("slow", "30"))
+    last, once = r["LASTFAIL"], r["ONCEFAIL"]
+    # The third try fails too: the record is that attempt's, three decisions replied to, two actions taken.
+    c = last["compute"]
+    assert last["ending"] == records.ENV_FAULT and last["n_actions"] == 2
+    assert c["decisions"] == c["first_forwards"] == 3 and c["decisions_over_outside_limit"] == 1
+    assert c["all_attempts"]["decisions"] == 9 and c["all_attempts"]["decisions_over_outside_limit"] == 3
+    assert c["all_attempts"]["max_outside_seconds"] >= 0.03
+    # The replay plays out: the lost attempt's slow decision is kept beside the recorded attempt's.
+    c = once["compute"]
+    assert once["ending"] == records.WON and once["n_actions"] == c["decisions"] == c["first_forwards"] == 5
+    assert c["decisions_over_outside_limit"] == 1
+    assert c["all_attempts"]["decisions"] == 8 and c["all_attempts"]["decisions_over_outside_limit"] == 2
+    rep = build_report(run_dir)["compute"]
+    assert rep["decisions_all_attempts"] == 17 and rep["decisions_over_outside_limit"] == 5
+    assert rep["games_over_outside_limit"] == 2
 
 
 def test_malformed_replies_are_agent_faults_and_the_evaluation_goes_on(run_dir, tmp_path):
