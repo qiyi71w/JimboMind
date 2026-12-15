@@ -1,0 +1,407 @@
+import hashlib
+import json
+import subprocess
+
+import pytest
+
+from jimbomind import budget, buckets, heldout, panel, visible
+from jimbomind.heldout import Refused
+from jimbomind.simenv import EvalSettings
+
+GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "init.defaultBranch=main"]
+
+
+def identity(name, units=0):
+    return {"kind": name, "weights_sha256": hashlib.sha256(name.encode()).hexdigest(),
+            "inference": {"aids": [name]}, "budget": units, "conversion_factor": budget.CONVERSION}
+
+
+def dev_run(path, ident, longest=40):
+    """A complete standard development-panel run of agent `ident` whose longest game has `longest` actions."""
+    dev = panel.load_panel()
+    path.mkdir(parents=True)
+    (path / "run.json").write_text(json.dumps({"panel": {"name": dev.name, "sha256": dev.sha256},
+                                               "eval_settings": EvalSettings().eval_settings(), "agent": ident}))
+    with open(path / "records.jsonl", "w") as f:
+        for i, o in enumerate(dev.openings):
+            f.write(json.dumps({"opening": {"id": o.id}, "n_actions": longest if i == 7 else 10,
+                                "action_limit_exceeded": False}) + "\n")
+    return path
+
+
+def sim_run(path, manifest, salt_hex, ident, action_limit, ids=None):
+    """A simulator run directory on a batch manifest file."""
+    m = json.loads(manifest.read_text())
+    path.mkdir(parents=True)
+    settings = {**EvalSettings().eval_settings(), "action_limit": action_limit}
+    (path / "run.json").write_text(json.dumps({
+        "panel": {"name": m["panel"], "sha256": hashlib.sha256(manifest.read_bytes()).hexdigest()},
+        "salt": salt_hex, "agent": ident, "eval_settings": settings}))
+    with open(path / "records.jsonl", "w") as f:
+        for oid in ids or [o["id"] for o in m["openings"][:30]]:
+            f.write(json.dumps({"opening": {"id": oid, "panel": m["panel"]}}) + "\n")
+    return path
+
+
+class Env:
+    """A store with a public repository to publish commitments in, and passing evidence for each agent."""
+
+    def __init__(self, tmp):
+        self.tmp = tmp
+        self.store = heldout.Store(tmp / "store")
+        self.remote, self.repo = tmp / "remote.git", tmp / "public"
+        subprocess.run([*GIT, "init", "-q", "--bare", str(self.remote)], check=True)
+        subprocess.run([*GIT, "clone", "-q", str(self.remote), str(self.repo)], check=True, capture_output=True)
+        self.files = tmp / "evidence"
+        self.files.mkdir()
+        self.n = 0
+
+    def write(self, name, doc):
+        p = self.files / name
+        p.write_text(doc if isinstance(doc, str) else json.dumps(doc))
+        return p
+
+    def new(self, claims=("above-best-public",), agents=None, **kw):
+        agents = agents or {heldout.EVALUATED: identity("A1", 64)}
+        self.n += 1
+        runs = {r: dev_run(self.tmp / f"dev-{self.n}-{r}", ident) for r, ident in agents.items()}
+        return heldout.new_batch(self.store, list(claims), runs, **kw)["batch"]
+
+    def git(self, *args):
+        return subprocess.run([*GIT, "-C", str(self.repo), *args], check=True, capture_output=True, text=True).stdout
+
+    def publish(self, n, push=True):
+        path = heldout.commit_batch(self.store, n)
+        rel = f"commitments/batch-{n:03d}.json"
+        (self.repo / "commitments").mkdir(exist_ok=True)
+        (self.repo / rel).write_bytes(path.read_bytes())
+        self.git("add", rel)
+        self.git("commit", "-q", "-m", f"commit held-out batch {n}")
+        if push:
+            self.git("push", "-q", "origin", "HEAD:main")
+            self.git("fetch", "-q")
+            heldout.record_publication(self.store, n, self.repo, "HEAD", rel)
+        return self.git("rev-parse", "HEAD").strip(), rel
+
+    def phase1_inputs(self, n, **override):
+        rec = self.store.load(n)
+        inputs = {"invariance": [], "roundtrip": []}
+        for role, a in rec["agents"].items():
+            ident = a["identity"]
+            inputs["invariance"].append(self.write(f"inv-{n}-{role}.json", {
+                "format": "invariance-v1", "passed": True, "differences": 0, "uncovered_categories": [],
+                "points": 300, "perturbations": 1200, "visible_state": visible.FORMAT, "budget": ident["budget"],
+                "agent": ident}))
+            inputs["roundtrip"].append(self.write(f"rt-{n}-{role}.json",
+                                                  {"passed": True, "differences": 0, "agent": ident}))
+        tool = {"tool": {"exe_sha256": "e" * 64}, "vanilla": {"lua51_sha256": "l" * 64, "scripts_sha256": "s" * 64}}
+        inputs["fixtures_report"] = self.write("fixtures-report.json", {
+            "version": "endgame-fixtures-v1", "passed": True, "fixtures": [{}] * 4, "tool": tool})
+        inputs["parity_identity"] = self.write("parity-version.txt", json.dumps(tool) + "\nthe vanilla game loads\n")
+        inputs["manual_confirmation"] = self.write("manual.md", "four fixtures played by hand\n")
+        return {**inputs, **override}
+
+    def ready(self, n):
+        """Committed, published and phase 1 passed."""
+        self.publish(n)
+        assert heldout.preflight_phase1(self.store, n, **self.phase1_inputs(n))["passed"]
+
+    def gate(self, n, passed=True, deviations=()):
+        rec = self.store.load(n)
+        return self.write(f"gate-{n}.json", {"passed": passed, "panel": {"name": rec["panel"],
+                                                                        "sha256": rec["manifest_sha256"]},
+                                            "agent": rec["agents"][heldout.EVALUATED]["identity"],
+                                            "material_deviations": list(deviations)})
+
+    def status(self, n, claim="above-best-public"):
+        rec = self.store.load(n)
+        return heldout.key_status(self.store.register(), rec["agents"][heldout.CLAIMS[claim]]["sha256"], claim)[0]
+
+
+@pytest.fixture
+def env(tmp_path):
+    return Env(tmp_path)
+
+
+# ---------------------------------------------------------------------------------------------- commitment check
+
+SAMPLE_SALT = bytes(range(32))
+
+
+def test_known_sample_regenerates_from_its_salt():
+    m = heldout.build_manifest(1, SAMPLE_SALT, 2)
+    data = heldout.manifest_bytes(m)
+    assert hashlib.sha256(data).hexdigest() == "9daae534d49f663eb91a07a8e7121a958b9204294cf33ce69f9e180be7e1f114"
+    assert [o["id"] for o in m["openings"][:3]] == ["b_red/MH7A4N8U", "b_blue/HIKQDTRF", "b_yellow/IS89VX8N"]
+    assert hashlib.sha256(SAMPLE_SALT).hexdigest() == \
+        "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd"
+    assert heldout.eval_salt(SAMPLE_SALT) == "1bdedd0bc8fd7a77f0f9da0a3f63b21e"
+
+
+def _sample(tmp_path, per_deck=2):
+    manifest = tmp_path / "openings.json"
+    manifest.write_bytes(heldout.manifest_bytes(heldout.build_manifest(1, SAMPLE_SALT, per_deck)))
+    rec = {"batch": 1, "panel": "heldout-v1-001", "per_deck": per_deck, "claims": ["above-best-public"],
+           "salt_sha256": hashlib.sha256(SAMPLE_SALT).hexdigest(),
+           "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+           "agents": {"evaluated": {"sha256": heldout.agent_sha256(identity("A1")), "action_limit": 120}}}
+    return heldout.commitment_doc(rec), manifest
+
+
+def _failed(res):
+    return [c["check"].rsplit(": ", 1)[-1] for c in res["checks"] if not c["passed"]]
+
+
+def test_a_revealed_batch_checks_against_its_commitment_and_the_runs_on_it(tmp_path):
+    commitment, manifest = _sample(tmp_path)
+    run = sim_run(tmp_path / "run", manifest, heldout.eval_salt(SAMPLE_SALT), identity("A1"), 120)
+    res = heldout.verify(commitment, SAMPLE_SALT.hex(), manifest.read_bytes(), [run])
+    assert res["passed"], res
+    assert {c["check"].rsplit(": ", 1)[-1] for c in res["checks"]} >= {
+        "salt", "manifest", "regenerated", "openings", "evaluation salt", "agent", "action limit"}
+
+
+def test_tampered_salt_manifest_or_commitment_does_not_check(tmp_path):
+    commitment, manifest = _sample(tmp_path)
+    data = manifest.read_bytes()
+    other_salt = bytes(32)
+    assert _failed(heldout.verify(commitment, other_salt.hex(), data)) == ["salt", "regenerated"]
+    assert _failed(heldout.verify(commitment, SAMPLE_SALT.hex(), data.replace(b"MH7A4N8U", b"MH7A4N8V"))) == [
+        "manifest", "regenerated"]
+    # A manifest swapped in together with its own hash in the commitment: only the salt exposes it.
+    m = json.loads(data)
+    m["openings"][0] = {**m["openings"][0], "seed": "MH7A4N8V", "id": "b_red/MH7A4N8V"}
+    forged = heldout.manifest_bytes(m)
+    forged_commitment = {**commitment, "manifest_sha256": hashlib.sha256(forged).hexdigest()}
+    assert _failed(heldout.verify(forged_commitment, SAMPLE_SALT.hex(), forged)) == ["regenerated"]
+    assert _failed(heldout.verify({**commitment, "per_deck": 3}, SAMPLE_SALT.hex(), data)) == ["regenerated"]
+
+
+def test_a_run_on_other_openings_salt_agent_or_action_limit_does_not_check(tmp_path):
+    commitment, manifest = _sample(tmp_path)
+    salt, data = heldout.eval_salt(SAMPLE_SALT), manifest.read_bytes()
+
+    def failed(name, **kw):
+        args = {"salt_hex": salt, "ident": identity("A1"), "action_limit": 120, **kw}
+        run = sim_run(tmp_path / name, manifest, args["salt_hex"], args["ident"], args["action_limit"], args.get("ids"))
+        return _failed(heldout.verify(commitment, SAMPLE_SALT.hex(), data, [run]))
+
+    assert failed("foreign", ids=["b_red/MH7A4N8U", "b_red/AAAAAAAA"]) == ["openings"]
+    assert failed("salt", salt_hex="00" * 16) == ["evaluation salt"]
+    assert failed("agent", ident=identity("A0")) == ["agent"]
+    assert failed("limit", action_limit=3000) == ["action limit"]
+    other = tmp_path / "other.json"
+    other.write_bytes(heldout.manifest_bytes(heldout.build_manifest(1, bytes(32), 2)))
+    run = sim_run(tmp_path / "other-run", other, salt, identity("A1"), 120)
+    assert _failed(heldout.verify(commitment, SAMPLE_SALT.hex(), data, [run])) == ["openings"]
+
+
+# --------------------------------------------------------------------------------------------------------- batches
+
+
+def test_batches_are_reserved_unique_and_disjoint_from_the_dev_panel_and_each_other(env):
+    a, b = env.new(), env.new()
+    seeds = [{o["seed"] for o in json.loads(env.store.manifest_path(n).read_text())["openings"]} for n in (a, b)]
+    for n, s in zip((a, b), seeds):
+        m = panel.load_panel(env.store.manifest_path(n))
+        assert len(m.openings) == len(s) == 15_000 and len(m.subset(1000)) == 15_000
+        assert all(buckets.is_reserved(x) for x in s)
+    assert not seeds[0] & seeds[1]
+    assert not (seeds[0] | seeds[1]) & ({o.seed for o in panel.load_panel().openings} | set(panel.human_pool_seeds()))
+    text = heldout.commit_batch(env.store, a).read_text()
+    assert env.store.salt(a).hex() not in text and not any(x in text for x in seeds[0])
+
+
+def test_650_per_deck_needs_approval_and_no_other_size_is_allowed(env):
+    with pytest.raises(Refused, match="approval"):
+        env.new(per_deck=650)
+    with pytest.raises(Refused, match="1000 openings per deck"):
+        env.new(per_deck=800)
+    n = env.new(per_deck=650, size_approval="developer, 2026-12-14: inference too slow for 1,000")
+    assert env.store.load(n)["per_deck"] == 650 and heldout.commitment_doc(env.store.load(n))["openings"] == 9750
+
+
+def test_action_limit_is_frozen_at_three_times_the_longest_dev_game_on_the_agents_first_batch(env):
+    n = env.new()
+    assert env.store.load(n)["agents"]["evaluated"]["action_limit"] == 120
+    rec2 = heldout.new_batch(env.store, ["above-best-public"],
+                             {"evaluated": dev_run(env.tmp / "rerun", identity("A1", 64), longest=500)})
+    assert rec2["agents"]["evaluated"]["action_limit"] == 120
+
+
+def test_a_store_inside_a_git_work_tree_is_refused(env):
+    with pytest.raises(Refused, match="Git work tree"):
+        heldout.Store(env.repo / "heldout")
+
+
+# --------------------------------------------------------------------------------------------------------- preflight
+
+
+def test_phase_one_passes_with_all_evidence_and_is_saved_with_the_batch(env):
+    n = env.new()
+    env.ready(n)
+    rec = env.store.load(n)
+    assert [r["passed"] for r in rec["preflight"]["1"]] == [True]
+    assert (env.store.batch_dir(n) / "preflight" / rec["preflight"]["1"][0]["file"]).is_file()
+
+
+def _invariance(env, n, **change):
+    doc = json.loads(env.phase1_inputs(n)["invariance"][0].read_text())
+    return {"invariance": [env.write("inv-bad.json", {**doc, **change})]}
+
+
+@pytest.mark.parametrize("item, override", [
+    ("invariance", lambda env, n: {"invariance": []}),
+    ("invariance", lambda env, n: _invariance(env, n, passed=False, differences=2)),
+    ("invariance", lambda env, n: _invariance(env, n, points=150, perturbations=600)),
+    ("invariance", lambda env, n: _invariance(env, n, agent=identity("A0", 64))),
+    ("invariance", lambda env, n: _invariance(env, n, budget=0)),
+    ("decode_roundtrip", lambda env, n: {"roundtrip": [env.write("rt-bad.json", {
+        "passed": False, "differences": 1, "agent": identity("A1", 64)})]}),
+    ("endgame_fixtures", lambda env, n: {"parity_identity": env.write("p.txt", json.dumps(
+        {"tool": {"exe_sha256": "f" * 64}, "vanilla": {"lua51_sha256": "l" * 64, "scripts_sha256": "s" * 64}}))}),
+    ("endgame_fixtures", lambda env, n: {"fixtures_report": env.write("f.json", {
+        "version": "endgame-fixtures-v1", "passed": False, "fixtures": [{}] * 4, "tool": {}})}),
+    ("endgame_fixtures", lambda env, n: {"manual_confirmation": None}),
+])
+def test_phase_one_fails_on_any_unmet_item_and_the_batch_cannot_be_consumed(env, item, override):
+    n = env.new()
+    env.publish(n)
+    doc = heldout.preflight_phase1(env.store, n, **env.phase1_inputs(n, **override(env, n)))
+    assert not doc["passed"] and [i["item"] for i in doc["items"] if not i["passed"]] == [item]
+    with pytest.raises(Refused, match="phase 1"):
+        heldout.consume(env.store, n)
+
+
+def test_phase_one_fails_until_the_commitment_is_published_and_pushed(env):
+    n = env.new()
+    commit, rel = env.publish(n, push=False)
+    with pytest.raises(Refused, match="remote-tracking"):
+        heldout.record_publication(env.store, n, env.repo, commit, rel)
+    doc = heldout.preflight_phase1(env.store, n, **env.phase1_inputs(n))
+    assert [i["item"] for i in doc["items"] if not i["passed"]] == ["commitment_published"]
+    env.git("push", "-q", "origin", "HEAD:main")
+    env.git("fetch", "-q")
+    pub = heldout.record_publication(env.store, n, env.repo, commit, rel)
+    assert pub["commit"] == commit and pub["committed_at"]
+    assert heldout.preflight_phase1(env.store, n, **env.phase1_inputs(n))["passed"]
+
+
+def test_a_published_file_that_is_not_the_commitment_is_refused(env):
+    n = env.new()
+    commit, rel = env.publish(n)
+    (env.repo / rel).write_text("{}\n")
+    env.git("commit", "-q", "-am", "edit")
+    env.git("push", "-q", "origin", "HEAD:main")
+    env.git("fetch", "-q")
+    with pytest.raises(Refused, match="not this batch's commitment"):
+        heldout.record_publication(env.store, n, env.repo, "HEAD", rel)
+    assert heldout.record_publication(env.store, n, env.repo, commit, rel)["commit"] == commit
+
+
+def test_every_agent_of_the_batch_needs_its_own_invariance_and_roundtrip(env):
+    a1 = identity("A1", 64)
+    n = env.new(claims=["above-best-public", "pure-model-above-best-public"],
+                agents={"evaluated": a1, "pure_model": identity("N1", 0)})
+    env.publish(n)
+    inputs = env.phase1_inputs(n)
+    only_a1 = [p for p in inputs["invariance"] if json.loads(p.read_text())["agent"] == a1]
+    doc = heldout.preflight_phase1(env.store, n, **{**inputs, "invariance": only_a1})
+    assert [i["detail"].split(":")[0] for i in doc["items"] if not i["passed"]] == ["pure_model"]
+
+
+def test_phase_two_needs_the_gate_passed_and_on_the_simulator_no_material_deviation(env, tmp_path):
+    n = env.new()
+    env.ready(n)
+    heldout.consume(env.store, n)
+    wheel = env.write("sim.whl", "wheel bytes")
+    adm = tmp_path / "admission"
+    adm.mkdir()
+    (adm / "report.json").write_text(json.dumps({"passed": True}))
+    (adm / "meta.json").write_text(json.dumps({"simulator": {"wheel_sha256": hashlib.sha256(b"wheel bytes")
+                                                             .hexdigest()}}))
+
+    def failed(**kw):
+        doc = heldout.preflight_phase2(env.store, n, **kw)
+        return [i["item"] for i in doc["items"] if not i["passed"]]
+
+    assert failed(gate=env.gate(n, passed=False), venue="vanilla") == ["gate"]
+    assert failed(gate=env.gate(n, deviations=["D1"]), venue="simulator", admission_run=adm, sim_wheel=wheel) == [
+        "material_deviation"]
+    assert failed(gate=env.gate(n), venue="simulator", admission_run=adm, sim_wheel=env.write("o.whl", "x")) == [
+        "material_deviation"]
+    with pytest.raises(Refused, match="phase 2"):
+        heldout.record_result(env.store, n, "above-best-public", True, [{"what": "report"}])
+    assert failed(gate=env.gate(n, deviations=["D1"]), venue="vanilla") == []
+    assert failed(gate=env.gate(n), venue="simulator", admission_run=adm, sim_wheel=wheel) == []
+
+
+# ------------------------------------------------------------------------------------------------ one-chance keys
+
+
+def test_an_in_progress_key_only_resumes_its_batch_and_a_void_needs_the_fix_to_take_a_new_one(env):
+    first, second = env.new(), env.new()
+    env.ready(first)
+    env.ready(second)
+    assert env.status(first) == heldout.NOT_TRIGGERED
+    assert heldout.consume(env.store, first) == {"batch": first, "resumed": False}
+    assert env.status(first) == heldout.IN_PROGRESS
+    with pytest.raises(Refused, match="in_progress on batch 1 \\(only that batch can be resumed\\)"):
+        heldout.consume(env.store, second)
+    assert heldout.consume(env.store, first) == {"batch": first, "resumed": True}
+
+    heldout.preflight_phase2(env.store, first, gate=env.gate(first), venue="vanilla")
+    with pytest.raises(Refused, match="does not void"):
+        heldout.void(env.store, first, "material-deviation", [{"what": "deviation log"}])
+    assert heldout.void(env.store, first, "vanilla-gate-failed", [{"what": "gate report"}]) == ["above-best-public"]
+    assert env.status(first) == heldout.VOID
+    with pytest.raises(Refused, match="cannot be resumed"):
+        heldout.consume(env.store, first)
+    with pytest.raises(Refused, match="evidence of the fix"):
+        heldout.consume(env.store, second)
+    heldout.consume(env.store, second, [{"what": "fix", "sha256": "0" * 64}])
+    assert env.status(second) == heldout.IN_PROGRESS
+    entry = next(iter(env.store.register()["keys"].values()))
+    assert [(a["batch"], a["status"]) for a in entry["attempts"]] == [(1, heldout.VOID), (2, heldout.IN_PROGRESS)]
+
+
+def test_a_valid_result_is_final_for_its_key(env):
+    first, second = env.new(claims=["above-best-public", "reach-50"]), env.new(claims=["reach-50"])
+    env.ready(first)
+    env.ready(second)
+    heldout.consume(env.store, first)
+    assert heldout.preflight_phase2(env.store, first, gate=env.gate(first), venue="vanilla")["passed"]
+    assert heldout.record_result(env.store, first, "above-best-public", True, [{"what": "r"}]) == heldout.PASSED
+    with pytest.raises(Refused, match="still in progress"):
+        heldout.reveal(env.store, first)
+    assert heldout.record_result(env.store, first, "reach-50", False, [{"what": "r"}]) == heldout.NOT_PASSED
+    with pytest.raises(Refused, match="already has results"):
+        heldout.void(env.store, first, "invariance-difference", [{"what": "diff"}])
+    with pytest.raises(Refused, match="reach-50 of agent .* is valid_not_passed on batch 1"):
+        heldout.consume(env.store, second, [{"what": "fix"}])
+    with pytest.raises(Refused, match="cannot be resumed"):
+        heldout.consume(env.store, first)
+    doc = heldout.reveal(env.store, first)
+    assert doc["salt"] == env.store.salt(first).hex()
+    assert heldout.demote(env.store, first) == env.store.manifest_path(first)
+    assert [h["state"] for h in env.store.load(first)["history"]] == [
+        "generated", "committed", "consumed", "revealed", "demoted"]
+
+
+def test_better_than_previous_records_both_agents_and_needs_the_latest_formally_evaluated_one(env):
+    a1, a2 = identity("A1", 64), identity("A2", 64)
+    claims = ["better-than-previous"]
+    with pytest.raises(Refused, match="there is none yet"):
+        env.new(claims=claims, agents={"evaluated": a2, "previous": a1})
+    n = env.new()
+    env.ready(n)
+    heldout.consume(env.store, n)
+    heldout.preflight_phase2(env.store, n, gate=env.gate(n), venue="vanilla")
+    heldout.record_result(env.store, n, "above-best-public", False, [{"what": "r"}])
+    m = env.new(claims=claims, agents={"evaluated": a2, "previous": a1})
+    rec = env.store.load(m)
+    assert {r: a["sha256"] for r, a in rec["agents"].items()} == {
+        "evaluated": heldout.agent_sha256(a2), "previous": heldout.agent_sha256(a1)}
+    assert set(heldout.commitment_doc(rec)["agents"]) == {"evaluated", "previous"}
+    with pytest.raises(Refused, match="latest agent with a valid formal result"):
+        env.new(claims=claims, agents={"evaluated": a2, "previous": identity("A0", 64)})

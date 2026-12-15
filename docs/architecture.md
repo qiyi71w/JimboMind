@@ -34,6 +34,7 @@ flowchart LR
 | `replay` | 凭记录在模拟器上重放 |
 | `stats`、`report` | 分层胜率与配对差，报告 |
 | `invariance` | 隐藏信息不变性检验：抽取决策点、扰动与比较 |
+| `heldout` | 留出批：生成与私有存放、承诺与揭示核对、一次机会登记、两阶段消耗前检查，见[留出批与正式评测前提](heldout.md) |
 | `conversion` | 在参照硬件上测定换算系数 |
 | `versions` | 模拟器版本：分叉提交与已安装 wheel 的核对 |
 | `cli` | `jimbomind` 命令 |

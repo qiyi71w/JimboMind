@@ -61,24 +61,26 @@ def human_pool_seeds() -> list:
     return json.loads(data_path(HUMAN_SEEDS_FILE).read_text())["seeds"]
 
 
-def stream_seed(label: str, i: int):
-    """Candidate i of the seed stream `label`: 8 vanilla seed characters from SHA-256(f"{label}/{i}"), by rejection
-    sampling of its bytes (a byte >= 238 is skipped so every character is equally likely); None in the
-    negligible case of too few usable bytes."""
-    chars = [SEED_CHARS[b % len(SEED_CHARS)] for b in hashlib.sha256(f"{label}/{i}".encode()).digest()
-             if b < 256 - 256 % len(SEED_CHARS)]
+def seed_from_digest(digest: bytes):
+    """8 vanilla seed characters from a 32-byte digest, by rejection sampling of its bytes (a byte >= 238 is skipped
+    so every character is equally likely); None in the negligible case of too few usable bytes."""
+    chars = [SEED_CHARS[b % len(SEED_CHARS)] for b in digest if b < 256 - 256 % len(SEED_CHARS)]
     return "".join(chars[:SEED_LEN]) if len(chars) >= SEED_LEN else None
 
 
-def build_dev_panel():
-    """The development panel v1 manifest (a dict): reserved-bucket seeds from the stream "jimbomind/dev-panel-v1",
-    skipping the human-pool seeds and repeats; accepted seed k goes to deck DECKS[k % 15]."""
-    label = f"jimbomind/{DEV_PANEL}"
-    excluded = set(human_pool_seeds())
+def stream_seed(label: str, i: int):
+    """Candidate i of the seed stream `label`: `seed_from_digest(SHA-256(f"{label}/{i}"))`."""
+    return seed_from_digest(hashlib.sha256(f"{label}/{i}".encode()).digest())
+
+
+def draw_openings(candidate, per_deck, excluded):
+    """Openings from the candidate seeds `candidate(0), candidate(1), ...`: a candidate is kept if it is in the
+    reserved bucket, not in `excluded` and not already kept; kept seed k goes to deck DECKS[k % 15]. Returns the
+    openings (manifest entries) and the number of candidates drawn."""
     seen, openings = set(), []
     i = 0
-    while len(openings) < DEV_PANEL_PER_DECK * len(DECKS):
-        seed = stream_seed(label, i)
+    while len(openings) < per_deck * len(DECKS):
+        seed = candidate(i)
         i += 1
         if seed is None or seed in seen or seed in excluded or not buckets.is_reserved(seed):
             continue
@@ -86,18 +88,30 @@ def build_dev_panel():
         k = len(openings)
         openings.append({"id": f"{DECKS[k % len(DECKS)]}/{seed}", "deck": DECKS[k % len(DECKS)], "seed": seed,
                          "deck_index": k // len(DECKS)})
+    return openings, i
+
+
+def excluded_seeds_entry():
+    """The manifest entry naming the seeds every panel and held-out batch leaves out: the human-pool recordings."""
+    return {"file": HUMAN_SEEDS_FILE, "sha256": hashlib.sha256(data_path(HUMAN_SEEDS_FILE).read_bytes()).hexdigest()}
+
+
+def build_dev_panel():
+    """The development panel v1 manifest (a dict): reserved-bucket seeds from the stream "jimbomind/dev-panel-v1",
+    skipping the human-pool seeds and repeats; accepted seed k goes to deck DECKS[k % 15]."""
+    label = f"jimbomind/{DEV_PANEL}"
+    openings, drawn = draw_openings(lambda i: stream_seed(label, i), DEV_PANEL_PER_DECK, set(human_pool_seeds()))
     return {
         "panel": DEV_PANEL,
         "bucket_version": buckets.BUCKET_VERSION,
         "stake": GOLD,
         "decks": list(DECKS),
         "per_deck": DEV_PANEL_PER_DECK,
-        "generator": {"stream": label, "candidates_drawn": i,
+        "generator": {"stream": label, "candidates_drawn": drawn,
                       "rule": "candidate i = 8 characters of SEED_CHARS from SHA-256(stream/i) by byte rejection; "
                               "kept if in the reserved bucket, not a human-pool seed and not already kept; kept "
                               "seed k goes to decks[k % 15]"},
-        "excluded_seeds": {"file": HUMAN_SEEDS_FILE,
-                           "sha256": hashlib.sha256(data_path(HUMAN_SEEDS_FILE).read_bytes()).hexdigest()},
+        "excluded_seeds": excluded_seeds_entry(),
         "openings": openings,
     }
 

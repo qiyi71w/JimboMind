@@ -1,5 +1,6 @@
 """`jimbomind`: evaluate checkpoints on the development panel, report, compare and replay runs, check that agents see
-only player-visible information, and measure the counting primitives' conversion factor."""
+only player-visible information, measure the counting primitives' conversion factor, and keep held-out batches with
+their commitments, one-chance register and preflight checks."""
 import argparse
 import json
 import sys
@@ -129,6 +130,96 @@ def cmd_measure_conversion(a):
     _write_or_print(json.dumps(res, indent=1) + "\n", a.out)
 
 
+def _print_json(doc):
+    print(json.dumps(doc, indent=1))
+
+
+def _evidence(paths):
+    from .heldout import evidence
+
+    return [evidence(p) for p in paths or ()]
+
+
+def cmd_heldout(a):
+    from . import heldout
+
+    try:
+        return a.heldout_fn(heldout, heldout.Store(a.store) if a.store else None, a)
+    except heldout.Refused as e:
+        raise SystemExit(f"refused: {e}")
+
+
+def _ho_new(h, store, a):
+    runs = {h.EVALUATED: a.dev_run}
+    if a.previous_dev_run:
+        runs[h.PREVIOUS] = a.previous_dev_run
+    if a.pure_model_dev_run:
+        runs[h.PURE_MODEL] = a.pure_model_dev_run
+    rec = h.new_batch(store, a.claim, runs, per_deck=a.per_deck, size_approval=a.size_approval)
+    print(f"batch {rec['batch']} ({rec['panel']}): {rec['per_deck']} openings per deck, claims "
+          f"{', '.join(rec['claims'])}; action limits "
+          + ", ".join(f"{r} {x['action_limit']}" for r, x in sorted(rec["agents"].items())))
+
+
+def _ho_commit(h, store, a):
+    path = h.commit_batch(store, a.batch)
+    print(f"commitment written to {path}; publish it as is, then record the commit with `heldout publish`")
+    sys.stdout.write(path.read_text())
+
+
+def _ho_publish(h, store, a):
+    _print_json(h.record_publication(store, a.batch, a.repo, a.commit, a.path))
+
+
+def _ho_preflight(h, store, a):
+    if a.phase == 1:
+        doc = h.preflight_phase1(store, a.batch, invariance=a.invariance or (), roundtrip=a.roundtrip or (),
+                                 fixtures_report=a.fixtures_report, parity_identity=a.parity_identity,
+                                 manual_confirmation=a.manual_confirmation)
+    else:
+        if not (a.gate and a.venue):
+            raise SystemExit("phase 2 needs --gate and --venue")
+        doc = h.preflight_phase2(store, a.batch, gate=a.gate, venue=a.venue, admission_run=a.admission_run,
+                                 sim_wheel=a.sim_wheel)
+    for i in doc["items"]:
+        print(f"{'ok  ' if i['passed'] else 'FAIL'} {i['item']}: {i['detail']}")
+    print(f"phase {doc['phase']} {'PASSED' if doc['passed'] else 'FAILED: do not go on'}")
+    return 0 if doc["passed"] else 1
+
+
+def _ho_consume(h, store, a):
+    res = h.consume(store, a.batch, _evidence(a.fix_evidence))
+    print(f"batch {a.batch}: {'resume the evaluation' if res['resumed'] else 'consumed; its keys are bound to it'}")
+
+
+def _ho_result(h, store, a):
+    print(h.record_result(store, a.batch, a.claim, a.outcome == "passed", _evidence(a.evidence)))
+
+
+def _ho_void(h, store, a):
+    print("voided: " + ", ".join(h.void(store, a.batch, a.reason, _evidence(a.evidence))))
+
+
+def _ho_reveal(h, store, a):
+    _print_json(h.reveal(store, a.batch, a.run or ()))
+
+
+def _ho_demote(h, store, a):
+    print(f"batch {a.batch} is a development panel: jimbomind eval --panel {h.demote(store, a.batch)} ...")
+
+
+def _ho_status(h, store, a):
+    _print_json(h.status(store, a.batch))
+
+
+def _ho_verify(h, store, a):
+    res = h.verify(json.loads(Path(a.commitment).read_text()), a.salt, Path(a.manifest).read_bytes(), a.run or ())
+    for c in res["checks"]:
+        print(f"{'ok  ' if c['passed'] else 'FAIL'} {c['check']}: {c['detail']}")
+    print("the commitment checks" if res["passed"] else "the commitment does NOT check")
+    return 0 if res["passed"] else 1
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="jimbomind", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -210,6 +301,65 @@ def main(argv=None):
     mc.add_argument("--autocast", default="auto", choices=["auto", "bf16", "none"])
     mc.add_argument("--out")
     mc.set_defaults(fn=cmd_measure_conversion)
+
+    ho = sub.add_parser("heldout", help="held-out batches: generate, commit, check, consume, reveal")
+    ho.set_defaults(fn=cmd_heldout)
+    hs = ho.add_subparsers(dest="heldout_cmd", required=True)
+
+    def ho_cmd(name, fn, help, store=True, batch=True):
+        p = hs.add_parser(name, help=help)
+        p.set_defaults(heldout_fn=fn, store=None)
+        if store:
+            p.add_argument("--store", required=True, help="the private store directory (outside any Git work tree)")
+        if batch:
+            p.add_argument("--batch", type=_positive, required=True)
+        return p
+
+    from .heldout import CLAIMS, PER_DECK, REDUCED_PER_DECK, VENUES, VOID_REASONS
+
+    p = ho_cmd("new", _ho_new, "generate the next batch for the agents of complete development-panel runs",
+               batch=False)
+    p.add_argument("--claim", action="append", required=True, choices=list(CLAIMS))
+    p.add_argument("--dev-run", required=True, help="development-panel run of the evaluated agent")
+    p.add_argument("--previous-dev-run", help="that of the previous agent (better-than-previous)")
+    p.add_argument("--pure-model-dev-run", help="that of the pure model (pure-model-above-best-public)")
+    p.add_argument("--per-deck", type=int, default=PER_DECK, choices=[PER_DECK, REDUCED_PER_DECK])
+    p.add_argument("--size-approval", help=f"the developer's approval of {REDUCED_PER_DECK} per deck")
+    ho_cmd("commit", _ho_commit, "write the batch's commitment, the content to publish")
+    p = ho_cmd("publish", _ho_publish, "record the public commit holding the commitment")
+    p.add_argument("--repo", required=True, help="local clone of the public repository")
+    p.add_argument("--commit", required=True)
+    p.add_argument("--path", required=True, help="the commitment file's path in the repository")
+    p = ho_cmd("preflight", _ho_preflight, "the checks before consuming (phase 1) or before the whole batch (phase 2)")
+    p.add_argument("--phase", type=int, choices=[1, 2], required=True)
+    p.add_argument("--invariance", action="append", help="phase 1: invariance result of each agent of the batch")
+    p.add_argument("--roundtrip", action="append", help="phase 1: decode round-trip result of each agent")
+    p.add_argument("--fixtures-report", help="phase 1: fixtures-report.json of the endgame fixtures run")
+    p.add_argument("--parity-identity", help="phase 1: `jimbomind-parity version` output of the tool in use")
+    p.add_argument("--manual-confirmation", help="phase 1: record of the manual fixture playthrough")
+    p.add_argument("--gate", help="phase 2: result of the paired vanilla gate")
+    p.add_argument("--venue", choices=VENUES, help="phase 2: where the main score is measured")
+    p.add_argument("--admission-run", help="phase 2, simulator venue: admission parity run of the simulator version")
+    p.add_argument("--sim-wheel", help="phase 2, simulator venue: the wheel the batch runs on")
+    p = ho_cmd("consume", _ho_consume, "the first real use of the batch (or resuming it): binds its one-chance keys")
+    p.add_argument("--fix-evidence", action="append", help="evidence of the fix, to retest a voided evaluation")
+    p = ho_cmd("result", _ho_result, "record the valid result of one claim")
+    p.add_argument("--claim", required=True, choices=list(CLAIMS))
+    p.add_argument("--outcome", required=True, choices=["passed", "not-passed"])
+    p.add_argument("--evidence", action="append", required=True)
+    p = ho_cmd("void", _ho_void, "void the batch's evaluation")
+    p.add_argument("--reason", required=True, choices=VOID_REASONS)
+    p.add_argument("--evidence", action="append", required=True)
+    p = ho_cmd("reveal", _ho_reveal, "check the commitment and write the reveal (the salt)")
+    p.add_argument("--run", action="append", help="simulator run directory on the batch, checked against it")
+    ho_cmd("demote", _ho_demote, "make a revealed batch a development panel")
+    p = ho_cmd("status", _ho_status, "batches and the one-chance register", batch=False)
+    p.add_argument("--batch", type=_positive, help="one batch, with its private manifest and evaluation salt")
+    p = ho_cmd("verify", _ho_verify, "check a revealed batch against its commitment", store=False, batch=False)
+    p.add_argument("--commitment", required=True)
+    p.add_argument("--salt", required=True, help="the revealed salt (hex)")
+    p.add_argument("--manifest", required=True, help="the revealed openings manifest")
+    p.add_argument("--run", action="append", help="simulator run directory on the batch")
 
     a = ap.parse_args(argv)
     sys.exit(a.fn(a) or 0)
