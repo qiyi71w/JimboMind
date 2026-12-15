@@ -514,22 +514,25 @@ def _client_mods(client) -> dict:
 
 def _check_same_run(run, rep, cr):
     """The client report is of this fixtures run: it replayed the same fixture files, and it was written after the
-    fixtures report and after every game's trails, each client trail after its vanilla trail. A rerun of the fixtures
-    into the run rewrites the report and the vanilla trails, so the client replay must be redone after it."""
+    fixtures report and after every game's client trail, each client trail after its vanilla trail. A rerun of the
+    fixtures into the run rewrites the vanilla trails and then the report, while the client replay skips games whose
+    client trail is complete, so the earlier replay is refused; a rerun goes into a new run directory."""
+    again = "rerun the fixtures into a new run directory and replay that run on the client"
     _need(sorted(f["sha256"] for f in rep["fixtures"])
           == sorted(g["client_fixture"]["vanilla_file_sha256"] for g in cr["per_game"]),
           "the client report replayed other fixture files than the fixtures report ran")
     written = (run / "client-report.json").stat().st_mtime
     _need(written >= (run / "fixtures-report.json").stat().st_mtime,
-          "the client report is older than the fixtures report: replay the fixtures on the client again")
-    games = sorted(p for p in (run / "games").iterdir() if p.is_dir())
+          f"the client report is older than the fixtures report: {again}")
+    # A game is a directory with its history, as the replay and the client report count them.
+    games = sorted(p for p in (run / "games").iterdir() if (p / "history.txt").is_file())
     _need(len(games) == 4, f"the run holds {len(games)} games, not the 4 fixtures")
     for g in games:
         vanilla, client = g / "vanilla.jsonl.gz", g / "client.jsonl.gz"
         _need(vanilla.is_file() and client.is_file(), f"{g.name}: no vanilla or no client trail")
         _need(vanilla.stat().st_mtime <= client.stat().st_mtime <= written,
-              f"{g.name}: the client trail predates its vanilla trail, or the client report predates the trail: "
-              "replay the fixtures on the client again")
+              f"{g.name}: the client trail predates its vanilla trail, or the client report predates the client "
+              f"trail: {again}")
 
 
 def _check_fixtures(fixtures_run, parity_identity, manual_confirmation):

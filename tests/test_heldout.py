@@ -22,22 +22,23 @@ FIXTURES = ("lose", "win", "mr_bones", "endless_loss")
 
 
 def fixtures_run(path, report=None, client=None):
-    """A passed endgame fixtures run replayed afterwards on the modded client, written in that order: the fixtures
-    report, then each game's vanilla trail, then its client trail, then the client report. `report` and `client`
-    change the two reports."""
+    """A passed endgame fixtures run replayed afterwards on the modded client, written in the producers' order: each
+    game's history and vanilla trail, the fixtures report, each game's client trail, the client report. `report` and
+    `client` change the two reports."""
     path.mkdir(parents=True)
     sha = {f: hashlib.sha256(f.encode()).hexdigest() for f in FIXTURES}
+    for f in FIXTURES:
+        (path / "games" / f).mkdir(parents=True)
+        (path / "games" / f / "history.txt").write_text(f"load {f}.jkr\n")
+        for side in ("vanilla", "client"):
+            (path / "games" / f / f"{side}.jsonl.gz").write_bytes(gzip.compress(b"{}\n"))
     (path / "fixtures-report.json").write_text(json.dumps({
         "version": "endgame-fixtures-v1", "passed": True, "tool": TOOL,
         "fixtures": [{"file": f"{f}.jkr", "sha256": sha[f]} for f in FIXTURES], **(report or {})}))
-    for f in FIXTURES:
-        for side in ("vanilla", "client"):
-            (path / "games" / f).mkdir(parents=True, exist_ok=True)
-            (path / "games" / f / f"{side}.jsonl.gz").write_bytes(gzip.compress(b"{}\n"))
     (path / "client-report.json").write_text(json.dumps({
         **CLIENT_REPORT, "per_game": [{"id": f, "client_fixture": {"vanilla_file_sha256": sha[f]}} for f in FIXTURES],
         **(client or {})}))
-    order = ["fixtures-report.json", *(f"games/{f}/vanilla.jsonl.gz" for f in FIXTURES),
+    order = [*(f"games/{f}/vanilla.jsonl.gz" for f in FIXTURES), "fixtures-report.json",
              *(f"games/{f}/client.jsonl.gz" for f in FIXTURES), "client-report.json"]
     for t, name in enumerate(order):
         os.utime(path / name, (1_000_000 + t, 1_000_000 + t))
@@ -532,8 +533,8 @@ def test_fixture_evidence_must_match_the_judge_and_the_mod_pins(env, monkeypatch
 
 
 def test_fixture_evidence_must_be_one_run_replayed_on_the_client_after_it(env):
-    """A fixtures rerun (another parity tool build) rewrites the report and the vanilla trails in the run; the client
-    replay of the earlier run does not carry over to it."""
+    """A fixtures rerun into the run (another parity tool build) rewrites the vanilla trails and the report, and the
+    client replay skips the games it already completed: the earlier replay does not carry over to the rerun."""
     n = env.new()
     env.publish(n)
 
@@ -541,6 +542,9 @@ def test_fixture_evidence_must_be_one_run_replayed_on_the_client_after_it(env):
         doc = heldout.preflight_phase1(env.store, n, **env.phase1_inputs(n, fixtures_run=run))
         return [i["item"] for i in doc["items"] if not i["passed"]]
 
+    with_notes = fixtures_run(env.tmp / "with-notes")
+    (with_notes / "games" / "notes").mkdir()
+    assert failed(with_notes) == []
     rerun = fixtures_run(env.tmp / "rerun")
     os.utime(rerun / "fixtures-report.json", (2_000_000, 2_000_000))
     assert failed(rerun) == ["endgame_fixtures"]
