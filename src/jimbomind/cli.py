@@ -71,11 +71,12 @@ def cmd_vanilla(a):
     p = panel.load_panel(a.panel)
     openings = _openings(a, p)
     settings = EvalSettings(action_limit=a.action_limit, reorder_mask=a.reorder_mask)
+    agent_cmd = _agent_command(a, settings)
     inject = {k: v for k, v in (("wrong_action", a.inject_wrong_action), ("wrong_state", a.inject_wrong_state))
               if v is not None}
     envs = vanilla.VanillaEnvs(vanilla.BridgeConfig(Path(a.bridge), a.lua51, a.scripts, inject))
     try:
-        harness.evaluate(a.out, p, openings, harness.agent_command(a.checkpoint, a.device, a.autocast), settings,
+        harness.evaluate(a.out, p, openings, agent_cmd, settings,
                          vanilla.run_version(envs.identity()), per_deck=a.per_deck, salt=a.salt, batch=a.workers,
                          env_factory=envs, per_decision=True, binding_extra={"inject": inject} if inject else None)
     finally:
@@ -378,6 +379,7 @@ def main(argv=None):
     v.add_argument("--salt", help="evaluation salt (hex); default: a random one, kept in run.json")
     v.add_argument("--action-limit", type=int, default=3000)
     v.add_argument("--reorder-mask", action="store_true", help="AnteZero's mask of joker reorders that do nothing")
+    v.add_argument("--inference", help=inference_help)
     v.add_argument("--inject-wrong-action", type=int, metavar="K",
                    help="test the checks: at decision K of every game vanilla performs another legal action")
     v.add_argument("--inject-wrong-state", type=int, metavar="K",

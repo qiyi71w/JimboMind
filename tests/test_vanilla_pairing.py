@@ -2,10 +2,13 @@
 the vanilla bridge: it plays the simulator's game and reports to the harness as the bridge does (input digests, rule
 deviations, an interface deviation raised as `harness.Unfinished`). Faults are planted per opening, so the pairing's
 classes, its unfinished-comparison list and the gate decision can be checked against what was planted."""
+import json
+
 import pytest
 
 from conftest import agent_cmd, make_panel
 from jimbomind import harness, pairing, records
+from jimbomind.agent import PURE_MODEL
 from jimbomind.report import build_report
 from jimbomind.simenv import EvalSettings, SimEnv
 from jimbomind.vanilla import input_digest
@@ -154,6 +157,60 @@ def test_pairing_refuses_runs_that_do_not_pair(tmp_path):
         pairing.pair(sim, van)
     with pytest.raises(ValueError, match="not a vanilla run"):
         pairing.pair(sim, sim)
+
+
+def test_an_agent_that_draws_random_numbers_pairs_only_with_a_run_of_the_same_salt(tmp_path):
+    p = make_panel(["AAAAAAAA"])
+    sim, van = tmp_path / "sim", tmp_path / "van"
+    run(sim, p, SIM_VERSION, SimEnv)
+    run(van, p, VANILLA_VERSION, mirror({}))
+    sim_run, van_run = pairing._run(sim), pairing._run(van)
+    aided = {**sim_run["agent"], "inference": {"policy": "pure_model_plus_aids"}}
+    pure = {**sim_run["agent"], "inference": {"policy": PURE_MODEL}}
+    other_salt = {**van_run, "salt": "22" * 16}
+    # An aided agent's per-game seeds come from the salt and the opening: only the same salt pairs.
+    pairing.check_runs({**sim_run, "agent": aided}, {**van_run, "agent": aided})
+    with pytest.raises(ValueError, match="same salt"):
+        pairing.check_runs({**sim_run, "agent": aided}, {**other_salt, "agent": aided})
+    # The pure model draws no random numbers: any salts pair.
+    pairing.check_runs({**sim_run, "agent": pure}, {**other_salt, "agent": pure})
+
+
+def test_vanilla_launches_the_agent_eval_launches_for_the_same_inference_config(tmp_path, monkeypatch):
+    from jimbomind import cli, vanilla, versions
+
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps({"budget": 16, "aids": ["joker_order"]}))
+    launched = []
+
+    class Launched(Exception):
+        pass
+
+    def evaluate(run_dir, panel, openings, cmd, *args, **kwargs):
+        launched.append(cmd)
+        raise Launched
+
+    class Bridges:
+        def __init__(self, config):
+            pass
+
+        def identity(self):
+            return {}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(harness, "evaluate", evaluate)
+    monkeypatch.setattr(versions, "simulator_version", lambda wheel: SIM_VERSION)
+    monkeypatch.setattr(vanilla, "VanillaEnvs", Bridges)
+    monkeypatch.setattr(vanilla, "run_version", lambda identity: VANILLA_VERSION)
+    common = ["--checkpoint", "c.pt", "--per-deck", "1", "--inference", str(cfg)]
+    for argv in (["eval", "--sim-wheel", "w.whl", "--out", str(tmp_path / "sim")],
+                 ["vanilla", "--bridge", "b.exe", "--lua51", "l", "--scripts", "s", "--out", str(tmp_path / "van")]):
+        with pytest.raises(Launched):
+            cli.main([*argv, *common])
+    sim_cmd, van_cmd = launched
+    assert van_cmd == sim_cmd and "--inference" in van_cmd
 
 
 def test_first_divergence_on_known_trajectories():

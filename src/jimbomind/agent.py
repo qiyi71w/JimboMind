@@ -25,6 +25,9 @@ import numpy as np
 
 from . import budget, inference, protocol, search, skeleton, visible
 
+# The C4 inference policy of the pure model, the one agent that draws no random numbers.
+PURE_MODEL = "pure_model_greedy"
+
 
 def weights_sha256(state_dict) -> str:
     """SHA-256 over the network's tensors: name, dtype, shape and bytes of each, in name order."""
@@ -77,7 +80,7 @@ class GreedyPolicy:
                 "kind": "antezero-4475dad-greedy",
                 "weights_sha256": weights_sha256(self.model.state_dict()),
                 "model_config": {k: list(v) if isinstance(v, tuple) else v for k, v in mc.items()},
-                "inference": {"policy": "pure_model_greedy", "autocast": autocast,
+                "inference": {"policy": PURE_MODEL, "autocast": autocast,
                               "tf32": self.dev.type == "cuda", "aids": []},
                 "budget": 0,
                 "conversion_factor": budget.CONVERSION,

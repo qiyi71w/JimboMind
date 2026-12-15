@@ -33,6 +33,7 @@ from pathlib import Path
 import numpy as np
 
 from . import gate, records, visible
+from .agent import PURE_MODEL
 from .harness import PER_DECISION, RUN_FILE
 from .invariance import CATEGORIES
 from .simenv import EvalSettings, SimEnv
@@ -56,6 +57,10 @@ def check_runs(sim_run: dict, van_run: dict):
         problems.append("the runs read and encode states with different simulator commits")
     if sim_run["agent"] != van_run["agent"]:
         problems.append("the runs have different agents (C4 identity)")
+    elif sim_run["agent"].get("inference", {}).get("policy") != PURE_MODEL and sim_run["salt"] != van_run["salt"]:
+        # An agent other than the pure model draws random numbers seeded from the salt and the opening.
+        problems.append("the agent draws random numbers seeded from the evaluation salt: the runs must have the "
+                        "same salt (--salt)")
     if sim_run.get("agent_calls") != PER_DECISION or van_run.get("agent_calls") != PER_DECISION:
         problems.append("both runs must give the agent one decision per message (--per-decision)")
     for k in ("eval_settings", "action_layer", "visible_state", "judge", "panel"):

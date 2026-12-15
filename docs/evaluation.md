@@ -173,13 +173,13 @@
 
 ## 原版评测与逐局配对
 
-`jimbomind vanilla` 让冻结的智能体在无界面原版上打开发面板的开局。原版由 Windows 上的 `jimbomind-parity bridge` 运行（[原版对拍](parity.md#原版评测桥)），评测框架和智能体进程照常在本机（WSL）运行，记录、判定器、预算、续跑和故障处理都与模拟器评测相同；每个并行对局有自己的桥（`--workers`，默认 8）。
+`jimbomind vanilla` 让冻结的智能体（纯模型，或带 `--inference` 的辅助智能体，启动命令与 `eval` 相同）在无界面原版上打开发面板的开局。原版由 Windows 上的 `jimbomind-parity bridge` 运行（[原版对拍](parity.md#原版评测桥)），评测框架和智能体进程照常在本机（WSL）运行，记录、判定器、预算、续跑和故障处理都与模拟器评测相同；每个并行对局有自己的桥（`--workers`，默认 8）。
 
 数据通路：原版局面导出 → 模拟器读回（`load_state`）→ 读回局面上新建的封装层写出观测、选牌观测与合法动作，评测框架用模拟器侧投影（`jimbomind.visible`）把读回局面投影成可见局面，其中游戏允许的操作取自原版的合法动作 → 经同一协议交给智能体。智能体收到的仍只有这三项，游戏文件、桥和原版局面都留在评测框架一侧。
 
 配对要求两侧对智能体逐决策调用（每条消息一个决策，`--per-decision`；`vanilla` 总是如此），这样网络在输入相同的地方给出相同的选择。原版运行的版本字段记下游戏文件的哈希、桥的构建标识和读回所用的模拟器提交；它必须与模拟器运行的分叉提交相同。每局记录另有 `vanilla`：原版引擎的单局耗时（开局与执行命令，不含推理和读回）、读取合法动作与桥的耗时、执行的命令数、帧偏移计数、各类决策点数、规则偏差、结束对局的接口偏差，以及每个决策点智能体输入的摘要（可见局面与五个数组的 SHA-256，取前 16 位十六进制）。重放用尽、以环境故障结束的局，`vanilla` 是最后一次失败尝试的。报告单列接口偏差的局。
 
-`jimbomind pair SIM_RUN VANILLA_RUN` 逐开局配对同一冻结智能体在同一批开局上的模拟器运行（`eval --per-decision --openings`）与原版运行。两次运行的智能体标识、评测设置、动作层、可见局面版本、判定器、面板和分叉提交必须相同。对每个开局：
+`jimbomind pair SIM_RUN VANILLA_RUN` 逐开局配对同一冻结智能体在同一批开局上的模拟器运行（`eval --per-decision --openings`）与原版运行。两次运行的智能体标识、评测设置、动作层、可见局面版本、判定器、面板和分叉提交必须相同。纯模型以外的智能体每局的随机数种子由评测盐和开局序号派生，所以这时两次运行还要用同一个评测盐（`--salt`）；纯模型不抽随机数，盐可以不同。对每个开局：
 
 - 两侧判定器各自的胜负，以及是否翻转；
 - 第一个分歧点：智能体输入不同（模拟器一侧的摘要按记录重放算出）、输入相同而动作不同，或一侧先结束；
@@ -209,7 +209,7 @@ jimbomind eval --checkpoint CKPT --sim-wheel WHEEL --out RUN [--per-deck N | --o
   [--disable-softlocks] [--reorder-mask] [--per-decision] [--inference CONFIG]
 jimbomind vanilla --checkpoint CKPT --bridge EXE --lua51 DLL --scripts DIR --out RUN [--per-deck N | --openings IDS.json] \
   [--workers 8] [--device auto|cpu|cuda] [--autocast auto|bf16|none] [--salt HEX] [--action-limit 3000] \
-  [--reorder-mask] [--inject-wrong-action K] [--inject-wrong-state K]
+  [--reorder-mask] [--inference CONFIG] [--inject-wrong-action K] [--inject-wrong-state K]
 jimbomind pair SIM_RUN VANILLA_RUN [--out FILE] [--json]
 jimbomind report RUN [--json]
 jimbomind paired RUN_A RUN_B [--json]
