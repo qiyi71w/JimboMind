@@ -7,12 +7,20 @@ training environment installed:
 The specification (JSON) names the run, AnteZero's config file (relative to --agent-dir, as the trainer expects) and
 key=value overrides, the target update, and the schedule (`runfiles.Schedule`): a checkpoint every
 `checkpoint_minutes` of wall time, at every `milestone_every` updates, at the declared updates and at the target; the
-development-panel evaluation (`jimbomind eval`, pure-model greedy) after the checkpoint of every `eval.every` updates
-and of the target, and with `eval.softlocks_on_at_end` once more at the target with `disable_softlocks` on. The run
-lives in <runs>/<run>; rerunning the same command resumes it from ckpt.pt (model, optimizer, the learning-rate and KL
-controller state, counters, the envs' next game seed, curriculum and completion tables), and AnteZero's logger drops
-log.csv rows past the checkpoint. A pending evaluation of a saved checkpoint runs first on a resume, playing only the
-openings without a record.
+development-panel evaluation (`jimbomind eval`, pure-model greedy, with the run's own action layer: AnteZero's
+`reorder_mask` as the config sets it) after the checkpoint of every `eval.every` updates and of the target, at the
+target with `average` also of the equal-weight average of those updates' kept checkpoints, and with
+`eval.softlocks_on_at_end` once more at the target with `disable_softlocks` on. The run lives in <runs>/<run>;
+rerunning the same command resumes it from ckpt.pt (model, optimizer, the learning-rate and KL controller state,
+counters, the envs' next game seed, curriculum and completion tables), and AnteZero's logger drops log.csv rows past
+the checkpoint. A pending evaluation of a saved checkpoint runs first on a resume, playing only the openings without
+a record.
+
+A run with a `source` ({"run", "update", "sha256"}: another run's checkpoint) starts from that checkpoint, which must
+be in place as the run directory's ckpt.pt before the first start: the driver checks its SHA-256 and update, records
+it as the run's first checkpoint (kind `source`, not evaluated again) and resumes from it like from its own. With the
+KL controller off (`target_kl=0`) the learning rate carries no controller factor: a factor resumed from a checkpoint
+the controller had moved is set back to 1 (`segments.jsonl` records the old one).
 
 A STOP file in the run directory, or SIGTERM, ends the run after the current update with a checkpoint (exit 143); an
 evaluation under way is stopped too (the next start finishes it). The target reached exits 0. The trainer's own greedy
@@ -74,36 +82,75 @@ def evaluated(run_dir: Path) -> set:
 
 def pending_evals(run_dir: Path, sched: rf.Schedule, update: int) -> list:
     """The (update, variant) evaluations of the saved checkpoints up to `update` that are due and not done yet, in
-    the order they run."""
+    the order they run. A source checkpoint is its own run's to evaluate."""
     done = evaluated(run_dir)
-    return [(u, v) for u in rf.latest_by_update(rf.read_jsonl(run_dir / rf.CHECKPOINTS)) if u <= update
+    return [(u, v) for u, e in rf.latest_by_update(rf.read_jsonl(run_dir / rf.CHECKPOINTS)).items()
+            if u <= update and rf.SOURCE not in e.get("kinds", ())
             for v in sched.evals_due(u) if (u, v) not in done]
 
 
-def eval_command(run_dir: Path, spec: dict, update: int, wheel: Path, variant: str | None = None) -> list:
+def eval_command(run_dir: Path, spec: dict, update: int, wheel: Path, variant: str | None = None,
+                 reorder_mask: bool = False) -> list:
     ev = spec.get("eval") or {}
-    cmd = [sys.executable, "-m", "jimbomind.cli", "eval", "--checkpoint", str(run_dir / rf.kept_name(update)),
+    weights = rf.average_name(update) if variant == rf.AVERAGE else rf.kept_name(update)
+    cmd = [sys.executable, "-m", "jimbomind.cli", "eval", "--checkpoint", str(run_dir / weights),
            "--sim-wheel", str(wheel), "--out", str(run_dir / rf.eval_name(update, variant)),
            "--batch", str(int(ev.get("batch", 256)))]
     if ev.get("per_deck"):
         cmd += ["--per-deck", str(int(ev["per_deck"]))]
+    if reorder_mask:
+        cmd.append("--reorder-mask")
     if variant == rf.SOFTLOCKS_ON:
         cmd.append("--disable-softlocks")
-    elif variant is not None:
+    elif variant not in (None, rf.AVERAGE):
         raise ValueError(f"unknown evaluation variant {variant!r}")
     return cmd
 
 
+def average_checkpoints(run_dir: Path, updates, target: int) -> dict:
+    """Writes averages/u<target>.pt: the equal-weight average of the networks of the kept checkpoints of `updates`
+    (summed in float64, stored in each tensor's own dtype), in the trainer's model-file format, through a rename. It is
+    computed afresh each time, from kept copies that match their recorded SHA-256. Returns its file and SHA-256 and
+    the checkpoints it averages."""
+    import torch
+
+    out = run_dir / rf.average_name(target)
+    entries = rf.latest_by_update(rf.read_jsonl(run_dir / rf.CHECKPOINTS))
+    sources = [{"update": u, "file": rf.kept_name(u), "sha256": entries[u]["sha256"]} for u in updates]
+    for s in sources:
+        if rf.sha256_file(run_dir / s["file"]) != s["sha256"]:
+            raise SystemExit(f"{s['file']}: SHA-256 differs from its checkpoint record; cannot average it")
+    cks = [torch.load(run_dir / s["file"], map_location="cpu", weights_only=False) for s in sources]
+    first = cks[0]
+    for s, ck in zip(sources, cks):
+        if ck["config"] != first["config"] or ck["model"].keys() != first["model"].keys():
+            raise SystemExit(f"{s['file']}: another network than {sources[0]['file']}; cannot average them")
+    avg = {}
+    for k, t in first["model"].items():
+        if t.is_floating_point():
+            avg[k] = (sum(ck["model"][k].double() for ck in cks) / len(cks)).to(t.dtype)
+        elif all(torch.equal(ck["model"][k], t) for ck in cks):
+            avg[k] = t.clone()
+        else:
+            raise SystemExit(f"{k}: a non-float tensor that differs between the checkpoints")
+    out.parent.mkdir(exist_ok=True)
+    tmp = out.with_name(f".{out.name}.tmp")
+    torch.save({"model": avg, "config": first["config"]}, tmp)
+    os.replace(tmp, out)
+    return {"file": rf.average_name(target), "sha256": rf.sha256_file(out), "of": sources}
+
+
 def run_eval(run_dir: Path, spec: dict, update: int, wheel: Path, variant: str | None = None, log=print,
-             should_stop=lambda: False):
-    """Plays the development panel (or its per-deck prefix) with the kept checkpoint of `update`: `jimbomind eval`
-    in a subprocess, which resumes a directory left unfinished. Packs the records and appends the reading to
-    evals.jsonl. None when `should_stop` turns true first: the evaluation is stopped, to be resumed later."""
+             should_stop=lambda: False, reorder_mask: bool = False, weights: dict | None = None):
+    """Plays the development panel (or its per-deck prefix) with the kept checkpoint of `update` (or, for the
+    `AVERAGE` variant, the averaged network `weights` describes): `jimbomind eval` in a subprocess, which resumes a
+    directory left unfinished. Packs the records and appends the reading to evals.jsonl. None when `should_stop`
+    turns true first: the evaluation is stopped, to be resumed later."""
     name = rf.eval_name(update, variant)
     out = run_dir / name
     log(f"development-panel evaluation of update {update}{f' ({variant})' if variant else ''}: {out}", flush=True)
     t0 = time.time()
-    proc = subprocess.Popen(eval_command(run_dir, spec, update, wheel, variant), start_new_session=True)
+    proc = subprocess.Popen(eval_command(run_dir, spec, update, wheel, variant, reorder_mask), start_new_session=True)
     while proc.poll() is None:
         if should_stop():
             log(f"stopping the evaluation of update {update}", flush=True)
@@ -123,8 +170,11 @@ def run_eval(run_dir: Path, spec: dict, update: int, wheel: Path, variant: str |
             "seconds": round(t1 - t0, 3), "games": rep["records"], "complete": rep["complete"],
             "all_deck_win_rate": rep["all_deck_win_rate"], "mean_actions": rep["mean_actions"],
             "max_actions": rep["max_actions"], "action_limit_exceeded": rep["action_limit_exceeded"],
-            "disable_softlocks": rep["eval_settings"]["disable_softlocks"], "gpu": rep["gpu"],
-            "records": RECORDS_PACKED, "records_sha256": pack_records(out)}
+            "disable_softlocks": rep["eval_settings"]["disable_softlocks"],
+            "reorder_mask": rep["action_layer"]["reorder_mask"], "reorder_mask_check": rep.get("reorder_mask_check"),
+            "gpu": rep["gpu"], "records": RECORDS_PACKED, "records_sha256": pack_records(out)}
+    if weights is not None:
+        line["weights"] = weights
     rf.append_jsonl(run_dir / rf.EVALS, line)
     (out / RECORDS_RAW).unlink()
     return line
@@ -191,7 +241,24 @@ def main(argv=None):
     env = make_vec_env(cfg)
     net = models.build(cfg, env.groups, dev)
     algo = algorithms.make(cfg, net, dev)
+    source = spec.get("source")
+    base = int(source["update"]) if source else 0   # the update the run's first segment starts from
+    from_source = bool(source) and not rf.read_jsonl(run_dir / rf.CHECKPOINTS)
+    if from_source:
+        ck = run_dir / "ckpt.pt"
+        if not ck.exists():
+            raise SystemExit(f"{run_dir}: put the source checkpoint ({source['run']}, update {source['update']}) "
+                             f"in place as ckpt.pt first")
+        if rf.sha256_file(ck) != source["sha256"]:
+            raise SystemExit(f"{ck}: not the source checkpoint (SHA-256 differs from {source['sha256']})")
     state, saved = run.resume(net, algo, env, dev)
+    if from_source and state.update != base:
+        raise SystemExit(f"the source checkpoint holds update {state.update}, not {base}")
+    kl_reset = None
+    st = algo.state_dict()
+    if cfg.target_kl == 0 and "kl_ctl" in st and st["kl_ctl"]["m"] != 1.0:
+        kl_reset = st["kl_ctl"]["m"]   # the controller is off: the lr is the schedule's, without its factor
+        algo.load_state_dict({**st, "kl_ctl": {**st["kl_ctl"], "m": 1.0}})
     start_seed = int(env.next_seed)   # the game-seed cursor resumed from (the first games below advance it)
     run.save_config()
     params = sum(p.numel() for p in net.model.parameters())
@@ -206,14 +273,22 @@ def main(argv=None):
         rf.append_jsonl(run_dir / rf.CHECKPOINTS, {
             "update": state.update, "steps": state.steps, "games": state.games, "next_seed": int(env.next_seed),
             "file": rf.kept_name(state.update), "sha256": rf.sha256_file(kept), "bytes": kept.stat().st_size,
-            "kinds": kinds, "log_rows": state.update, "log_bytes": log_csv.stat().st_size if log_csv.exists() else 0,
+            "kinds": kinds, "log_rows": state.update - base,
+            "log_bytes": log_csv.stat().st_size if log_csv.exists() else 0,
             "time": time.time(), "segment": segment, "gpu_memory": _gpu_memory(torch)})
 
-    if saved is not None:
+    if from_source:
+        record_checkpoint([rf.SOURCE])
+    elif saved is not None:
         # The checkpoint resumed from must be on record; a copy pulled between its save and its line gets one here.
         known = {(int(c["update"]), int(c["next_seed"])) for c in rf.read_jsonl(run_dir / rf.CHECKPOINTS)}
         if (state.update, int(env.next_seed)) not in known:
             record_checkpoint([])
+
+    def evaluate(u, variant):
+        weights = average_checkpoints(run_dir, sched.average, u) if variant == rf.AVERAGE else None
+        return run_eval(run_dir, spec, u, wheel, variant, should_stop=run.should_stop,
+                        reorder_mask=bool(cfg.reorder_mask), weights=weights)
 
     plan = Curriculum(cfg, env, state.update, saved)
     plan.start()
@@ -230,13 +305,14 @@ def main(argv=None):
     rf.append_jsonl(run_dir / rf.SEGMENTS, {
         "event": "start", "segment": segment, "time": time.time(), "update": state.update, "steps": state.steps,
         "next_seed": start_seed, "log_rows": rows, "gpu": device, "torch": torch.__version__,
-        "cuda": torch.version.cuda, "params": params, "simulator": version})
+        "cuda": torch.version.cuda, "params": params, "simulator": version, "kl_factor_reset": kl_reset})
     print(f"{cfg.name}: segment {segment} from update {state.update} ({params / 1e6:.2f}M params on {device}), "
-          f"target {sched.target_updates}", flush=True)
+          f"target {sched.target_updates}" + (f"; KL factor {kl_reset} set back to 1" if kl_reset else ""),
+          flush=True)
 
     reason = "target"
     for u, v in pending_evals(run_dir, sched, state.update):
-        line = run_eval(run_dir, spec, u, wheel, v, should_stop=run.should_stop)
+        line = evaluate(u, v)
         if line is None:
             reason = "stopped"
             break
@@ -269,7 +345,7 @@ def main(argv=None):
             reason = "stopped"
             break
         for variant in sched.evals_due(state.update):
-            line = run_eval(run_dir, spec, state.update, wheel, variant, should_stop=run.should_stop)
+            line = evaluate(state.update, variant)
             if line is None:
                 reason = "stopped"
                 break

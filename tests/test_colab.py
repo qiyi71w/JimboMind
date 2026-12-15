@@ -156,8 +156,7 @@ class Ctl(C.Controller):
         return {"python": "3.12", "torch": "fake", "cuda_available": "True"}
 
     def command(self, task, envdir):
-        spec = {**task["train"], "run": task["run"]}
-        self.conn.run(f"cat > {C.ROOT}/task/spec.json", input=json.dumps(spec))
+        self.conn.run(f"cat > {C.ROOT}/task/spec.json", input=json.dumps(self.train_spec(task)))
         return [sys.executable, str(FAKE_TRAINER), "--spec", f"{C.ROOT}/task/spec.json", "--runs", f"{C.ROOT}/runs"]
 
 
@@ -464,10 +463,101 @@ def test_the_cap_margin_counts_every_open_session_of_the_pool(tmp_path):
     assert ctl.run() == 1 and colab.assigned == []
 
 
-def test_a_training_cannot_name_a_source_checkpoint_yet(tmp_path):
+def test_a_training_from_another_runs_checkpoint_starts_there_and_carries_its_lineage(tmp_path):
     ctl, _, _ = make(tmp_path)
-    with pytest.raises(C.ControlError, match="source"):
-        ctl.submit(train_task(source={"run": "older", "checkpoint": "ckpts/ckpt_u08000.pt"}))
+    ctl.submit(train_task(name="base", run="base", measurement=False, train={"target_updates": 8,
+                                                                             "declared_updates": []}))
+    ctl.submit(train_task(name="cont", run="cont", measurement=False, source={"run": "base", "update": 8},
+                          train={"target_updates": 11, "declared_updates": [10]}))
+    assert ctl.run() == 0
+    base = rf.latest_by_update(rf.read_jsonl(ctl.cfg.home / "runs/base/mirror" / rf.CHECKPOINTS))[8]
+    m = ctl.cfg.home / "runs/cont/mirror"
+    first = rf.read_jsonl(m / rf.CHECKPOINTS)[0]
+    assert (first["update"], first["kinds"], first["sha256"]) == (8, [rf.SOURCE], base["sha256"])
+    assert [int(r["update"]) for r in rf.log_rows((m / rf.LOG).read_text())] == [9, 10, 11]
+    res = json.loads((ctl.cfg.home / "runs/cont/results.json").read_text())
+    assert res["outcome"] == "done" and res["continuity"] == {"ok": True, "updates": 11, "problems": []}
+    lin, src = res["lineage"], L.lineage(ctl.ledger.read(), "base", time.time(), {})
+    assert lin["source"] == {"run": "base", "update": 8, "sha256": base["sha256"]}
+    assert lin["steps"] == 3 * 100 and lin["lineage_cu"] == pytest.approx(src["lineage_cu"] + lin["cu"], abs=1e-3)
+
+
+def test_a_source_must_name_another_run_and_an_update(tmp_path):
+    ctl, _, _ = make(tmp_path)
+    for bad in ({"run": "older"}, {"run": "r", "update": 8}, {"checkpoint": "ckpts/ckpt_u08000.pt"}):
+        with pytest.raises(C.ControlError, match="source"):
+            ctl.submit(train_task(source=bad))
+
+
+def test_a_source_checkpoint_not_on_the_server_halts_before_a_runtime_is_grabbed(tmp_path):
+    ctl, colab, _ = make(tmp_path)
+    ctl.submit(train_task(source={"run": "older", "update": 8}))
+    assert ctl.run() == 1
+    assert colab.assigned == [] and "no checkpoint of update 8 of run older" in ctl.state["halted"]
+
+
+def test_a_source_entry_naming_another_file_or_a_changed_mirror_copy_is_refused_before_sending(tmp_path):
+    ctl, _, _ = make(tmp_path)
+    mirror = ctl.cfg.home / "runs/base/mirror"
+    (mirror / "ckpts").mkdir(parents=True)
+    private = tmp_path / "server-private"
+    private.write_bytes(b"must stay on the server")
+    rf.append_jsonl(mirror / rf.CHECKPOINTS, {"update": 8, "next_seed": 1, "file": str(private),
+                                             "sha256": rf.sha256_file(private)})
+    task = train_task(source={"run": "base", "update": 8})
+    with pytest.raises(C.ControlError, match="update 8 of run base"):
+        ctl.source_checkpoint(task)
+    kept = mirror / rf.kept_name(8)
+    kept.write_bytes(b"a checkpoint")
+    rf.append_jsonl(mirror / rf.CHECKPOINTS, {"update": 8, "next_seed": 1, "file": rf.kept_name(8),
+                                             "sha256": "0" * 64})
+    with pytest.raises(C.ControlError, match="SHA-256"):
+        ctl.source_checkpoint(task)
+
+
+def test_the_average_is_computed_from_its_checked_inputs_never_taken_from_an_existing_file(tmp_path):
+    torch = pytest.importorskip("torch")
+    from jimbomind import train
+    for update, value in ((1, 1.0), (2, 3.0)):
+        path = tmp_path / rf.kept_name(update)
+        path.parent.mkdir(exist_ok=True)
+        torch.save({"config": {}, "model": {"w": torch.tensor([value])}}, path)
+        rf.append_jsonl(tmp_path / rf.CHECKPOINTS, {"update": update, "sha256": rf.sha256_file(path)})
+    out = tmp_path / rf.average_name(2)
+    out.parent.mkdir()
+    torch.save({"config": {}, "model": {"w": torch.tensor([99.0])}}, out)
+    w = train.average_checkpoints(tmp_path, [1, 2], 2)
+    assert torch.load(out, weights_only=True)["model"]["w"].item() == 2.0 and w["sha256"] == rf.sha256_file(out)
+    torch.save({"config": {}, "model": {"w": torch.tensor([5.0])}}, tmp_path / rf.kept_name(1))   # replaced input
+    with pytest.raises(SystemExit, match="SHA-256"):
+        train.average_checkpoints(tmp_path, [1, 2], 2)
+
+
+def test_the_average_is_played_at_the_target_after_the_routine_reading_and_only_of_kept_checkpoints():
+    s = rf.Schedule.from_spec({"target_updates": 9000, "declared_updates": [8800, 8900, 9000],
+                               "average": [8800, 8900, 9000], "eval": {"every": 1000}})
+    assert s.evals_due(8800) == [] and s.evals_due(9000) == [None, rf.AVERAGE]
+    for bad in ([8850, 9000], [9000], [8800, 9100]):
+        with pytest.raises(ValueError, match="average"):
+            rf.Schedule.from_spec({"target_updates": 9000, "declared_updates": [8800], "average": bad})
+
+
+def test_a_source_checkpoint_is_not_evaluated_again(tmp_path):
+    from jimbomind import train
+    s = rf.Schedule.from_spec({"target_updates": 9000, "eval": {"every": 1000}})
+    rf.append_jsonl(tmp_path / rf.CHECKPOINTS, {"update": 8000, "next_seed": 1, "kinds": [rf.SOURCE]})
+    rf.append_jsonl(tmp_path / rf.CHECKPOINTS, {"update": 9000, "next_seed": 2, "kinds": [rf.FINAL]})
+    assert train.pending_evals(tmp_path, s, 9000) == [(9000, None)]
+
+
+def test_continuity_of_a_run_from_a_source_counts_from_the_source_update(tmp_path):
+    (tmp_path / rf.LOG).write_text("update,steps\n9,90\n10,100\n")
+    rf.append_jsonl(tmp_path / rf.CHECKPOINTS, {"update": 8, "next_seed": 5})
+    rf.append_jsonl(tmp_path / rf.SEGMENTS, {"event": "start", "segment": 0, "update": 8, "next_seed": 5,
+                                            "log_rows": 0})
+    assert rf.check_continuity(tmp_path) == rf.Continuity(True, 10, [])
+    (tmp_path / rf.LOG).write_text("update,steps\n1,10\n9,90\n10,100\n")   # a row from before the source
+    assert not rf.check_continuity(tmp_path).ok
 
 
 def test_conflicting_rate_samples_mark_the_session_charge():

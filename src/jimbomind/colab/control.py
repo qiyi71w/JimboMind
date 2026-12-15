@@ -209,8 +209,15 @@ def check_task(task: dict, packages: dict) -> dict:
         t = task.get("train") or {}
         if not isinstance(t.get("config"), str) or not isinstance(t.get("target_updates"), int):
             bad("train needs config and an integer target_updates")
-        if task.get("source") is not None:
-            bad("source: a training cannot start from another run's checkpoint yet")
+        try:
+            rf.Schedule.from_spec(t)
+        except (ValueError, TypeError) as e:
+            bad(str(e))
+        src = task.get("source")
+        if src is not None and not (isinstance(src, dict) and isinstance(src.get("run"), str)
+                                    and NAME.match(src["run"]) and src["run"] != task["run"]
+                                    and isinstance(src.get("update"), int)):
+            bad("source names another run and the update of its checkpoint to start from")
     else:
         e = task.get("eval") or {}
         if e.get("checkpoint") not in packages:
@@ -289,6 +296,22 @@ class Controller:
         (d / "mirror").mkdir(parents=True, exist_ok=True)
         (d / "logs").mkdir(exist_ok=True)
         return d
+
+    def source_checkpoint(self, task):
+        """({run, update, sha256}, path) of the checkpoint a training starts from: the kept copy of that update on
+        this server's mirror of its source run, checked against the source run's record of it; None for a training
+        from scratch."""
+        src = task.get("source")
+        if not src:
+            return None
+        mirror = self.cfg.home / "runs" / src["run"] / "mirror"
+        name = rf.kept_name(int(src["update"]))
+        entry = rf.latest_by_update(rf.read_jsonl(mirror / rf.CHECKPOINTS)).get(int(src["update"]))
+        if entry is None or entry.get("file") != name or not (mirror / name).is_file():
+            raise ControlError(f"no checkpoint of update {src['update']} of run {src['run']} on this server's mirror")
+        if rf.sha256_file(mirror / name) != entry["sha256"]:
+            raise ControlError(f"{mirror / name}: SHA-256 differs from the source run's record of it")
+        return {"run": src["run"], "update": int(src["update"]), "sha256": entry["sha256"]}, mirror / name
 
     def results(self, task) -> dict:
         return _load_json(self.run_dir(task) / "results.json", {"task": task["name"], "kind": task["kind"],
@@ -378,9 +401,14 @@ class Controller:
                 self.halt(f"run {task['run']} is held by another controller")
                 return "halt"
             _save_json(rd / "task.json", task)
+            try:
+                src = self.source_checkpoint(task)
+            except ControlError as e:
+                self.halt(f"{task['name']}: {e}")
+                return "halt"
             with self.ledger.locked() as data:
                 r = data["runs"].setdefault(task["run"], {"measurement": bool(task.get("measurement")),
-                                                          "source": task.get("source")})
+                                                          "source": src[0] if src else None})
                 r.setdefault("tasks", [])
                 if task["name"] not in r["tasks"]:
                     r["tasks"].append(task["name"])
@@ -714,11 +742,16 @@ class Controller:
         return _kv(self.conn.script(SETUP_SCRIPT, ROOT, envdir, task["bundle"], task["wheel"], self.cfg.python,
                                     self.cfg.torch, self.cfg.torch_index, timeout=3600))
 
+    def train_spec(self, task) -> dict:
+        """The training driver's specification: the task's `train`, the run, and the source checkpoint if any."""
+        spec = {**task["train"], "run": task["run"], "measurement": bool(task.get("measurement"))}
+        src = self.source_checkpoint(task)
+        return {**spec, "source": src[0]} if src else spec
+
     def command(self, task, envdir) -> list:
         """The task's command on the runtime: the training driver, or an evaluation of an archived checkpoint."""
         if task["kind"] == "train":
-            spec = {**task["train"], "run": task["run"], "measurement": bool(task.get("measurement"))}
-            self.conn.run(f"cat > {ROOT}/task/spec.json", input=json.dumps(spec))
+            self.conn.run(f"cat > {ROOT}/task/spec.json", input=json.dumps(self.train_spec(task)))
             return [f"{envdir}/.venv/bin/python", "-m", "jimbomind.train", "--spec", f"{ROOT}/task/spec.json",
                     "--runs", f"{ROOT}/runs", "--agent-dir", f"{envdir}/agent", "--sim-wheel",
                     f"{ROOT}/pkgs/{task['wheel']}"]
@@ -731,13 +764,16 @@ class Controller:
         return cmd
 
     def restore(self, task) -> None:
-        """Puts the server's mirror of the run back on a runtime that does not hold it yet."""
+        """Puts the server's mirror of the run back on a runtime that does not hold it yet. A training from a source
+        checkpoint with no checkpoint of its own mirrored gets the source checkpoint as its ckpt.pt, checked on the
+        runtime against the source run's record of it."""
         mirror = self.run_dir(task) / "mirror"
         marker = f"{ROOT}/task/restored-{task['run']}"
         if self.conn.run(f"[ -f {marker} ] && echo yes || echo no").strip() == "yes":
             return
+        remote = f"{ROOT}/runs/{task['run']}"
+        saved = []
         if any(mirror.iterdir()):
-            remote = f"{ROOT}/runs/{task['run']}"
             self.conn.run(f"mkdir -p {remote}")
             self.conn.rsync(f"{mirror}/", self.conn.remote(f"{remote}/"))
             saved = [e for e in rf.latest_by_update(rf.read_jsonl(mirror / rf.CHECKPOINTS)).values()
@@ -745,6 +781,12 @@ class Controller:
             if saved:   # the trainer resumes from ckpt.pt: the newest checkpoint mirrored
                 self.conn.run(f"ln -f {remote}/{saved[-1]['file']} {remote}/ckpt.pt")
             log(f"{task['name']}: restored the mirror ({self.progress(task)}) on the runtime")
+        if not saved and task.get("source"):
+            src, path = self.source_checkpoint(task)
+            self.conn.run(f"mkdir -p {remote}")
+            self.conn.send(path, f"{remote}/ckpt.pt")
+            self.conn.script(CHECK_SCRIPT, f"{remote}/ckpt.pt", src["sha256"])
+            log(f"{task['name']}: put the source checkpoint (run {src['run']}, update {src['update']}) in place")
         self.conn.run(f"touch {marker}")
 
     def poll(self, task, token) -> dict:
