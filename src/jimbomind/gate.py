@@ -7,8 +7,10 @@ on the simulator (`jimbomind.pairing`).
   either side). With no flip among N of them, the simulator's bias on the win rate is bounded by the flip rate's 95%
   upper bound, about 3/N (the rule of three; at most 1). With flips, the paired difference simulator - vanilla is
   reported with its interval instead.
-- The vanilla win rate is reported on its own with its interval; it has no threshold. Every sampled game counts:
-  unfinished comparisons and environment faults are no wins, as in every evaluation.
+- The vanilla win rate is reported on its own with its interval; it has no threshold. Every sampled game counts with
+  its vanilla outcome: a vanilla game ended by an interface deviation or an environment fault is no win; a game whose
+  comparison is unfinished for another reason (an unattributed divergence), or whose simulator side faulted, counts
+  the vanilla result as it is.
 """
 from fractions import Fraction
 
