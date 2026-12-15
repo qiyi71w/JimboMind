@@ -121,6 +121,25 @@ def cmd_invariance(a):
     return 0 if res["passed"] else 1
 
 
+def cmd_roundtrip(a):
+    from . import harness, invariance, roundtrip, versions
+    from .simenv import EvalSettings
+
+    points = invariance.load_points(a.points)
+    settings = EvalSettings(reorder_mask=points["action_layer"]["reorder_mask"])
+    agent = harness.agent_command(a.checkpoint, a.device, a.autocast) if a.checkpoint else None
+    res = roundtrip.check(points, settings, versions.simulator_version(a.sim_wheel), agent_cmd=agent, salt=a.salt,
+                          log=lambda m: print(m, file=sys.stderr))
+    Path(a.out).write_text(json.dumps(res, indent=1) + "\n")
+    print(f"{'PASSED' if res['passed'] else 'FAILED'}: {res['points']} points, {res['differences']} differences"
+          + (f"; no points of {', '.join(res['uncovered_categories'])}" if res["uncovered_categories"] else ""))
+    if "rollouts" in res:
+        print(f"rollouts to the end of the round: {res['rollouts']['actions']} actions, {res['rollouts']['endings']}")
+    for f in res["failures"][:20]:
+        print(f"  point {f['point']} {f['opening']} ({f['category']}): {', '.join(f['differs'])}")
+    return 0 if res["passed"] else 1
+
+
 def cmd_measure_conversion(a):
     from . import conversion, versions
 
@@ -289,6 +308,16 @@ def main(argv=None):
     iv.add_argument("--autocast", default="auto", choices=["auto", "bf16", "none"])
     iv.add_argument("--salt", help="salt of the agent seeds (hex); default: a random one, kept in the result")
     iv.set_defaults(fn=cmd_invariance)
+
+    rt = sub.add_parser("roundtrip", help="decode round-trip check: decode, fill and re-encode each decision point")
+    rt.add_argument("--sim-wheel", required=True)
+    rt.add_argument("--points", required=True, help="decision points from `jimbomind invariance-points`")
+    rt.add_argument("--out", required=True, help="result JSON")
+    rt.add_argument("--checkpoint", help="also roll each skeleton out to the end of the round with this agent")
+    rt.add_argument("--device", default="auto")
+    rt.add_argument("--autocast", default="auto", choices=["auto", "bf16", "none"])
+    rt.add_argument("--salt", help="salt of the fill seeds (hex); default: a random one, kept in the result")
+    rt.set_defaults(fn=cmd_roundtrip)
 
     mc = sub.add_parser("measure-conversion", help="time a simulator call against a shared-network forward")
     mc.add_argument("--checkpoint", required=True)

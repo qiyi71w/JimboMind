@@ -13,7 +13,7 @@ JimboMind 衡量智能体在 Balatro 1.0.1o 金注难度下、只用玩家可见
 ```bash
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python <antezero_sim wheel> --no-deps \
-  "antezero-agent @ git+https://github.com/qiyi71w/antezero@424b8210e83dfd533b8e994e6530019596acc850#subdirectory=agent"
+  "antezero-agent @ git+https://github.com/qiyi71w/antezero@5f2e11e8d446b42ded1403ef016aeebb1376471b#subdirectory=agent"
 uv pip install --python .venv/bin/python -e ".[agent]"
 
 # 开发面板每副前 10 局（共 150 局），纯模型贪心
@@ -24,8 +24,8 @@ uv pip install --python .venv/bin/python -e ".[agent]"
 
 ## 文档
 
-- [评测](docs/evaluation.md)：开局与开发面板、独立判定器、进程隔离、计数原语与单局计算预算、隐藏信息不变性检验、故障处理、逐开局记录与续跑、统计口径和命令。
-- [可见局面](docs/visible-state.md)：交给智能体的可见局面字段，与「玩家可见信息」的逐项对照。
+- [评测](docs/evaluation.md)：开局与开发面板、独立判定器、进程隔离、计数原语与单局计算预算、隐藏信息不变性检验、解码往返检验、故障处理、逐开局记录与续跑、统计口径和命令。
+- [可见局面](docs/visible-state.md)：交给智能体的可见局面字段，与「玩家可见信息」的逐项对照；搜索用骨架局面的解码与补齐。
 - [留出批与正式评测前提](docs/heldout.md)：留出批的生成、承诺与揭示核对，一次机会登记，两阶段消耗前检查。
 - [原版对拍](docs/parity.md)：模拟器与无界面原版的准入对拍、封装层观测的隐藏信息检验、封装层诊断。
 - [安装与更新](docs/install.md)：构建模拟器 wheel、安装、换版本，构建原版对拍工具。

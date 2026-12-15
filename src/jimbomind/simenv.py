@@ -65,6 +65,18 @@ class SimEnv:
         self._core.reset_into(None, seed, *rows)
         return int(self._core.deck_stats()["ante"])
 
+    def reset_game(self, game, rows, *, jokers_reordered=False):
+        """Starts an episode in a copy of `game` (an `antezero_sim.Game` at a decision point, such as a skeleton from
+        `jimbomind.skeleton`), as if the game had been played to it: `jokers_reordered` says the last action was a
+        joker reorder, which leaves no second one legal."""
+        self._core.reset_game_into(game, *rows, jokers_reordered=jokers_reordered)
+
+    def clone(self):
+        """An independent copy of this environment at the same point of the same episode."""
+        twin = object.__new__(SimEnv)
+        twin._pack_col, twin._core = self._pack_col, self._core.clone()
+        return twin
+
     def step(self, action: int, picks, rows) -> dict:
         """One action with its card picks. The info has the wrapper's keys (`ante`, `blinds`, `terminated`,
         `truncated`, `illegal`, `dead_end`, ...) and `softlock`: the game ended with no legal action, either at the

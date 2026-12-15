@@ -32,6 +32,7 @@ from urllib.parse import urlsplit
 from . import budget, judge, panel, records, visible
 from .harness import agent_seed
 from .invariance import RESULT_FORMAT as INVARIANCE_FORMAT
+from .roundtrip import RESULT_FORMAT as ROUNDTRIP_FORMAT
 from .simenv import EvalSettings
 
 # The project's public repository: a commitment counts as published once it is in a commit there.
@@ -587,7 +588,18 @@ def _invariance_problems(doc, identity):
 
 
 def _roundtrip_problems(doc, identity):
-    return [] if doc["passed"] is True and doc["differences"] == 0 else [f"{doc['differences']} differences"]
+    out = []
+    if doc.get("format") != ROUNDTRIP_FORMAT:
+        out.append(f"format {doc.get('format')}")
+    if doc["passed"] is not True or doc["differences"] != 0:
+        out.append(f"{doc['differences']} differences")
+    if doc["uncovered_categories"]:
+        out.append(f"no points of {', '.join(doc['uncovered_categories'])}")
+    if doc["points"] < INVARIANCE_POINTS:
+        out.append(f"{doc['points']} points, fewer than {INVARIANCE_POINTS}")
+    if doc["visible_state"] != visible.FORMAT:
+        out.append(f"projection {doc['visible_state']}, now {visible.FORMAT}")
+    return out
 
 
 def _check_per_agent(rec, paths, what, problems, salt):

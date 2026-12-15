@@ -133,8 +133,9 @@ class Env:
                 "format": "invariance-v1", "passed": True, "differences": 0, "uncovered_categories": [],
                 "points": 300, "perturbations": 1200, "visible_state": visible.FORMAT, "budget": ident["budget"],
                 "agent": ident, "salt": salt}))
-            inputs["roundtrip"].append(self.write(f"rt-{n}-{role}.json",
-                                                  {"passed": True, "differences": 0, "agent": ident, "salt": salt}))
+            inputs["roundtrip"].append(self.write(f"rt-{n}-{role}.json", {
+                "format": "roundtrip-v1", "passed": True, "differences": 0, "uncovered_categories": [],
+                "points": 300, "visible_state": visible.FORMAT, "agent": ident, "salt": salt}))
         self.runs += 1
         inputs["fixtures_run"] = fixtures_run(self.tmp / f"fixtures-{self.runs}")
         inputs["parity_identity"] = self.write("parity-version.txt", json.dumps(TOOL) + "\nthe vanilla game loads\n")
@@ -299,7 +300,8 @@ def _invariance(env, n, **change):
     ("invariance", lambda env, n: _invariance(env, n, agent=identity("A0", 64))),
     ("invariance", lambda env, n: _invariance(env, n, budget=0)),
     ("decode_roundtrip", lambda env, n: {"roundtrip": [env.write("rt-bad.json", {
-        "passed": False, "differences": 1, "agent": identity("A1", 64)})]}),
+        "format": "roundtrip-v1", "passed": False, "differences": 1, "uncovered_categories": [], "points": 300,
+        "visible_state": visible.FORMAT, "agent": identity("A1", 64)})]}),
     ("endgame_fixtures", lambda env, n: {"parity_identity": env.write("p.txt", json.dumps(
         {"tool": {"exe_sha256": "f" * 64}, "vanilla": {"lua51_sha256": "l" * 64, "scripts_sha256": "s" * 64}}))}),
     ("endgame_fixtures", lambda env, n: {"fixtures_run": fixtures_run(env.tmp / "f-bad", report={"passed": False})}),

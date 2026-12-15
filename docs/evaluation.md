@@ -105,6 +105,15 @@
 
 首次运行（模拟器为分叉提交 `1edc584` 的 wheel）：用兼容检查点（随机初始化、纯模型）在上述 300 个决策点上检验，五类局面各有 56–62 个点（b_black 与 b_magic 的暗牌 Boss 各少 2 个，名额让给了其他类），1,200 次扰动没有一次被丢弃，结果零差异。
 
+## 解码往返检验
+
+搜索型智能体把决策解码成骨架局面、用自己的随机数补齐隐藏部分后在封装层上推演，解码器读什么、怎么补齐见[搜索用骨架局面](visible-state.md#搜索用骨架局面解码器)。`jimbomind roundtrip` 检验这一步没有丢掉或改动当前决策的可见内容：
+
+- 决策点与不变性检验相同（`invariance-points` 的输出，每副牌组 20 个），必须在同一模拟器版本和评测设置下抽取。
+- 每个决策点按记录重放到该点，只用智能体能得到的输入（可见局面、网络观测、它此前见过的局面和自己的动作）解码，用由种子盐派生的随机数补齐，在补齐后的局面上开一个封装层环境。它的网络观测（观测、选牌、掩码、选牌规格、手牌上下文）和可见局面（逐字节）必须与真实局面完全相同，任一差异即为不通过。
+- 给出 `--checkpoint` 时，另用该智能体在每个骨架的副本上推演，直到打过一个盲注或对局结束（至多 500 步），结果按结局（打过盲注、对局结束、动作被规则拒绝、到步数上限）计数，不参与比较。
+- 结果记下通过与否、各类局面的点数、每处差异、种子盐、模拟器版本、可见局面与解码器版本（`skeleton-v1`）和决策点内容的哈希，推演时还有智能体标识。五类局面都至少检验一个点才算通过。
+
 ## 结局与故障
 
 | 结局 | 判定 | 计入 | 重放 |
@@ -164,10 +173,12 @@ jimbomind bucket SEED ...
 jimbomind invariance-points --sim-wheel WHEEL --out POINTS [--per-deck 20] [--seed 0] [--reorder-mask]
 jimbomind invariance --checkpoint CKPT --sim-wheel WHEEL --points POINTS --out RESULT \
   [--device auto|cpu|cuda] [--autocast auto|bf16|none] [--salt HEX]
+jimbomind roundtrip --sim-wheel WHEEL --points POINTS --out RESULT [--checkpoint CKPT] \
+  [--device auto|cpu|cuda] [--autocast auto|bf16|none] [--salt HEX]
 jimbomind measure-conversion --checkpoint CKPT --sim-wheel WHEEL [--games 30] [--repeats 9] [--forwards 1000] [--out FILE]
 ```
 
 - `--checkpoint` 可以是训练器的 `ckpt.pt`、`model.pt`，也可以是运行目录（优先取 `model.pt`）。
 - `eval` 结束时把报告写入 `RUN/report.json` 并打印摘要。
 - `init-checkpoint` 写出 AnteZero 基线形状（d256 × 6 层 × 8 头，HL-Gauss 64 档价值头）的随机初始化检查点，格式与训练器的 `model.pt` 相同，用于工程冒烟。
-- `invariance` 不通过时退出码为 1。
+- `invariance` 和 `roundtrip` 不通过时退出码为 1。
