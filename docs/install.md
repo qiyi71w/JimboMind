@@ -52,6 +52,8 @@ parity\target\release\jimbomind-parity.exe version
 
 `version` 输出可执行文件、`lua51.dll` 与游戏脚本的哈希，并试载无界面原版。`diagnose` 和 `report` 不需要游戏文件，在 Linux 上同样构建即可运行。
 
+[原版评测](evaluation.md#原版评测与逐局配对)在 WSL 中运行 `jimbomind vanilla`，用的是同一个 Windows 构建：`--bridge` 给出 `jimbomind-parity.exe` 的 WSL 路径，`--lua51` 与 `--scripts` 给出上面两个 Windows 路径，命令经 `WSLENV` 把它们作为 `BALATRO_LUA51`、`BALATRO_SRC` 传给桥。
+
 ## 真实客户端
 
 [真实客户端冒烟](parity.md#真实客户端冒烟)的 `parity/client/replay.py` 在 Windows 上驱动装了模组的游戏。模组版本固定为：

@@ -75,7 +75,7 @@ pub fn plain_action(a: usize) -> Option<Action> {
 }
 
 /// The engine action of selection id `a` with the cards `set` (forced cards included).
-fn selection_action(a: usize, set: CardMask) -> Option<Action> {
+pub fn selection_action(a: usize, set: CardMask) -> Option<Action> {
 	Some(match a {
 		ACT_DISCARD => Action::Discard(set),
 		_ if a == ACT_PLAY || (ACT_PLAY_HAND..N_ACTIONS).contains(&a) => Action::Play(set),
@@ -102,7 +102,7 @@ pub fn spec_of(specs: &[i32], v: usize) -> Option<SelSpec> {
 }
 
 /// The hand cards every selection holds, as the wrapper finds them.
-fn forced_bits(g: &Game) -> u32 {
+pub fn forced_bits(g: &Game) -> u32 {
 	g.areas
 		.hand
 		.cards
@@ -282,4 +282,23 @@ pub fn identity(g: &Game, a: Action) -> String {
 /// Whether `a` only moves cards (the wrapper's moves to order a play or aim Death, or a joker reorder).
 pub fn is_move(a: &Action) -> bool {
 	matches!(a, Action::MoveHand { .. } | Action::MoveJoker { .. })
+}
+
+/// The engine action `meant` (a code on the game `pre` before a step) and the first non-move of `taken`, the
+/// actions the step took, both by the identity of the cards they name (see [`identity`]): equal when the step took
+/// the action meant, whatever moves it made first.
+pub fn meant_and_taken(pre: &Game, meant: &str, taken: &[Action]) -> (String, Option<String>) {
+	let meant_id = meant
+		.parse::<Action>()
+		.map(|a| identity(pre, a))
+		.unwrap_or_else(|_| meant.to_string());
+	let mut g = pre.clone();
+	for &a in taken {
+		if is_move(&a) {
+			let _ = g.step(a);
+		} else {
+			return (meant_id, Some(identity(&g, a)));
+		}
+	}
+	(meant_id, None)
 }

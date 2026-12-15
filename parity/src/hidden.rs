@@ -58,7 +58,7 @@ impl Reading {
 	}
 
 	/// The first place where `other` differs, `None` if nowhere (floats compared bit for bit).
-	fn first_difference(&self, other: &Reading) -> Option<String> {
+	pub fn first_difference(&self, other: &Reading) -> Option<String> {
 		let floats = |a: &[f32], b: &[f32]| a.iter().zip(b).position(|(x, y)| x.to_bits() != y.to_bits());
 		if let Some(i) = floats(&self.obs, &other.obs) {
 			return Some(format!(

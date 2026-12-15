@@ -21,7 +21,7 @@ use crate::duo::{Duo, Stop, engine_codes};
 use crate::hidden::{HiddenStats, Reading, eval_config};
 use crate::plan::PlannedGame;
 use crate::vanilla::Vanilla;
-use crate::wrapper::{choose, identity, is_move, options};
+use crate::wrapper::{choose, meant_and_taken, options};
 use crate::{Opts, Played};
 
 /// Mapping mismatches kept per game as examples.
@@ -133,20 +133,7 @@ impl Mapping {
 	/// `taken`, the actions the step took.
 	fn check(&mut self, pre: &Game, meant: &str, taken: &[Action], at: usize) {
 		self.checked += 1;
-		let meant_id = meant
-			.parse::<Action>()
-			.map(|a| identity(pre, a))
-			.unwrap_or_else(|_| meant.to_string());
-		let mut g = pre.clone();
-		let mut taken_id = None;
-		for &a in taken {
-			if is_move(&a) {
-				let _ = g.step(a);
-			} else {
-				taken_id = Some(identity(&g, a));
-				break;
-			}
-		}
+		let (meant_id, taken_id) = meant_and_taken(pre, meant, taken);
 		if taken_id.as_deref() != Some(meant_id.as_str()) {
 			self.mismatches += 1;
 			if self.examples.len() < EXAMPLES {
