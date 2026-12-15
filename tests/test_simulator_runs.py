@@ -66,3 +66,17 @@ def test_naturally_ended_games_replay_from_their_records(tmp_path):
     # The replay follows the recorded actions: dropping the last one no longer reaches the recorded ending.
     cut = {**natural[0], "actions": natural[0]["actions"][:-1]}
     assert not matches(natural[0], replay(cut))
+
+
+def test_with_the_reorder_mask_each_record_carries_its_checks_and_the_twin_follows_the_game(tmp_path):
+    p = load_panel()
+    run = tmp_path / "run"
+    harness.evaluate(run, p, p.subset(1), agent_cmd("random-legal"), EvalSettings(reorder_mask=True), VERSION,
+                     batch=8, log=lambda m: None)
+    recs = list(records.read(run).by_id.values())
+    assert len(recs) == 15
+    for r in recs:
+        c = r["reorder_mask_check"]
+        # The twin took every action of the game and offered the same legal actions but for the reorder.
+        assert c["broken"] is None and c["decisions"] == r["n_actions"], r["opening"]["id"]
+        assert c["counterexamples"] == 0

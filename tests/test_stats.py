@@ -66,3 +66,12 @@ def test_paired_difference_detects_a_better_agent():
 def test_paired_runs_must_share_openings():
     with pytest.raises(ValueError):
         stats.paired_difference({"x": (DECKS[0], True)}, {"y": (DECKS[0], True)})
+
+
+def test_a_difference_of_differences_pairs_each_opening_across_four_runs():
+    wins = {"a": (1, 1, 0, 0), "b": (1, 0, 0, 0), "c": (0, 1, 1, 0), "d": (0, 1, 0, 0)}
+    runs = {k: {f"{d}/{g}": (d, bool(w[g])) for d in DECKS for g in range(4)} for k, w in wins.items()}
+    e, per_deck = stats.paired_contrast([(1, runs["a"]), (-1, runs["b"]), (-1, runs["c"]), (1, runs["d"])])
+    # Per opening (a - b) - (c - d) = (0, 1, 0, 0) - (0, 0, 1, 0) = (0, 1, -1, 0) on every deck: mean 0, s^2 2/3.
+    assert e.value == pytest.approx(0.0) and per_deck[DECKS[0]] == (4, 0.0)
+    assert e.se == pytest.approx(math.sqrt(15 * (2 / 3) / 4) / 15)

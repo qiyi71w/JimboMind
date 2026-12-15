@@ -63,16 +63,28 @@ def all_deck_win_rate(outcomes):
     return _stratified(groups)
 
 
+def paired_contrast(terms):
+    """terms: [(weight, {opening id: (deck, won)})] for the same openings. The all-deck estimate of the contrast
+    sum_i w_i x_i (x_i: 1 for a win of run i) with its stratified standard error from the per-opening contrasts, and
+    per deck (n, mean contrast). A difference a - b is the weights (1, -1)."""
+    first = terms[0][1]
+    for _, other in terms[1:]:
+        if set(other) != set(first):
+            raise ValueError(f"paired runs must cover the same openings ({len(set(first) ^ set(other))} differ)")
+    groups = {}
+    for oid, (deck, _) in first.items():
+        value = 0.0
+        for w, outcomes in terms:
+            d, won = outcomes[oid]
+            if d != deck:
+                raise ValueError(f"{oid} has deck {deck} in one run and {d} in another")
+            value += w * float(won)
+        groups.setdefault(deck, []).append(value)
+    per_deck = {d: (len(xs), sum(xs) / len(xs)) for d, xs in groups.items()}
+    return _stratified(groups), per_deck
+
+
 def paired_difference(a: dict, b: dict):
     """a, b: opening id -> (deck, won) for the same openings. The all-deck win-rate difference a - b, its stratified
     standard error from the per-opening differences, and per deck (n, mean difference)."""
-    if set(a) != set(b):
-        raise ValueError(f"paired runs must cover the same openings ({len(set(a) ^ set(b))} differ)")
-    groups = {}
-    for oid, (deck, won_a) in a.items():
-        deck_b, won_b = b[oid]
-        if deck_b != deck:
-            raise ValueError(f"{oid} has deck {deck} in one run and {deck_b} in the other")
-        groups.setdefault(deck, []).append(float(won_a) - float(won_b))
-    per_deck = {d: (len(xs), sum(xs) / len(xs)) for d, xs in groups.items()}
-    return _stratified(groups), per_deck
+    return paired_contrast([(1.0, a), (-1.0, b)])

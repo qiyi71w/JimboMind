@@ -1,6 +1,7 @@
 """A stand-in for the training driver (`jimbomind.train`) in the controller's tests: it writes the run directory the
 way the driver does (checkpoints with their kept copies and lines, segments, progress, log.csv), resumes from
-ckpt.pt, honours the STOP file (exit 143) and SIGTERM, and can be told never to save (`fake_never_checkpoint`)."""
+ckpt.pt, starts from a `source` checkpoint put in place as ckpt.pt (checking its SHA-256 and recording it), honours
+the STOP file (exit 143) and SIGTERM, and can be told never to save (`fake_never_checkpoint`)."""
 import argparse
 import json
 import os
@@ -29,14 +30,33 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
 
     update, seed = 0, 0
+    source = spec.get("source")
+    base = source["update"] if source else 0
+    from_source = bool(source) and not rf.read_jsonl(run_dir / rf.CHECKPOINTS)
+    if from_source and rf.sha256_file(run_dir / "ckpt.pt") != source["sha256"]:
+        sys.exit("not the source checkpoint")
     if (run_dir / "ckpt.pt").exists():
         ck = json.loads((run_dir / "ckpt.pt").read_text().splitlines()[0])
         update, seed = ck["update"], ck["next_seed"]
+
+    def record(kinds):
+        kept = run_dir / rf.kept_name(update)
+        kept.parent.mkdir(exist_ok=True)
+        kept.unlink(missing_ok=True)
+        os.link(run_dir / "ckpt.pt", kept)
+        rf.append_jsonl(run_dir / rf.CHECKPOINTS, {
+            "update": update, "steps": update * STEPS, "games": update, "next_seed": seed,
+            "file": rf.kept_name(update), "sha256": rf.sha256_file(kept), "bytes": kept.stat().st_size,
+            "kinds": kinds, "log_rows": update - base, "log_bytes": log.stat().st_size, "time": time.time(),
+            "segment": segment})
+
     log = run_dir / rf.LOG
     rows = rf.log_rows(log.read_text()) if log.exists() else []
     rows = [r for r in rows if int(r["update"]) <= update]
     log.write_text("update,steps,win\n" + "".join(f"{r['update']},{r['steps']},{r['win']}\n" for r in rows))
     segment = len([s for s in rf.read_jsonl(run_dir / rf.SEGMENTS) if s.get("event") == "start"])
+    if from_source:
+        record([rf.SOURCE])
     rf.append_jsonl(run_dir / rf.SEGMENTS, {"event": "start", "segment": segment, "time": time.time(),
                                             "update": update, "steps": update * STEPS, "next_seed": seed,
                                             "log_rows": len(rows)})
@@ -59,15 +79,7 @@ def main():
             tmp = run_dir / "ckpt.tmp"
             tmp.write_text(json.dumps({"update": update, "next_seed": seed}) + "\n" + "x" * 4096)
             os.replace(tmp, run_dir / "ckpt.pt")
-            kept = run_dir / rf.kept_name(update)
-            kept.parent.mkdir(exist_ok=True)
-            kept.unlink(missing_ok=True)
-            os.link(run_dir / "ckpt.pt", kept)
-            rf.append_jsonl(run_dir / rf.CHECKPOINTS, {
-                "update": update, "steps": update * STEPS, "games": update, "next_seed": seed,
-                "file": rf.kept_name(update), "sha256": rf.sha256_file(kept), "bytes": kept.stat().st_size,
-                "kinds": kinds, "log_rows": update, "log_bytes": log.stat().st_size, "time": time.time(),
-                "segment": segment})
+            record(kinds)
             last_save = time.monotonic()
         if stopping:
             rf.append_jsonl(run_dir / rf.SEGMENTS, {"event": "end", "segment": segment, "time": time.time(),

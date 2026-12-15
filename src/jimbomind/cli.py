@@ -51,6 +51,25 @@ def cmd_paired(a):
     print(json.dumps(rep, indent=1) if a.json else report.render_paired(rep))
 
 
+def _term(text):
+    from fractions import Fraction
+
+    weight, sep, run = text.partition(":")
+    try:
+        if not sep or not run:
+            raise ValueError
+        return Fraction(weight), run
+    except (ValueError, ZeroDivisionError):
+        raise argparse.ArgumentTypeError(f"a term is WEIGHT:RUN (e.g. 1/3:runs/a), got {text!r}") from None
+
+
+def cmd_contrast(a):
+    from . import report
+
+    rep = report.contrast_report(a.terms)
+    print(json.dumps(rep, indent=1) if a.json else report.render_contrast(rep))
+
+
 def cmd_replay(a):
     from . import versions
     from .replay import matches, replay
@@ -159,6 +178,14 @@ def main(argv=None):
     pr.add_argument("run_b")
     pr.add_argument("--json", action="store_true")
     pr.set_defaults(fn=cmd_paired)
+
+    co = sub.add_parser("contrast", help="paired contrast sum w_i x_i of runs on the same openings, e.g. a "
+                                         "difference of differences or a mean of readings against another's")
+    co.add_argument("terms", nargs="+", type=_term, metavar="WEIGHT:RUN",
+                    help="weight (an integer, decimal or fraction such as 1/3) and run directory; put -- before the "
+                         "terms when a weight is negative")
+    co.add_argument("--json", action="store_true")
+    co.set_defaults(fn=cmd_contrast)
 
     rp = sub.add_parser("replay", help="replay recorded games from their records and compare the endings")
     rp.add_argument("run")
