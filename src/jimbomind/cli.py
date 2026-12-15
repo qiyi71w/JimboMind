@@ -93,6 +93,27 @@ def cmd_replay(a):
     return 1 if bad else 0
 
 
+def cmd_mask_check(a):
+    from . import report, versions
+    from .harness import RUN_FILE
+    from .maskcheck import recheck
+
+    version = versions.simulator_version(a.sim_wheel)
+    run_file = Path(a.run) / RUN_FILE
+    if not run_file.is_file():
+        raise SystemExit(f"{a.run} is not an evaluation run: no {RUN_FILE}")
+    run = json.loads(run_file.read_text())
+    if not run["action_layer"]["reorder_mask"]:
+        raise SystemExit(f"{a.run} was played without the reorder mask")
+    rs = list(records.read(a.run).by_id.values())
+    for r in [run, *rs]:
+        if r["run_version"] != version:
+            raise SystemExit(f"{a.run} was played on simulator {r['run_version']}, the installed one is {version}")
+    rep = report.mask_check_summary([{**r, "reorder_mask_check": recheck(r)} for r in rs])
+    print(json.dumps(rep, indent=1) if a.json else report.render_mask_check(rep))
+    return 1 if rep["counterexamples"] or rep["games_checks_stopped_count"] else 0
+
+
 def cmd_panel(a):
     _write_or_print(panel.dump_manifest(panel.build_dev_panel()), a.out)
 
@@ -193,6 +214,12 @@ def main(argv=None):
     rp.add_argument("--ids", nargs="*", help="opening ids (default: every naturally ended game)")
     rp.add_argument("--verbose", action="store_true")
     rp.set_defaults(fn=cmd_replay)
+
+    mk = sub.add_parser("mask-check", help="redo the reorder mask's spot checks of a run from its records")
+    mk.add_argument("run")
+    mk.add_argument("--sim-wheel", required=True)
+    mk.add_argument("--json", action="store_true")
+    mk.set_defaults(fn=cmd_mask_check)
 
     pa = sub.add_parser("panel", help="regenerate the development panel v1 manifest")
     pa.add_argument("--out")

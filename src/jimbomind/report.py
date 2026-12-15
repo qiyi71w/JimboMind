@@ -62,17 +62,17 @@ def build_report(run_dir) -> dict:
         "gpu": sorted({r["gpu"] for r in rs if r["gpu"]}),
         # Runs from before the counting primitives (record-v1) recorded no use of them.
         "compute": _compute(rs) if run["record_format"] == records.RECORD_FORMAT else None,
-        "reorder_mask_check": _mask_check(rs) if run["action_layer"]["reorder_mask"] else None,
+        "reorder_mask_check": mask_check_summary(rs) if run["action_layer"]["reorder_mask"] else None,
         "agent": run["agent"], "run_version": run["run_version"], "action_layer": run["action_layer"],
         "eval_settings": run["eval_settings"], "judge": run["judge"],
     }
     return out
 
 
-def _mask_check(rs) -> dict:
+def mask_check_summary(rs) -> dict:
     """The reorder mask's spot checks over a run's games (`jimbomind.maskcheck`): the share of decisions where the
-    joker reorder was masked (all and per deck), the checks made, and the games with a counterexample or whose checks
-    stopped early."""
+    joker reorder was masked (all and per deck), the steps the games took by themselves, the checks made, and the
+    games with a counterexample or whose checks stopped early."""
     cs = [(r["opening"], r["reorder_mask_check"]) for r in rs if r.get("reorder_mask_check")]
     decisions, masked = sum(c["decisions"] for _, c in cs), sum(c["masked"] for _, c in cs)
     decks = {}
@@ -82,6 +82,7 @@ def _mask_check(rs) -> dict:
         decks[d] = sum(c["masked"] for c in mine) / n if n else None
     return {"games": len(cs), "decisions": decisions, "masked": masked,
             "masked_share": masked / decisions if decisions else None, "masked_share_by_deck": decks,
+            "auto_steps": sum(c.get("auto_steps", 0) for _, c in cs),
             "checked": sum(c["checked"] for _, c in cs), "counterexamples": sum(c["counterexamples"] for _, c in cs),
             "games_with_counterexamples": [{"id": o["id"], "findings": c["findings"]} for o, c in cs
                                            if c["counterexamples"]][:20],
@@ -185,12 +186,16 @@ def render(rep: dict) -> str:
                      f"games; max {1000 * c['max_outside_seconds']:.1f} ms)")
     m = rep.get("reorder_mask_check")
     if m:
-        lines.append(f"reorder mask: {m['masked']} of {m['decisions']} decisions masked ({_pct(m['masked_share'])}); "
-                     f"{m['checked']} spot checks, {m['counterexamples']} counterexamples, checks stopped early in "
-                     f"{m['games_checks_stopped_count']} games")
+        lines.append(render_mask_check(m))
     for f in rep["env_faults"]:
         lines.append(f"  env fault {f['id']}: {f['messages'][-1]}")
     return "\n".join(lines)
+
+
+def render_mask_check(m: dict) -> str:
+    return (f"reorder mask: {m['masked']} of {m['decisions']} decisions masked ({_pct(m['masked_share'])}), "
+            f"{m['auto_steps']} taken by the game itself; {m['checked']} spot checks, {m['counterexamples']} "
+            f"counterexamples, checks stopped early in {m['games_checks_stopped_count']} games")
 
 
 def render_paired(rep: dict) -> str:

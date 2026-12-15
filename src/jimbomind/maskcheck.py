@@ -1,8 +1,11 @@
 """Spot checks of AnteZero's mask of joker reorders (`reorder_mask`) during an evaluation with the mask on.
 
 A twin of the evaluation's environment, with the mask off and recording its script, takes the same actions as the
-game. The mask only hides the joker reorder (action 140), so both play the same game; a decision is masked where the
-twin offers the reorder and the game does not, which gives the masked share of the decisions exactly.
+game. The mask only hides the joker reorder (action 140), so both play the same game, with one difference in steps:
+where the mask leaves a single plain action, the game's environment takes it by itself (AnteZero's `auto_advance`),
+while the twin, still offered the reorder, stops at a decision; the twin then takes that action too (an `auto_steps`
+step). A decision of the twin is masked where it offers the reorder and the game does not, which gives the masked
+share of the decisions (those of the game played with the mask off) exactly.
 
 At the first masked decision of a game and every `CHECK_EVERY`-th after it, the twin's script is replayed into copies
 of the game (`StartPool`), each copy reorders its jokers (the identity order, and `ORDERS` random ones) and takes the
@@ -25,6 +28,7 @@ MAX_PICKS = 5                   # the most jokers one reorder places
 CHECK_EVERY = 40
 ORDERS = 4
 MAX_FINDINGS = 10               # findings kept per game (all are counted)
+MAX_AUTO_STEPS = 64             # AnteZero's bound on the steps `auto_advance` takes at once
 
 
 def _canonical(game) -> dict:
@@ -62,7 +66,7 @@ class MaskCheck:
     def reset(self, deck: str, seed: str, key: str):
         """A new game: the opening (deck, seed); `key` (the opening id) keys the random joker orders."""
         self.key = key
-        self.decisions = self.masked = self.checked = 0
+        self.decisions = self.masked = self.checked = self.auto_steps = 0
         self.findings, self.found, self.broken = [], 0, None
         try:
             self.twin.set_deck(deck, self._stake)
@@ -77,21 +81,55 @@ class MaskCheck:
         if self.broken:
             return
         try:
-            twin_mask = self.rows[2]
-            if not (np.array_equal(mask[:REORDER], twin_mask[:REORDER])
-                    and np.array_equal(mask[REORDER + 1:], twin_mask[REORDER + 1:])):
-                self._break("the twin's legal actions differ from the game's off the reorder")
+            for _ in range(MAX_AUTO_STEPS):
+                if self._same_off_reorder(mask):
+                    break
+                forced = self._forced()
+                if forced is None:
+                    self._break("the twin's legal actions differ from the game's off the reorder")
+                    return
+                self.auto_steps += 1
+                if not self._decide(forced, [], masked=True, auto=True):
+                    return
+            else:
+                self._break(f"the twin did not reach the game's decision in {MAX_AUTO_STEPS} steps")
                 return
-            if twin_mask[REORDER] and not mask[REORDER]:
-                self.masked += 1
-                if (self.masked - 1) % CHECK_EVERY == 0:
-                    self._check(action, list(picks))
-            self.decisions += 1
-            self.twin.step_into(int(action), list(picks), *self.rows)
+            self._decide(int(action), list(picks), masked=bool(self.rows[2][REORDER] and not mask[REORDER]),
+                         auto=False)
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException as e:   # noqa: BLE001 -- Rust panics arrive as PyO3's PanicException
             self._break(f"{type(e).__name__}: {e}")
+
+    def _same_off_reorder(self, mask) -> bool:
+        twin_mask = self.rows[2]
+        return (np.array_equal(mask[:REORDER], twin_mask[:REORDER])
+                and np.array_equal(mask[REORDER + 1:], twin_mask[REORDER + 1:]))
+
+    def _forced(self):
+        """The action the game's environment may have taken by itself at the twin's decision: the one action the twin
+        offers besides the reorder, which the mask hid there; None where the twin offers anything else."""
+        legal = np.flatnonzero(self.rows[2])
+        if len(legal) == 2 and legal[1] == REORDER:
+            return int(legal[0])
+        return None
+
+    def _decide(self, action: int, picks: list, masked: bool, auto: bool) -> bool:
+        """The twin takes `action` with `picks` at its decision (`auto`: a step the game took by itself), after the
+        spot check where the decision is masked and due; False where the checks of the game stopped. An action the
+        game refuses (`illegal`) the twin refuses too: it changes neither, and a divergence shows at the next decision.
+        A step the game took by itself the twin must take."""
+        if masked:
+            self.masked += 1
+            if (self.masked - 1) % CHECK_EVERY == 0:
+                self._check(action, picks, auto)
+                if self.broken:
+                    return False
+        self.decisions += 1
+        if self.twin.step_into(action, picks, *self.rows)["illegal"] and auto:
+            self._break(f"the twin cannot take the step {action} the game took by itself")
+            return False
+        return True
 
     def _break(self, why: str):
         self.broken = {"decision": self.decisions, "message": why}
@@ -103,7 +141,7 @@ class MaskCheck:
         env.reset_into(None, "CHECK", *rows)
         return env, rows
 
-    def _check(self, action: int, picks: list):
+    def _check(self, action: int, picks: list, auto: bool):
         lines = [ln for ln in self.twin.script().splitlines() if ln.split("#", 1)[0].strip()]
         pool = self._az.StartPool()
         [point] = pool.add(self.twin.script(), [len(lines) - 1])
@@ -112,6 +150,8 @@ class MaskCheck:
         rng = random.Random(f"{self.key}/{self.decisions}")
         n = len(ids)
         orders = [list(range(n))] + [rng.sample(range(n), n) for _ in range(ORDERS)]
+        # At a step the game took by itself (`auto`) the action is the one other action offered and needs no picks, so
+        # the reorder's own step takes it too (`auto_advance`): the reorder's step info is the action's.
         outcomes = []
         for i, order in enumerate(orders):
             env, rows = self._copy(pool, point)
@@ -119,13 +159,15 @@ class MaskCheck:
                                and _canonical(env.game()) == _canonical(twin_game)):
                 self._break("the replayed script does not reproduce the twin")
                 return
-            if env.step_into(REORDER, order, *rows)["illegal"]:
+            info = env.step_into(REORDER, order, *rows)
+            if info["illegal"]:
                 self._find(action, picks, order, "the reorder is not legal", [])
                 return
-            a = action
-            if action in SELL_JOKER:
-                a = SELL_JOKER[0] + _joker_ids(env.game()).index(ids[action - SELL_JOKER[0]])
-            info = env.step_into(a, picks, *rows)
+            if not auto:
+                a = action
+                if action in SELL_JOKER:
+                    a = SELL_JOKER[0] + _joker_ids(env.game()).index(ids[action - SELL_JOKER[0]])
+                info = env.step_into(a, picks, *rows)
             outcomes.append((_info_key(info), _canonical(env.game())))
         self.checked += 1
         want_info, want = outcomes[0]
@@ -143,7 +185,43 @@ class MaskCheck:
                                   "order": order, "what": what, "differing_keys": keys[:8]})
 
     def summary(self) -> dict:
-        """The record's `reorder_mask_check`: decisions followed, masked ones, checks made, counterexamples found
-        (the first few in full) and why the checks of the game stopped early, if they did."""
-        return {"decisions": self.decisions, "masked": self.masked, "checked": self.checked,
-                "counterexamples": self.found, "findings": self.findings, "broken": self.broken}
+        """The record's `reorder_mask_check`: the twin's decisions, masked ones, the steps the game took by itself
+        (`auto_steps`, each a masked decision), checks made, counterexamples found (the first few in full) and why
+        the checks of the game stopped early, if they did."""
+        return {"decisions": self.decisions, "masked": self.masked, "auto_steps": self.auto_steps,
+                "checked": self.checked, "counterexamples": self.found, "findings": self.findings,
+                "broken": self.broken}
+
+
+def recheck(rec, env_factory=None) -> dict:
+    """The record's `reorder_mask_check` redone from its opening and actions under its settings, as this version of
+    the checks gives it. The checks see only the actions, so an evaluation's games can be checked again without its
+    network. A game that ended in an environment fault is reported as stopped: its record lacks the action of the
+    failed step, which the evaluation's checks saw."""
+    from . import records
+    from .simenv import EvalSettings, SimEnv
+
+    env_factory = env_factory or SimEnv
+    settings = EvalSettings.from_record(rec)
+    check = env_factory.mask_check(settings)
+    if check is None:
+        raise ValueError(f"{rec['opening']['id']} was played without the reorder mask")
+    o = rec["opening"]
+    rows = check._buffers()
+    check.reset(o["deck"], o["seed"], o["id"])
+    try:
+        env = env_factory(settings)
+        env.reset(o["deck"], o["seed"], rows)
+        for a, *picks in rec["actions"]:
+            check.decide(rows[2], a, picks)
+            info = env.step(a, picks, rows)
+            if info["illegal"] or info["terminated"]:
+                break
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as e:   # noqa: BLE001 -- Rust panics arrive as PyO3's PanicException
+        if not check.broken:
+            check._break(f"the game's environment failed: {type(e).__name__}: {e}")
+    if rec.get("ending") == records.ENV_FAULT and not check.broken:
+        check._break("the game ended in an environment fault; the record lacks the failed step's action")
+    return check.summary()

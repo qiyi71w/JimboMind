@@ -9,6 +9,8 @@ pytest.importorskip("antezero_sim")
 from conftest import agent_cmd   # noqa: E402
 from jimbomind import harness, protocol, records, visible   # noqa: E402
 from jimbomind.panel import load_panel   # noqa: E402
+from jimbomind import maskcheck   # noqa: E402
+from jimbomind.maskcheck import recheck   # noqa: E402
 from jimbomind.replay import matches, replay   # noqa: E402
 from jimbomind.simenv import EvalSettings, SimEnv   # noqa: E402
 
@@ -77,9 +79,30 @@ def test_with_the_reorder_mask_each_record_carries_its_checks_and_the_twin_follo
     assert len(recs) == 15
     for r in recs:
         c = r["reorder_mask_check"]
-        # The twin took every action of the game and offered the same legal actions but for the reorder.
-        assert c["broken"] is None and c["decisions"] == r["n_actions"], r["opening"]["id"]
+        # The twin took every action of the game, and the steps the game took by itself, and offered the same legal
+        # actions but for the reorder.
+        assert c["broken"] is None and c["decisions"] == r["n_actions"] + c["auto_steps"], r["opening"]["id"]
         assert c["counterexamples"] == 0
+        assert recheck(r) == c
+
+
+def test_where_the_mask_leaves_one_action_the_twin_takes_the_step_the_game_takes_by_itself(monkeypatch):
+    # A network's game: after its last purchase in a shop (action 9) only the shop's exit and the reorder are left,
+    # so with the reorder masked the game leaves the shop and starts the next round on its own.
+    actions = [[2], [147, 2, 3, 1, 4, 6], [28], [32], [6], [2], [1, 7, 5, 6], [1, 7, 6], [150, 7, 0, 1, 2, 3],
+               [146, 3, 2, 5, 6, 4], [9], [6], [1, 7, 5, 6, 4, 3], [148, 2, 3, 1, 4, 0], [1, 6, 7, 5, 4, 3],
+               [147, 2, 1, 5, 7, 6], [147, 1, 0, 7, 6, 5], [8], [42], [28], [33], [6], [140, 1, 0, 2], [3], [2],
+               [151, 7, 5, 6, 1, 2], [150, 7, 4, 3, 1, 0], [148, 7, 5, 6, 2, 4], [0, 5, 6, 7, 4], [149, 7, 6, 1, 3, 2],
+               [151, 7, 5, 6, 4, 3], [7], [16], [7], [44], [7], [42], [9], [146, 1, 0, 5, 6, 4], [0, 7, 5, 6, 3, 2],
+               [0, 4, 6, 5, 1, 2], [0, 6, 5, 4, 1, 2], [0, 6, 5, 4, 1, 2], [0, 6, 5, 4, 1, 2]]
+    rec = {"opening": {"id": "b_black/GTATZSZK", "deck": "b_black", "seed": "GTATZSZK"}, "actions": actions,
+           "eval_settings": EvalSettings(reorder_mask=True).eval_settings(),
+           "action_layer": EvalSettings(reorder_mask=True).action_layer()}
+    monkeypatch.setattr(maskcheck, "CHECK_EVERY", 1)   # check every masked decision, the steps taken alone too
+    c = recheck(rec)
+    assert c["broken"] is None and c["auto_steps"] >= 1
+    assert c["decisions"] == len(actions) + c["auto_steps"]
+    assert c["checked"] == c["masked"] > c["auto_steps"] and c["counterexamples"] == 0
 
 
 def test_with_the_reorder_mask_a_game_whose_reset_keeps_failing_is_an_env_fault_with_its_own_checks(tmp_path):
@@ -101,3 +124,8 @@ def test_with_the_reorder_mask_a_game_whose_reset_keeps_failing_is_an_env_fault_
     r = recs[openings[1].id]
     assert r["ending"] == records.ENV_FAULT and r["replays"] == harness.MAX_REPLAYS
     assert r["reorder_mask_check"]["decisions"] == 0 and r["reorder_mask_check"]["masked"] == 0
+    # Redone from the records: the faulted game is reported as stopped, the others as they were played.
+    assert recheck(r, FailingReset)["broken"] is not None
+    for oid, other in recs.items():
+        if oid != openings[1].id:
+            assert recheck(other, FailingReset) == other["reorder_mask_check"]
