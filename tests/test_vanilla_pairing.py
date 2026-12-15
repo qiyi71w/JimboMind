@@ -22,7 +22,7 @@ SALT = "11" * 16
 def mirror(plans):
     """An environment class standing in for the bridge; plans[seed] lists (what, decision): `stop` raises an
     interface deviation at that decision point, `perturb` changes one observation float there, `rule` records a rule
-    deviation there."""
+    deviation there, `fault` fails there as the environment (on every attempt, so the replays run out)."""
 
     class Mirror:
         concurrent_steps = True
@@ -40,6 +40,8 @@ def mirror(plans):
                 raise harness.Unfinished("read_back", f"read_back at decision {k}: planted")
             if ("perturb", k) in what:
                 rows[0][0] += 1.0
+            if ("fault", k) in what:
+                raise RuntimeError(f"the bridge did not answer at decision {k} (planted)")
             if ("rule", k) in what:
                 self.g["rule_deviations"].append({"class": "rule", "kind": "transition", "decision": k,
                                                   "detail": "planted"})
@@ -117,6 +119,29 @@ def test_pairing_classifies_planted_deviations_and_lists_unfinished_comparisons(
     assert g["simulator_bias"]["compared"] == 3 and g["simulator_bias"]["upper_bound_95"] == pytest.approx(1.0)
     assert rep["vanilla_engine_seconds"]["mean"] == 0.5
     assert "NOT PASSED" in pairing.render(rep)
+
+
+def test_an_opening_that_runs_out_of_environment_replays_pairs_as_an_environment_fault(tmp_path):
+    p = make_panel(["AAAAAAAA", "BBBBBBBB", "CCCCCCCC"])
+    sim, van = tmp_path / "sim", tmp_path / "van"
+    run(sim, p, SIM_VERSION, SimEnv)
+    run(van, p, VANILLA_VERSION, mirror({"BBBBBBBB": [("fault", 2), ("rule", 1)], "CCCCCCCC": [("stop", 1)]}))
+
+    recs = {r["opening"]["seed"]: r for r in records.read(van).by_id.values()}
+    b = recs["BBBBBBBB"]
+    assert b["ending"] == records.ENV_FAULT and b["replays"] == harness.MAX_REPLAYS
+    # The record keeps the vanilla side of the attempt that failed last, not the replacement environment's nothing.
+    assert len(b["vanilla"]["input_digests"]) == 2 and b["vanilla"]["rule_deviations"][0]["decision"] == 1
+
+    rep = pairing.pair(sim, van)
+    cls = {g["id"].split("/")[1]: g for g in rep["games"]}
+    assert (cls["BBBBBBBB"]["class"], cls["BBBBBBBB"]["reason"]) == ("environment", "vanilla")
+    assert cls["BBBBBBBB"]["flip"] is None and not cls["BBBBBBBB"]["unfinished"]
+    assert cls["AAAAAAAA"]["class"] == "none" and cls["CCCCCCCC"]["class"] == "interface"
+    g = rep["gate"]
+    assert g["environment_faults"] == ["b_red/BBBBBBBB"] and g["unfinished"] == ["b_red/CCCCCCCC"]
+    assert g["simulator_bias"]["compared"] == 1
+    assert "environment faults: ['b_red/BBBBBBBB']" in pairing.render(rep)
 
 
 def test_pairing_refuses_runs_that_do_not_pair(tmp_path):

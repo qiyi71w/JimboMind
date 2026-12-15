@@ -310,7 +310,9 @@ def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env
     seen = [None] * k   # the encoded visible state of each slot's game
     played, t_start = 0, time.monotonic()
 
-    def finish(s, ending, *, final_ante, won=False, softlock=False, fault=None):
+    def finish(s, ending, *, final_ante, won=False, softlock=False, fault=None, extra=None):
+        """Records slot s's game; `extra` is what its environment adds to the record (default: the slot's current
+        environment's `record_extra`)."""
         nonlocal played
         g = slots[s]
         slots[s] = None
@@ -329,7 +331,8 @@ def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env
             "run_version": run_version, "action_layer": settings.action_layer(), "visible_state": visible.FORMAT,
             "eval_settings": settings.eval_settings(),
         }
-        extra = _extra(envs[s])
+        if extra is None:
+            extra = _extra(envs[s])
         if extra is not None:
             rec.update(extra)
         records.append(run_dir, rec)
@@ -345,6 +348,9 @@ def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env
     def env_fault(s, g, err, decided):
         """An attempt failed in the environment (`decided`: after the agent chose an action): replay from the start,
         or record the loss after MAX_REPLAYS replays."""
+        # What the failed attempt's environment adds to the record, taken before it is replaced: a final failure
+        # records it (a vanilla game's `vanilla` field of its last attempt).
+        extra = _extra(envs[s])
         _close(envs[s])
         envs[s] = env_factory(settings)
         msg = f"{type(err).__name__}: {err}"
@@ -355,7 +361,7 @@ def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env
         else:
             g.spent_decisions += decided
             finish(s, records.ENV_FAULT, final_ante=g.judge.ante if g.judge else 0,
-                   fault={"class": "env", "kind": "simulator_error", "message": msg})
+                   fault={"class": "env", "kind": "simulator_error", "message": msg}, extra=extra)
 
     def ask(live):
         """The agent's (actions, usage) for the games of `live`: one message for all, or one per decision."""
