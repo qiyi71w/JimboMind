@@ -62,10 +62,32 @@ def build_report(run_dir) -> dict:
         "gpu": sorted({r["gpu"] for r in rs if r["gpu"]}),
         # Runs from before the counting primitives (record-v1) recorded no use of them.
         "compute": _compute(rs) if run["record_format"] == records.RECORD_FORMAT else None,
+        "reorder_mask_check": mask_check_summary(rs) if run["action_layer"]["reorder_mask"] else None,
         "agent": run["agent"], "run_version": run["run_version"], "action_layer": run["action_layer"],
         "eval_settings": run["eval_settings"], "judge": run["judge"],
     }
     return out
+
+
+def mask_check_summary(rs) -> dict:
+    """The reorder mask's spot checks over a run's games (`jimbomind.maskcheck`): the share of decisions where the
+    joker reorder was masked (all and per deck), the steps the games took by themselves, the checks made, and the
+    games with a counterexample or whose checks stopped early."""
+    cs = [(r["opening"], r["reorder_mask_check"]) for r in rs if r.get("reorder_mask_check")]
+    decisions, masked = sum(c["decisions"] for _, c in cs), sum(c["masked"] for _, c in cs)
+    decks = {}
+    for d in DECKS:
+        mine = [c for o, c in cs if o["deck"] == d]
+        n = sum(c["decisions"] for c in mine)
+        decks[d] = sum(c["masked"] for c in mine) / n if n else None
+    return {"games": len(cs), "decisions": decisions, "masked": masked,
+            "masked_share": masked / decisions if decisions else None, "masked_share_by_deck": decks,
+            "auto_steps": sum(c.get("auto_steps", 0) for _, c in cs),
+            "checked": sum(c["checked"] for _, c in cs), "counterexamples": sum(c["counterexamples"] for _, c in cs),
+            "games_with_counterexamples": [{"id": o["id"], "findings": c["findings"]} for o, c in cs
+                                           if c["counterexamples"]][:20],
+            "games_checks_stopped": [{"id": o["id"], **c["broken"]} for o, c in cs if c["broken"]][:20],
+            "games_checks_stopped_count": sum(bool(c["broken"]) for _, c in cs)}
 
 
 def _compute(rs) -> dict:
@@ -111,6 +133,25 @@ def paired_report(run_a, run_b) -> dict:
             "standard_settings": _standard(ra) and _standard(rb)}
 
 
+def contrast_report(terms) -> dict:
+    """terms: [(weight, run directory)] of runs on the same openings. The paired contrast sum_i w_i x_i of their
+    per-opening outcomes (e.g. a difference of differences, or a mean of readings against another run's) with its
+    stratified interval and per-deck means."""
+    loaded = [(w, run_dir, *_outcomes(run_dir)) for w, run_dir in terms]
+    if len({json.dumps(r["panel"], sort_keys=True) for _, _, r, _ in loaded}) != 1:
+        raise SystemExit("contrasted runs must come from the same panel")
+    est, per_deck = stats.paired_contrast([(float(w), o) for w, _, _, o in loaded])
+    runs = [r for _, _, r, _ in loaded]
+    first = runs[0]
+    return {"terms": [{"weight": str(w), "run": str(d), "agent": r["agent"]} for w, d, r, _ in loaded],
+            "panel": first["panel"], "openings": len(loaded[0][3]), "contrast": est.as_dict(),
+            "decks": {d: {"games": per_deck[d][0], "mean": per_deck[d][1]} for d in DECKS},
+            "same_run_version": all(r["run_version"] == first["run_version"] for r in runs),
+            "same_eval_settings": all(r["eval_settings"] == first["eval_settings"]
+                                      and r["action_layer"] == first["action_layer"] for r in runs),
+            "standard_settings": all(_standard(r) for r in runs)}
+
+
 NOT_STANDARD = "not a standard reading (standard: the game's own softlocks kept, 3,000-action limit)"
 
 
@@ -143,9 +184,18 @@ def render(rep: dict) -> str:
         lines.append(f"decisions over the {1000 * c['outside_limit_seconds']:.0f} ms outside-primitive limit: "
                      f"{c['decisions_over_outside_limit']} of {c['decisions']} (in {c['games_over_outside_limit']} "
                      f"games; max {1000 * c['max_outside_seconds']:.1f} ms)")
+    m = rep.get("reorder_mask_check")
+    if m:
+        lines.append(render_mask_check(m))
     for f in rep["env_faults"]:
         lines.append(f"  env fault {f['id']}: {f['messages'][-1]}")
     return "\n".join(lines)
+
+
+def render_mask_check(m: dict) -> str:
+    return (f"reorder mask: {m['masked']} of {m['decisions']} decisions masked ({_pct(m['masked_share'])}), "
+            f"{m['auto_steps']} taken by the game itself; {m['checked']} spot checks, {m['counterexamples']} "
+            f"counterexamples, checks stopped early in {m['games_checks_stopped_count']} games")
 
 
 def render_paired(rep: dict) -> str:
@@ -158,4 +208,19 @@ def render_paired(rep: dict) -> str:
         lines.append(f"warning: {NOT_STANDARD}")
     for d, v in rep["decks"].items():
         lines.append(f"{d:<13} {v['games']:>5}  {100 * v['mean_difference']:+.1f} pp")
+    return "\n".join(lines)
+
+
+def render_contrast(rep: dict) -> str:
+    e = rep["contrast"]
+    terms = " ".join(f"{'+' if not t['weight'].startswith('-') else ''}{t['weight']}*[{t['run']}]"
+                     for t in rep["terms"])
+    lines = [f"paired contrast {terms}", f"over {rep['openings']} openings: {100 * e['value']:+.2f} pp  95% CI "
+                                         f"[{100 * e['ci95'][0]:+.2f}, {100 * e['ci95'][1]:+.2f}] pp"]
+    if not rep["same_run_version"] or not rep["same_eval_settings"]:
+        lines.append("warning: the runs differ in simulator version or evaluation settings")
+    if not rep["standard_settings"]:
+        lines.append(f"warning: {NOT_STANDARD}")
+    for d, v in rep["decks"].items():
+        lines.append(f"{d:<13} {v['games']:>5}  {100 * v['mean']:+.1f} pp")
     return "\n".join(lines)

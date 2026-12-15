@@ -17,6 +17,9 @@ judge sees the win (evaluation stops at the win), when the environment ends it, 
   is a loss listed as an environment fault, with every failure message kept for the defect register.
 
 A softlock (no legal action left) is an ordinary loss, not replayed.
+
+With the reorder mask on, each game is followed by the mask's spot checks (`jimbomind.maskcheck`, from the
+environment's `mask_check`), whose result goes into its record as `reorder_mask_check`.
 """
 import hashlib
 import hmac
@@ -252,6 +255,8 @@ def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env
     hctx = np.zeros((k, dims[4]), np.int32)
     rows = lambda s: (obs[s], sel[s], mask[s], specs[s], hctx[s])   # noqa: E731
     envs = [env_factory(settings) for _ in range(k)]
+    # The reorder mask's spot checks (`jimbomind.maskcheck`), one per slot, where the environment has them.
+    checks = [getattr(env_factory, "mask_check", lambda _: None)(settings) for _ in range(k)]
     slots = [None] * k
     seen = [None] * k   # the encoded visible state of each slot's game
     played, t_start = 0, time.monotonic()
@@ -275,6 +280,8 @@ def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env
             "run_version": run_version, "action_layer": settings.action_layer(), "visible_state": visible.FORMAT,
             "eval_settings": settings.eval_settings(),
         }
+        if checks[s] is not None:
+            rec["reorder_mask_check"] = checks[s].summary()
         records.append(run_dir, rec)
         played += 1
         if played % 100 == 0:
@@ -300,6 +307,8 @@ def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env
                 while slots[s] is None and pending:
                     g = slots[s] = pending.popleft()
                     g.t0 = time.monotonic()
+                    if checks[s] is not None:   # every attempt's record carries that attempt's checks
+                        checks[s].reset(g.opening.deck, g.opening.seed, g.opening.id)
                     try:
                         g.judge = Judge(envs[s].reset(g.opening.deck, g.opening.seed, rows(s)))
                         seen[s] = envs[s].visible()
@@ -341,6 +350,8 @@ def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env
                        fault={"class": "agent", "kind": "budget_exceeded",
                               "message": f"used {g.usage[_UNITS]:.6g} units of a {units:.6g}-unit budget"})
                 continue
+            if checks[s] is not None:
+                checks[s].decide(mask[s], a, picks)   # before the step: the decision's legal actions
             try:
                 info = envs[s].step(a, picks, rows(s))
             except _STOP:

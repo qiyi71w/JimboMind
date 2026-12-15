@@ -52,6 +52,25 @@ def cmd_paired(a):
     print(json.dumps(rep, indent=1) if a.json else report.render_paired(rep))
 
 
+def _term(text):
+    from fractions import Fraction
+
+    weight, sep, run = text.partition(":")
+    try:
+        if not sep or not run:
+            raise ValueError
+        return Fraction(weight), run
+    except (ValueError, ZeroDivisionError):
+        raise argparse.ArgumentTypeError(f"a term is WEIGHT:RUN (e.g. 1/3:runs/a), got {text!r}") from None
+
+
+def cmd_contrast(a):
+    from . import report
+
+    rep = report.contrast_report(a.terms)
+    print(json.dumps(rep, indent=1) if a.json else report.render_contrast(rep))
+
+
 def cmd_replay(a):
     from . import versions
     from .replay import matches, replay
@@ -73,6 +92,27 @@ def cmd_replay(a):
                   f"{res['n_actions']}")
     print(f"{len(ids) - bad} of {len(ids)} replays match")
     return 1 if bad else 0
+
+
+def cmd_mask_check(a):
+    from . import report, versions
+    from .harness import RUN_FILE
+    from .maskcheck import recheck
+
+    version = versions.simulator_version(a.sim_wheel)
+    run_file = Path(a.run) / RUN_FILE
+    if not run_file.is_file():
+        raise SystemExit(f"{a.run} is not an evaluation run: no {RUN_FILE}")
+    run = json.loads(run_file.read_text())
+    if not run["action_layer"]["reorder_mask"]:
+        raise SystemExit(f"{a.run} was played without the reorder mask")
+    rs = list(records.read(a.run).by_id.values())
+    for r in [run, *rs]:
+        if r["run_version"] != version:
+            raise SystemExit(f"{a.run} was played on simulator {r['run_version']}, the installed one is {version}")
+    rep = report.mask_check_summary([{**r, "reorder_mask_check": recheck(r)} for r in rs])
+    print(json.dumps(rep, indent=1) if a.json else report.render_mask_check(rep))
+    return 1 if rep["counterexamples"] or rep["games_checks_stopped_count"] else 0
 
 
 def cmd_panel(a):
@@ -251,12 +291,26 @@ def main(argv=None):
     pr.add_argument("--json", action="store_true")
     pr.set_defaults(fn=cmd_paired)
 
+    co = sub.add_parser("contrast", help="paired contrast sum w_i x_i of runs on the same openings, e.g. a "
+                                         "difference of differences or a mean of readings against another's")
+    co.add_argument("terms", nargs="+", type=_term, metavar="WEIGHT:RUN",
+                    help="weight (an integer, decimal or fraction such as 1/3) and run directory; put -- before the "
+                         "terms when a weight is negative")
+    co.add_argument("--json", action="store_true")
+    co.set_defaults(fn=cmd_contrast)
+
     rp = sub.add_parser("replay", help="replay recorded games from their records and compare the endings")
     rp.add_argument("run")
     rp.add_argument("--sim-wheel", required=True)
     rp.add_argument("--ids", nargs="*", help="opening ids (default: every naturally ended game)")
     rp.add_argument("--verbose", action="store_true")
     rp.set_defaults(fn=cmd_replay)
+
+    mk = sub.add_parser("mask-check", help="redo the reorder mask's spot checks of a run from its records")
+    mk.add_argument("run")
+    mk.add_argument("--sim-wheel", required=True)
+    mk.add_argument("--json", action="store_true")
+    mk.set_defaults(fn=cmd_mask_check)
 
     pa = sub.add_parser("panel", help="regenerate the development panel v1 manifest")
     pa.add_argument("--out")

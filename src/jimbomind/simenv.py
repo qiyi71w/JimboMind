@@ -48,9 +48,22 @@ class SimEnv:
         groups, _ = antezero_sim.balatro_obs_layout()
         counts = next(off for name, off, _, _ in groups if name == "counts")
         self._pack_col = counts + 6   # COUNT_NAMES[6]: the cards of the open pack
-        self._core = antezero_sim.BalatroCoreEnv(
-            max_steps=settings.action_limit, endless_ante=8, disable_softlocks=settings.disable_softlocks,
-            obs_hide_face_down=True, reorder_mask=settings.reorder_mask)
+        self._core = antezero_sim.BalatroCoreEnv(**self.options(settings))
+
+    @staticmethod
+    def options(settings: EvalSettings) -> dict:
+        """The wrapper's options under `settings`."""
+        return {"max_steps": settings.action_limit, "endless_ante": 8, "disable_softlocks": settings.disable_softlocks,
+                "obs_hide_face_down": True, "reorder_mask": settings.reorder_mask}
+
+    @classmethod
+    def mask_check(cls, settings: EvalSettings):
+        """The spot checks of the reorder mask (`jimbomind.maskcheck`) for one game slot; None with the mask off."""
+        if not settings.reorder_mask:
+            return None
+        from .maskcheck import MaskCheck
+
+        return MaskCheck(cls.options(settings), cls.dims(), GOLD)
 
     @staticmethod
     def dims():

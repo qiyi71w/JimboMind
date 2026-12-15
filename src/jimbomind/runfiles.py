@@ -16,6 +16,11 @@ holds:
   `train_win_mixed`: the sampled win rate of the last 2,000 finished training games, start-pool games included.
 - `evals.jsonl`: one line per finished development-panel evaluation (`evals/uNNNNN/`), with its timing and reading;
   a variant of the routine evaluation (`variant`, e.g. `softlocks-on`) has its own directory `evals/uNNNNN-<variant>/`.
+- `averages/uNNNNN.pt`: the equal-weight average of the kept checkpoints the specification's `average` names, played
+  as the `avg` variant at the target.
+
+A run that starts from another run's checkpoint (`source` in the specification) holds no log rows before it: its
+log.csv starts at the update after the source's.
 
 Appended lines are synced as they are written; a reader skips a last line an interrupted write left unfinished.
 """
@@ -43,9 +48,12 @@ EXIT_STOPPED = 143
 
 # The development panel at the target played again with `disable_softlocks` on (the routine reading keeps it off).
 SOFTLOCKS_ON = "softlocks-on"
+# The development panel at the target played by the average of the checkpoints the specification's `average` names.
+AVERAGE = "avg"
+AVERAGE_DIR = "averages"
 
-# Why a checkpoint was saved.
-ROLLING, MILESTONE, DECLARED, FINAL, STOPPED = "rolling", "milestone", "declared", "final", "stopped"
+# Why a checkpoint was saved; `source` is the other run's checkpoint a run started from.
+ROLLING, MILESTONE, DECLARED, FINAL, STOPPED, SOURCE = "rolling", "milestone", "declared", "final", "stopped", "source"
 KEPT_KINDS = (MILESTONE, DECLARED, FINAL)
 
 # Fields of the specification a resume may change.
@@ -54,6 +62,10 @@ MUTABLE = ("target_updates",)
 
 def kept_name(update: int) -> str:
     return f"{KEPT_DIR}/ckpt_u{update:05d}.pt"
+
+
+def average_name(update: int) -> str:
+    return f"{AVERAGE_DIR}/u{update:05d}.pt"
 
 
 def eval_name(update: int, variant: str | None = None) -> str:
@@ -117,8 +129,9 @@ class Schedule:
     A checkpoint is saved when `checkpoint_minutes` of wall time have passed since the last save (rolling), at every
     multiple of `milestone_every` updates, at each declared update, at the target (final) and when the run is told to
     stop. The evaluation runs after the checkpoints at every multiple of `eval_every` and at the target; once when
-    both fall on the same update. With `softlocks_on_at_end` the target's checkpoint is also played with
-    `disable_softlocks` on, after its routine evaluation."""
+    both fall on the same update. At the target, after its routine evaluation, the average of the kept checkpoints of
+    the `average` updates is played (`AVERAGE`), then with `softlocks_on_at_end` the target's checkpoint once more
+    with `disable_softlocks` on."""
     target_updates: int
     checkpoint_minutes: float = 30.0
     milestone_every: int = 1000
@@ -126,6 +139,15 @@ class Schedule:
     eval_every: int = 1000
     eval_at_end: bool = True
     softlocks_on_at_end: bool = False
+    average: tuple = ()
+
+    def __post_init__(self):
+        kept = [u for u in self.average if u in self.declared or u == self.target_updates
+                or (self.milestone_every and u % self.milestone_every == 0)]
+        if self.average and (kept != list(self.average) or max(self.average) > self.target_updates
+                             or min(self.average) < 1 or len(self.average) < 2):
+            raise ValueError(f"average {list(self.average)}: two or more updates up to the target, each a declared, "
+                             f"milestone or the target's checkpoint (kept to the end)")
 
     @classmethod
     def from_spec(cls, spec: dict) -> "Schedule":
@@ -135,7 +157,8 @@ class Schedule:
                    milestone_every=int(spec.get("milestone_every", 1000)),
                    declared=tuple(sorted(int(u) for u in spec.get("declared_updates", ()))),
                    eval_every=int(ev.get("every", 1000)), eval_at_end=bool(ev.get("at_end", True)),
-                   softlocks_on_at_end=bool(ev.get("softlocks_on_at_end", False)))
+                   softlocks_on_at_end=bool(ev.get("softlocks_on_at_end", False)),
+                   average=tuple(sorted({int(u) for u in spec.get("average", ())})))
 
     def kinds(self, update: int, minutes_since_save: float, stopping: bool = False) -> list:
         out = []
@@ -159,10 +182,11 @@ class Schedule:
 
     def evals_due(self, update: int) -> list:
         """The evaluations of the checkpoint of `update`, in the order they run: the routine one (variant None) and,
-        at the target with `softlocks_on_at_end`, the `SOFTLOCKS_ON` one."""
+        at the target, the `AVERAGE` one with `average` and the `SOFTLOCKS_ON` one with `softlocks_on_at_end`."""
         out = [None] if self.eval_due(update) else []
-        if self.softlocks_on_at_end and update == self.target_updates:
-            out.append(SOFTLOCKS_ON)
+        if update == self.target_updates:
+            out += [AVERAGE] if self.average else []
+            out += [SOFTLOCKS_ON] if self.softlocks_on_at_end else []
         return out
 
 
@@ -208,8 +232,9 @@ def log_rows(text: str) -> list:
 
 @dataclass
 class Continuity:
-    """Whether a run's updates count without a gap or a repeat: log.csv holds updates 1..N once each, and each
-    resumed segment started at the update and next game seed of a checkpoint saved before it."""
+    """Whether a run's updates count without a gap or a repeat: log.csv holds updates b+1..N once each, b being the
+    update the first segment started from (0, or a source checkpoint's), and each later segment, and a first one from
+    a source, started at the update and next game seed of a checkpoint on record."""
     ok: bool
     updates: int
     problems: list = field(default_factory=list)
@@ -222,15 +247,18 @@ def check_continuity(run_dir) -> Continuity:
         rows = log_rows((run_dir / LOG).read_text(encoding="utf-8"))
     except FileNotFoundError:
         rows = []
+    starts = [s for s in read_jsonl(run_dir / SEGMENTS) if s.get("event") == "start"]
+    base = int(starts[0]["update"]) if starts else 0
     ups = [int(float(r["update"])) for r in rows]
-    if ups != list(range(1, len(ups) + 1)):
+    if ups != list(range(base + 1, base + len(ups) + 1)):
         seen, dups = set(), []
         for u in ups:
             if u in seen:
                 dups.append(u)
             seen.add(u)
-        gaps = sorted(set(range(1, max(ups, default=0) + 1)) - seen)
-        problems.append(f"log.csv updates not 1..{len(ups)} once each: repeated {dups[:10]}, missing {gaps[:10]}")
+        gaps = sorted(set(range(base + 1, max(ups, default=base) + 1)) - seen)
+        problems.append(f"log.csv updates not {base + 1}..{base + len(ups)} once each: repeated {dups[:10]}, "
+                        f"missing {gaps[:10]}")
     steps_per_update = None
     for r in rows:
         u, s = int(float(r["update"])), int(float(r["steps"]))
@@ -241,7 +269,6 @@ def check_continuity(run_dir) -> Continuity:
             break
     cks = read_jsonl(run_dir / CHECKPOINTS)
     saved = {(int(c["update"]), int(c["next_seed"])) for c in cks}
-    starts = [s for s in read_jsonl(run_dir / SEGMENTS) if s.get("event") == "start"]
     for i, s in enumerate(starts):
         u = int(s["update"])
         if i == 0 and u == 0:
@@ -249,12 +276,13 @@ def check_continuity(run_dir) -> Continuity:
         if (u, int(s["next_seed"])) not in saved:
             problems.append(f"segment {s.get('segment')} started at update {u}, next seed {s['next_seed']}: no "
                             f"checkpoint saved with those")
-        if int(s.get("log_rows", u)) != u:
+        if int(s.get("log_rows", u - base)) != u - base:
             problems.append(f"segment {s.get('segment')} started at update {u} with {s.get('log_rows')} log rows")
+    last = ups[-1] if ups else base
     latest = max((int(c["update"]) for c in cks), default=0)
-    if latest > (ups[-1] if ups else 0):
-        problems.append(f"log.csv ends at update {ups[-1] if ups else 0}, before the checkpoint of update {latest}")
-    return Continuity(not problems, ups[-1] if ups else 0, problems)
+    if latest > last:
+        problems.append(f"log.csv ends at update {last}, before the checkpoint of update {latest}")
+    return Continuity(not problems, last, problems)
 
 
 def progress_rows(run_dir) -> list:
