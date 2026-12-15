@@ -61,7 +61,7 @@
 | `hidden_check_resampled` | 两种 `reorder_mask` 设置下隐藏信息检验都实际重抽过 |
 | `missing_games` / `unplanned_records` | 计划中没有记录的局 / 不在计划中的记录 |
 | `diverged_games` | 局面或时间线顺序不一致、模拟器拒绝自己给出的动作、封装层与影子游戏不一致、封装层执行了非底层动作的局 |
-| `env_fault_games` | 原版执行出错或卡住、模拟器 panic、工作进程崩溃，从头重放 2 次后仍失败的局 |
+| `env_fault_games` | 原版执行出错或卡住、模拟器 panic、工作进程崩溃，共试 3 次（从头重放 2 次）都失败的局；几次失败的原因可以各不相同 |
 | `truncated_games` | 到动作上限仍未结束的局（没有观察到终局，不能算作完整的一局） |
 | `legal_set_mismatches` | 底层引擎与原版合法动作集合不同的决策点 |
 | `judge_disagreements` | 两侧判定器终局结果不同的局 |
@@ -121,7 +121,7 @@ jimbomind-parity version [--wheel PATH]
 python parity/client/replay.py --run RUN_DIR --game GAME_DIR --appdata APPDATA_DIR --mod-src MOD_DIR [--only ID ...]
 ```
 
-- `admission`：按计划把未记录的局分给 `--workers` 个子进程，每局一行追加到 `games-<k>.jsonl` 并同步到磁盘，最后写出 `report.json` 与 `report.txt`。`--wheel` 是被测模拟器的 wheel，必须给出。中断后对同一目录重跑即续跑，只补没有记录的局；设置、模拟器（提交与 wheel 的 SHA-256）、原版游戏文件或工具提交不同时拒绝运行。工作进程崩溃时，崩溃所在的局从头重放，同一局崩溃 3 次即记为环境故障；每次崩溃都计入按类别的故障统计（`worker_crash`）。`meta.json` 记下计划、设置、工具构建（可执行文件的 SHA-256、构建所用的 JimboMind 提交和编译器）、模拟器提交与 wheel 的 SHA-256，以及 `lua51.dll` 和游戏脚本的哈希。动作上限按底层动作（底层引擎一半）或封装层步数（封装层一半）计。
+- `admission`：按计划把未记录的局分给 `--workers` 个子进程，每局一行追加到 `games-<k>.jsonl` 并同步到磁盘，最后写出 `report.json` 与 `report.txt`。`--wheel` 是被测模拟器的 wheel，必须给出。中断后对同一目录重跑即续跑，只补没有记录的局；设置、模拟器（提交与 wheel 的 SHA-256）、原版游戏文件或工具提交不同时拒绝运行。每局最多试 3 次，环境故障和工作进程崩溃共用这 3 次：子进程在每次尝试开始和出故障时各追加一行到 `attempts-<k>.jsonl` 并同步到磁盘，子进程崩溃时父进程把这次尝试记为 `worker_crash`，换新的子进程从下一次尝试接着打。3 次都失败的局记为环境故障，写到 `games-given-up.jsonl`（崩溃在最后一次时）或该子进程的 `games-<k>.jsonl`。每次失败的尝试都留在该局记录的 `faults` 中，计入按类别的故障统计 `faults_by_kind`，后来通过了的局也一样。`meta.json` 记下计划、设置、工具构建（可执行文件的 SHA-256、构建所用的 JimboMind 提交和编译器）、模拟器提交与 wheel 的 SHA-256，以及 `lua51.dll` 和游戏脚本的哈希。动作上限按底层动作（底层引擎一半）或封装层步数（封装层一半）计。测试故障路径时可设环境变量 `JIMBOMIND_PARITY_INJECT_FAULTS`（如 `b_red/wrapper/000@1=fault,b_red/wrapper/000@2=crash`），让指定局的第几次尝试以环境故障（类别 `injected`）结束或让子进程直接中止；这样的运行只用于测试。
 - `report`：重新汇总已有记录。
 - `diagnose`：在 `jimbomind eval` 的运行目录上统计封装层诊断（代理）。逐局按记录的评测设置在封装层上重放，不论结局：智能体或环境故障结束的局重放到故障为止，按结局列出记录数。记录的模拟器提交必须与工具编译时的提交相同。
 - `fixtures-build`、`fixtures-run`：做出残局夹具、在三层上检查（见上）。`fixtures-run` 的 `--wheel` 同 `admission`，只用来标识被测模拟器。

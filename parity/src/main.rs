@@ -55,9 +55,13 @@ use crate::vanilla::Vanilla;
 pub const FORK_REPO: &str = "https://github.com/qiyi71w/antezero";
 pub const FORK_COMMIT: &str = "424b8210e83dfd533b8e994e6530019596acc850";
 
-/// A game that ends in an environment fault, or crashes its worker process, is replayed from the start at most
-/// twice.
+/// A game is played at most this many times: one that ends in an environment fault, or crashes its worker
+/// process, is replayed from the start at most twice, whichever way its attempts failed.
 const MAX_ATTEMPTS: usize = 3;
+
+/// Faults to inject, for testing the fault paths: `ID@ATTEMPT=fault` makes that attempt of game `ID` end in an
+/// environment fault (kind `injected`), `ID@ATTEMPT=crash` aborts its worker; entries are separated by commas.
+const INJECT_FAULTS: &str = "JIMBOMIND_PARITY_INJECT_FAULTS";
 
 /// The settings of an admission run.
 #[derive(Clone, Debug)]
@@ -195,17 +199,94 @@ fn history_path(out: &Path, id: &str) -> PathBuf {
 	out.join("histories").join(format!("{}.txt", id.replace('/', "_")))
 }
 
-/// Plays one planned game (replaying it from the start after an environment fault, at most twice) and returns
-/// its record.
-fn run_game(vanilla: &mut Option<Vanilla>, pg: &PlannedGame, opts: &Opts, out: &Path) -> Value {
-	let mut faults = Vec::new();
-	for attempt in 1..=MAX_ATTEMPTS {
+/// The attempts log of worker `shard`: one line when an attempt of a game starts and one when it fails (a fault the
+/// worker caught, or, written by the parent, the crash of the worker).
+fn attempts_path(out: &Path, shard: usize) -> PathBuf {
+	out.join(format!("attempts-{shard}.jsonl"))
+}
+
+/// The failed attempts of each game so far, from every worker's attempts log, as the faults of a game record, in
+/// attempt order: a fault logged for an attempt, or a worker crash for one that started and never ended. Called
+/// while no worker plays the games asked about, so an attempt without an end is one its worker did not survive.
+fn failed_attempts(out: &Path) -> Result<BTreeMap<String, Vec<Value>>, String> {
+	let mut attempts: BTreeMap<String, BTreeMap<u64, Option<Value>>> = BTreeMap::new();
+	let entries = fs::read_dir(out).map_err(|e| format!("{}: {e}", out.display()))?;
+	for path in entries.filter_map(Result::ok).map(|e| e.path()) {
+		let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+		if !(name.starts_with("attempts-") && name.ends_with(".jsonl")) {
+			continue;
+		}
+		let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+		// A line an interrupted append left unfinished is no event.
+		for e in text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+			let (Some(id), Some(attempt)) = (e["id"].as_str(), e["attempt"].as_u64()) else {
+				continue;
+			};
+			let slot = attempts.entry(id.to_string()).or_default().entry(attempt).or_default();
+			if e["event"] == "fault" {
+				*slot = Some(json!({"attempt": attempt, "kind": e["kind"], "detail": e["detail"]}));
+			}
+		}
+	}
+	Ok(attempts
+		.into_iter()
+		.map(|(id, by_attempt)| {
+			let faults = by_attempt
+				.into_iter()
+				.map(|(attempt, fault)| {
+					fault.unwrap_or_else(
+						|| json!({"attempt": attempt, "kind": "worker_crash", "detail": "no exit status recorded"}),
+					)
+				})
+				.collect();
+			(id, faults)
+		})
+		.collect())
+}
+
+/// The injected outcome of attempt `attempt` of game `id` in `spec`, the value of [`INJECT_FAULTS`].
+fn injected<'s>(spec: &'s str, id: &str, attempt: usize) -> Option<&'s str> {
+	let key = format!("{id}@{attempt}");
+	spec.split(',')
+		.filter_map(|e| e.trim().split_once('='))
+		.find(|(at, _)| *at == key)
+		.map(|(_, what)| what)
+}
+
+/// Plays one planned game and returns its record. `faults` are the game's failed attempts so far (each logged
+/// attempt that ended in a fault or crashed its worker); the game is replayed from the start until an attempt does
+/// not fault, [`MAX_ATTEMPTS`] attempts in all. `log` receives each attempt's start and fault before the next step,
+/// so that a crash of this process leaves the attempt counted. `inject` is the value of [`INJECT_FAULTS`].
+fn run_game(
+	vanilla: &mut Option<Vanilla>,
+	pg: &PlannedGame,
+	opts: &Opts,
+	out: &Path,
+	mut faults: Vec<Value>,
+	log: &mut dyn FnMut(&Value) -> io::Result<()>,
+	inject: &str,
+) -> io::Result<Value> {
+	for attempt in faults.len() + 1..=MAX_ATTEMPTS {
+		log(&json!({"id": pg.id, "attempt": attempt, "event": "start"}))?;
 		let t0 = Instant::now();
+		let mut fail = |kind: &str, detail: String, faults: &mut Vec<Value>| {
+			log(&json!({"id": pg.id, "attempt": attempt, "event": "fault", "kind": kind, "detail": detail}))?;
+			faults.push(json!({"attempt": attempt, "kind": kind, "detail": detail}));
+			io::Result::Ok(())
+		};
+		match injected(inject, &pg.id, attempt) {
+			Some("crash") => std::process::abort(),
+			Some(what) => {
+				fail("injected", format!("{INJECT_FAULTS}: {what}"), &mut faults)?;
+				continue;
+			}
+			None => {}
+		}
 		if vanilla.is_none() {
 			match Vanilla::new() {
 				Ok(v) => *vanilla = Some(v),
 				Err(f) => {
-					faults.push(json!({"attempt": attempt, "kind": f.kind(), "detail": f.to_string()}));
+					fail(f.kind(), f.to_string(), &mut faults)?;
 					continue;
 				}
 			}
@@ -224,7 +305,7 @@ fn run_game(vanilla: &mut Option<Vanilla>, pg: &PlannedGame, opts: &Opts, out: &
 					.cloned()
 					.or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_string()))
 					.unwrap_or_else(|| "a panic".into());
-				faults.push(json!({"attempt": attempt, "kind": "sim_panic", "detail": detail}));
+				fail("sim_panic", detail, &mut faults)?;
 				*vanilla = None;
 				continue;
 			}
@@ -250,7 +331,7 @@ fn run_game(vanilla: &mut Option<Vanilla>, pg: &PlannedGame, opts: &Opts, out: &
 				("diverged", json!({"kind": kind, "detail": detail, "history": history}))
 			}
 			Some(Stop::Fault { kind, detail }) => {
-				faults.push(json!({"attempt": attempt, "kind": kind, "detail": detail}));
+				fail(kind, detail.clone(), &mut faults)?;
 				*vanilla = None;
 				if attempt < MAX_ATTEMPTS {
 					continue;
@@ -262,12 +343,17 @@ fn run_game(vanilla: &mut Option<Vanilla>, pg: &PlannedGame, opts: &Opts, out: &
 		rec.insert("divergence".into(), divergence);
 		rec.insert("attempts".into(), json!(attempt));
 		rec.insert("faults".into(), Value::Array(faults));
-		return base_record(pg, rec);
+		return Ok(base_record(pg, rec));
 	}
+	Ok(given_up(pg, faults))
+}
+
+/// The record of a game whose every attempt failed: an environment fault carrying the failures.
+fn given_up(pg: &PlannedGame, faults: Vec<Value>) -> Value {
 	let mut rec = Map::new();
 	rec.insert("outcome".into(), Value::from("env_fault"));
 	rec.insert("end".into(), Value::from("fault"));
-	rec.insert("attempts".into(), json!(MAX_ATTEMPTS));
+	rec.insert("attempts".into(), json!(faults.len()));
 	rec.insert("faults".into(), Value::Array(faults));
 	base_record(pg, rec)
 }
@@ -423,7 +509,7 @@ fn cmd_admission(a: &Args) -> Result<ExitCode, Box<dyn Error>> {
 	let only = a.values("--only");
 	let exe = std::env::current_exe()?;
 	loop {
-		give_up_crashed(&out, &games)?;
+		give_up(&out, &games)?;
 		let done: BTreeSet<String> = read_records(&out)?
 			.iter()
 			.filter_map(|r| r["id"].as_str().map(String::from))
@@ -445,7 +531,6 @@ fn cmd_admission(a: &Args) -> Result<ExitCode, Box<dyn Error>> {
 		for k in 0..workers.min(pending.len()) {
 			let ids: Vec<&str> = pending.iter().skip(k).step_by(workers).map(|g| g.id.as_str()).collect();
 			fs::write(out.join(format!("assign-{k}.txt")), ids.join("\n") + "\n")?;
-			fs::write(out.join(format!("started-{k}.txt")), "")?;
 			let child = Command::new(&exe)
 				.args(["worker", "--out"])
 				.arg(&out)
@@ -470,69 +555,51 @@ fn cmd_admission(a: &Args) -> Result<ExitCode, Box<dyn Error>> {
 	Ok(if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
-/// The worker crashes so far: each crashed game's id with the exit statuses (`crashes.jsonl`).
-fn read_crashes(out: &Path) -> Result<BTreeMap<String, Vec<String>>, String> {
-	let mut crashes: BTreeMap<String, Vec<String>> = BTreeMap::new();
-	let Ok(text) = fs::read_to_string(out.join("crashes.jsonl")) else {
-		return Ok(crashes);
-	};
-	for line in text.lines().filter(|l| !l.is_empty()) {
-		let c: Value = serde_json::from_str(line).map_err(|e| format!("crashes.jsonl: {e}"))?;
-		let id = c["id"].as_str().ok_or("crashes.jsonl: a crash without an id")?;
-		crashes
-			.entry(id.to_string())
-			.or_default()
-			.push(c["status"].as_str().unwrap_or("?").to_string());
-	}
-	Ok(crashes)
-}
-
-/// Records that worker `shard` crashed (exit `status`) in the game it started last without recording it.
+/// Records that worker `shard` crashed (exit `status`) in the attempt it started last and never ended, as that
+/// attempt's fault in its attempts log.
 fn record_crash(out: &Path, shard: usize, status: &str) -> Result<(), Box<dyn Error>> {
-	let done: BTreeSet<String> = read_records(out)?
+	let done = recorded(out)?;
+	let log = fs::read_to_string(attempts_path(out, shard)).unwrap_or_default();
+	let events: Vec<Value> = log.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+	let ended = |e: &Value| {
+		events
+			.iter()
+			.any(|f| f["event"] == "fault" && f["id"] == e["id"] && f["attempt"] == e["attempt"])
+	};
+	let open = events
 		.iter()
-		.filter_map(|r| r["id"].as_str().map(String::from))
-		.collect();
-	let started = fs::read_to_string(out.join(format!("started-{shard}.txt")))?;
-	let id = started
-		.lines()
-		.rfind(|id| !id.is_empty() && !done.contains(*id))
+		.rfind(|e| e["event"] == "start" && !done.contains(e["id"].as_str().unwrap_or("")) && !ended(e))
 		.ok_or_else(|| format!("worker {shard} exited with {status} outside a game"))?;
-	let mut f = OpenOptions::new()
-		.create(true)
-		.append(true)
-		.open(out.join("crashes.jsonl"))?;
-	writeln!(f, "{}", json!({"id": id, "status": status}))?;
+	let mut f = open_records(&attempts_path(out, shard))?;
+	let crash = json!({"id": open["id"], "attempt": open["attempt"], "event": "fault", "kind": "worker_crash",
+		"detail": status});
+	writeln!(f, "{crash}")?;
 	f.sync_data()?;
 	Ok(())
 }
 
-/// Records each game that crashed its worker [`MAX_ATTEMPTS`] times as an environment fault.
-fn give_up_crashed(out: &Path, games: &[PlannedGame]) -> Result<(), Box<dyn Error>> {
-	let done: BTreeSet<String> = read_records(out)?
+/// The ids of the recorded games.
+fn recorded(out: &Path) -> Result<BTreeSet<String>, String> {
+	Ok(read_records(out)?
 		.iter()
 		.filter_map(|r| r["id"].as_str().map(String::from))
-		.collect();
-	for (id, statuses) in read_crashes(out)? {
-		if statuses.len() < MAX_ATTEMPTS || done.contains(&id) {
+		.collect())
+}
+
+/// Records each unrecorded game whose [`MAX_ATTEMPTS`] attempts all failed, however each failed, as an environment
+/// fault.
+fn give_up(out: &Path, games: &[PlannedGame]) -> Result<(), Box<dyn Error>> {
+	let done = recorded(out)?;
+	for (id, faults) in failed_attempts(out)? {
+		if faults.len() < MAX_ATTEMPTS || done.contains(&id) {
 			continue;
 		}
 		let pg = games
 			.iter()
 			.find(|g| g.id == id)
 			.ok_or_else(|| format!("{id} is not planned"))?;
-		let faults: Vec<Value> = statuses
-			.iter()
-			.enumerate()
-			.map(|(i, s)| json!({"attempt": i + 1, "kind": "worker_crash", "detail": s}))
-			.collect();
-		let mut rec = Map::new();
-		rec.insert("outcome".into(), Value::from("env_fault"));
-		rec.insert("end".into(), Value::from("fault"));
-		rec.insert("attempts".into(), json!(statuses.len()));
-		rec.insert("faults".into(), Value::Array(faults));
-		let mut f = open_records(&out.join("games-crashed.jsonl"))?;
-		writeln!(f, "{}", serde_json::to_string(&base_record(pg, rec))?)?;
+		let mut f = open_records(&out.join("games-given-up.jsonl"))?;
+		writeln!(f, "{}", serde_json::to_string(&given_up(pg, faults))?)?;
 		f.sync_data()?;
 	}
 	Ok(())
@@ -564,18 +631,22 @@ fn cmd_worker(a: &Args) -> Result<ExitCode, Box<dyn Error>> {
 	let games = planned(&meta)?;
 	let ids = fs::read_to_string(out.join(format!("assign-{shard}.txt")))?;
 	let mut file = open_records(&out.join(format!("games-{shard}.jsonl")))?;
-	let mut started = OpenOptions::new()
-		.append(true)
-		.open(out.join(format!("started-{shard}.txt")))?;
+	let mut attempts = open_records(&attempts_path(&out, shard))?;
+	// No other worker plays these games, and no attempt of them is running.
+	let mut failed = failed_attempts(&out)?;
+	let mut log = |e: &Value| {
+		writeln!(attempts, "{e}")?;
+		attempts.sync_data()
+	};
+	let inject = std::env::var(INJECT_FAULTS).unwrap_or_default();
 	let mut vanilla = None;
 	for id in ids.lines().filter(|l| !l.is_empty()) {
 		let pg = games
 			.iter()
 			.find(|g| g.id == id)
 			.ok_or_else(|| format!("{id} is not planned"))?;
-		writeln!(started, "{id}")?;
-		started.sync_data()?;
-		let rec = run_game(&mut vanilla, pg, &opts, &out);
+		let prior = failed.remove(id).unwrap_or_default();
+		let rec = run_game(&mut vanilla, pg, &opts, &out, prior, &mut log, &inject)?;
 		writeln!(file, "{}", serde_json::to_string(&rec)?)?;
 		file.sync_data()?;
 		println!(
@@ -594,31 +665,17 @@ fn cmd_worker(a: &Args) -> Result<ExitCode, Box<dyn Error>> {
 fn write_report(out: &Path, games: &[PlannedGame]) -> Result<bool, Box<dyn Error>> {
 	let meta = read_meta(out)?;
 	let records = read_records(out)?;
-	let mut faults: Vec<Value> = records
+	// Every failed attempt of a recorded game, caught or a crash of its worker, is among its record's faults.
+	let faults: Vec<Value> = records
 		.iter()
-		.flat_map(|r| r["faults"].as_array().cloned().unwrap_or_default())
-		.collect();
-	// A game given up after crashing its worker carries its crashes as faults; the others were replayed.
-	let given_up: BTreeSet<&str> = records
-		.iter()
-		.filter(|r| {
-			r["faults"]
-				.as_array()
-				.into_iter()
-				.flatten()
-				.any(|f| f["kind"] == "worker_crash")
+		.flat_map(|r| {
+			let faults = r["faults"].as_array().cloned().unwrap_or_default();
+			faults.into_iter().map(|mut f| {
+				f["game"] = r["id"].clone();
+				f
+			})
 		})
-		.filter_map(|r| r["id"].as_str())
 		.collect();
-	for (id, statuses) in read_crashes(out)? {
-		if !given_up.contains(id.as_str()) {
-			faults.extend(
-				statuses
-					.into_iter()
-					.map(|s| json!({"kind": "worker_crash", "detail": s, "game": id})),
-			);
-		}
-	}
 	let rep = report::admission(&records, games, &meta, &faults);
 	fs::write(out.join("report.json"), serde_json::to_string_pretty(&rep)? + "\n")?;
 	let text = report::render_admission(&rep);
@@ -804,7 +861,101 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-	use super::lua_long_string;
+	use super::*;
+
+	/// An empty directory of its own for a run.
+	fn scratch(name: &str) -> PathBuf {
+		let dir = std::env::temp_dir().join(format!("jimbomind-parity-{name}-{}", std::process::id()));
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).expect("a scratch directory");
+		dir
+	}
+
+	fn log(out: &Path, shard: usize, events: &[Value]) {
+		let mut f = open_records(&attempts_path(out, shard)).expect("an attempts log");
+		for e in events {
+			writeln!(f, "{e}").expect("written");
+		}
+	}
+
+	fn start(id: &str, attempt: usize) -> Value {
+		json!({"id": id, "attempt": attempt, "event": "start"})
+	}
+
+	fn fault(id: &str, attempt: usize, kind: &str) -> Value {
+		json!({"id": id, "attempt": attempt, "event": "fault", "kind": kind, "detail": "test"})
+	}
+
+	fn kinds(faults: &Value) -> Vec<&str> {
+		let faults = faults.as_array().expect("a list of faults");
+		faults.iter().map(|f| f["kind"].as_str().unwrap_or("?")).collect()
+	}
+
+	fn opts() -> Opts {
+		Opts {
+			max_steps: 3000,
+			inject_rate: 0.15,
+			resamples: 2,
+		}
+	}
+
+	#[test]
+	fn a_game_that_faulted_and_then_crashed_its_worker_has_one_attempt_left() {
+		let out = scratch("mixed");
+		let games = plan::plan(2);
+		let pg = &games[0];
+		log(
+			&out,
+			0,
+			&[start(&pg.id, 1), fault(&pg.id, 1, "sim_panic"), start(&pg.id, 2)],
+		);
+		record_crash(&out, 0, "exit code: 3").expect("the crash is the game's");
+		let prior = failed_attempts(&out)
+			.expect("the logs read")
+			.remove(&pg.id)
+			.expect("its failures");
+		assert_eq!(kinds(&Value::Array(prior.clone())), ["sim_panic", "worker_crash"]);
+
+		// The last attempt faults too (injected, so no vanilla game is needed): the game is given up.
+		let mut events = Vec::new();
+		let mut keep = |e: &Value| {
+			events.push(e.clone());
+			Ok(())
+		};
+		let inject = format!("{}@3=fault", pg.id);
+		let rec = run_game(&mut None, pg, &opts(), &out, prior, &mut keep, &inject).expect("played");
+		assert_eq!(rec["outcome"], "env_fault");
+		assert_eq!(rec["attempts"], 3);
+		assert_eq!(kinds(&rec["faults"]), ["sim_panic", "worker_crash", "injected"]);
+		assert_eq!(events.len(), 2, "one more attempt, started and faulted: {events:?}");
+		fs::remove_dir_all(&out).expect("cleaned up");
+	}
+
+	#[test]
+	fn a_game_whose_attempts_all_failed_across_workers_is_given_up_with_every_failure() {
+		let out = scratch("given-up");
+		let games = plan::plan(2);
+		let id = games[1].id.as_str();
+		log(&out, 0, &[start(id, 1), fault(id, 1, "vanilla_error")]);
+		log(&out, 1, &[start(id, 2)]);
+		record_crash(&out, 1, "exit code: 3").expect("the crash is the game's");
+		// A worker killed with its parent leaves an attempt without an end: a crash too.
+		log(&out, 2, &[start(id, 3)]);
+		give_up(&out, &games).expect("given up");
+		let recs = read_records(&out).expect("the records read");
+		assert_eq!(recs.len(), 1);
+		assert_eq!(recs[0]["id"], id);
+		assert_eq!(recs[0]["attempts"], 3);
+		assert_eq!(
+			kinds(&recs[0]["faults"]),
+			["vanilla_error", "worker_crash", "worker_crash"]
+		);
+		assert!(
+			record_crash(&out, 1, "exit code: 3").is_err(),
+			"no attempt is open in that worker"
+		);
+		fs::remove_dir_all(&out).expect("cleaned up");
+	}
 
 	#[test]
 	fn a_long_string_closes_where_the_text_ends() {
