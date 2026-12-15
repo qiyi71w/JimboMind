@@ -22,14 +22,20 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from . import budget, panel, records, visible
+from . import budget, judge, panel, records, visible
+from .harness import agent_seed
 from .invariance import RESULT_FORMAT as INVARIANCE_FORMAT
 from .simenv import EvalSettings
+
+# The project's public repository: a commitment counts as published once it is in a commit there.
+PUBLIC_REPOSITORY = "https://github.com/qiyi71w/JimboMind"
 
 GENERATOR = "heldout-v1"
 PER_DECK = 1000
@@ -66,7 +72,12 @@ VENUES = ("simulator", "vanilla")
 # The hidden-information invariance check of a formal evaluation: 20 points per deck, 4 perturbations each.
 INVARIANCE_POINTS = 20 * len(panel.DECKS)
 INVARIANCE_PERTURBATIONS = 4
+# The endgame-fixture evidence holds while the parity tool build and the game files are the ones it was run with (the
+# fixtures report's tool identity), the judge is the one it checked and the modded client ran the pinned mods. A new
+# judge version means rerunning the fixtures and the manual playthrough, then naming that judge here.
 FIXTURES_VERSION = "endgame-fixtures-v1"
+FIXTURES_JUDGE = "judge-v1"
+MOD_PINS = {"lovely": "Lovely 0.9.0", "smods": "1.0.0~BETA-1503a", "balatrobot": "1.5.2"}
 
 
 class Refused(Exception):
@@ -110,6 +121,12 @@ def eval_salt(salt: bytes) -> str:
     """The evaluation salt (hex, `jimbomind eval --salt`) of every simulator run on the batch: derived from the batch
     salt, so the agents' random seeds and the play order were fixed by the commitment too."""
     return hmac.new(salt, f"jimbomind/{GENERATOR}/eval".encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def check_salt(salt: bytes) -> str:
+    """The salt (hex, `jimbomind invariance --salt`) of the batch's invariance and decode round-trip checks: derived
+    from the batch salt, so a result carrying it was run for this batch, after the batch was generated."""
+    return hmac.new(salt, f"jimbomind/{GENERATOR}/checks".encode(), hashlib.sha256).hexdigest()[:32]
 
 
 def batch_panel_name(number: int) -> str:
@@ -378,9 +395,25 @@ def _git(repo, *args):
     return subprocess.run(["git", "-C", str(repo), *args], capture_output=True)
 
 
+def _repository_id(url: str) -> str:
+    """A repository URL compared without credentials, port, case, a trailing slash or ".git"; scp-style
+    "user@host:owner/repo" and ssh:// URLs read as https://host/owner/repo. A local path stays a path."""
+    url = url.strip()
+    scp = re.fullmatch(r"[\w.-]+@([\w.-]+):(?!//)(.+)", url)
+    if scp:
+        url = f"https://{scp.group(1)}/{scp.group(2)}"
+    else:
+        parts = urlsplit(url)
+        if parts.scheme and parts.hostname:
+            url = f"https://{parts.hostname}{parts.path}"
+    url = url.rstrip("/")
+    return (url[:-4] if url.endswith(".git") else url).lower()
+
+
 def record_publication(store: Store, n, repo, commit, path) -> dict:
     """Records that the commitment is published: `path` (relative to the repository root) in `commit` of the local
-    clone `repo` holds exactly the commitment, and the commit is on a remote-tracking branch."""
+    clone `repo` holds exactly the commitment, and the commit is on a remote-tracking branch of a remote that is the
+    project's public repository (`PUBLIC_REPOSITORY`). Remote URLs are compared, never stored or shown."""
     rec = store.load(n)
     _require_state(rec, COMMITTED)
     data = store.commitment_path(n).read_bytes()
@@ -393,12 +426,15 @@ def record_publication(store: Store, n, repo, commit, path) -> dict:
         raise Refused(f"{path} is not in commit {full[:12]}")
     if shown.stdout != data:
         raise Refused(f"{path} in commit {full[:12]} is not this batch's commitment")
-    remote = [b.strip() for b in _git(repo, "branch", "-r", "--contains", full).stdout.decode().splitlines()
-              if b.strip() and "->" not in b]
-    if not remote:
-        raise Refused(f"commit {full[:12]} is on no remote-tracking branch: push it and fetch, then record it")
-    url = _git(repo, "remote", "get-url", remote[0].split("/")[0]).stdout.decode().strip()
-    rec["publication"] = {"repository": url, "branches": remote, "commit": full, "path": path,
+    public = _repository_id(PUBLIC_REPOSITORY)
+    branches = [b.strip() for b in _git(repo, "branch", "-r", "--contains", full).stdout.decode().splitlines()
+                if b.strip() and "->" not in b]
+    branches = [b for b in branches
+                if _repository_id(_git(repo, "remote", "get-url", b.split("/")[0]).stdout.decode()) == public]
+    if not branches:
+        raise Refused(f"commit {full[:12]} is not on a branch of the project's public repository {PUBLIC_REPOSITORY}:"
+                      " push it there and fetch, then record it")
+    rec["publication"] = {"repository": PUBLIC_REPOSITORY, "branches": branches, "commit": full, "path": path,
                           "committed_at": _git(repo, "show", "-s", "--format=%cI", full).stdout.decode().strip(),
                           "commitment_sha256": _sha256(data), "recorded_at": _now()}
     store.save(rec)
@@ -461,9 +497,10 @@ def _first_json(text):
     return json.JSONDecoder().raw_decode(text.lstrip())[0]
 
 
-def _check_fixtures(fixtures_report, parity_identity, manual_confirmation):
-    _need(fixtures_report and parity_identity and manual_confirmation,
-          "needs the fixtures report, the identity of the parity tool in use and the manual playthrough record")
+def _check_fixtures(fixtures_report, parity_identity, client_meta, manual_confirmation):
+    _need(fixtures_report and parity_identity and client_meta and manual_confirmation,
+          "needs the fixtures report, the identity of the parity tool in use, the client identity of the fixtures run "
+          "and the manual playthrough record")
     rep = _read_json(fixtures_report)
     _need(rep["version"] == FIXTURES_VERSION and rep["passed"] is True and len(rep["fixtures"]) == 4,
           f"the fixtures report is not a passed {FIXTURES_VERSION} run of the 4 fixtures")
@@ -474,9 +511,19 @@ def _check_fixtures(fixtures_report, parity_identity, manual_confirmation):
           f"{now['tool']['exe_sha256'][:12]}: rerun the fixtures and the manual playthrough")
     _need(built.get("vanilla") is not None and built["vanilla"] == now.get("vanilla"),
           "the fixtures were run on other game files: rerun the fixtures and the manual playthrough")
+    _need(judge.JUDGE_VERSION == FIXTURES_JUDGE,
+          f"the fixtures checked {FIXTURES_JUDGE}, the judge is now {judge.JUDGE_VERSION}: rerun the fixtures and the "
+          "manual playthrough")
+    meta = _read_json(client_meta)
+    mods = {"lovely": meta["lovely"], "smods": meta["az_info"]["smods_version"],
+            "balatrobot": meta["balatrobot_python"]}
+    _need(mods == MOD_PINS, f"the fixtures' client ran {mods}, the pins are {MOD_PINS}: rerun the fixtures and the "
+                            "manual playthrough")
     _need(Path(manual_confirmation).is_file(), f"no manual playthrough record at {manual_confirmation}")
-    return (f"{FIXTURES_VERSION} passed on parity tool {built['tool']['exe_sha256'][:12]} and the same game files",
-            [evidence(fixtures_report), evidence(parity_identity), evidence(manual_confirmation)])
+    return (f"{FIXTURES_VERSION} passed on parity tool {built['tool']['exe_sha256'][:12]}, the same game files, "
+            f"{FIXTURES_JUDGE} and the pinned mods",
+            [evidence(fixtures_report), evidence(parity_identity), evidence(client_meta),
+             evidence(manual_confirmation)])
 
 
 def _invariance_problems(doc, identity):
@@ -501,14 +548,17 @@ def _roundtrip_problems(doc, identity):
     return [] if doc["passed"] is True and doc["differences"] == 0 else [f"{doc['differences']} differences"]
 
 
-def _check_per_agent(rec, paths, what, problems):
-    """Each agent of the batch needs one result in `paths` for its identity without problems."""
+def _check_per_agent(rec, paths, what, problems, salt):
+    """Each agent of the batch needs one result in `paths` for its identity, run with the batch's check salt, without
+    problems."""
     docs = [(p, _read_json(p)) for p in paths]
     used = []
     for role, a in sorted(rec["agents"].items()):
         mine = [(p, d) for p, d in docs if agent_sha256(d["agent"]) == a["sha256"]]
         _need(mine, f"{role}: no {what} result for agent {a['sha256'][:12]}")
-        found = [(p, problems(d, a["identity"])) for p, d in mine]
+        found = [(p, problems(d, a["identity"]) + ([] if d.get("salt") == salt else
+                                                     ["not run for this batch (salt is not its check salt)"]))
+                 for p, d in mine]
         good = [p for p, probs in found if not probs]
         _need(good, f"{role}: " + "; ".join(f"{p}: {', '.join(probs)}" for p, probs in found))
         used.append(good[0])
@@ -536,19 +586,23 @@ def _save_preflight(store, rec, phase, items, extra):
 
 
 def preflight_phase1(store: Store, n, *, invariance=(), roundtrip=(), fixtures_report=None, parity_identity=None,
-                     manual_confirmation=None) -> dict:
-    """The venue-independent checks, done before the first real use of the batch's openings: declared budgets
-    enforced, action limits frozen, endgame-fixture evidence present and applicable, zero-difference invariance and
-    decode round-trip checks for every agent of the batch, and the commitment published. Saved with the batch."""
+                     client_meta=None, manual_confirmation=None) -> dict:
+    """The venue-independent checks, done before the first real use of the batch's openings (only while it is
+    committed): declared budgets enforced, action limits frozen, endgame-fixture evidence present and applicable,
+    zero-difference invariance and decode round-trip checks run for this batch by every agent of the batch, and the
+    commitment published. Saved with the batch."""
     rec = store.load(n)
-    _require_state(rec, COMMITTED, CONSUMED)
+    _require_state(rec, COMMITTED)
+    salt = check_salt(store.salt(n))
     items = [
         _item("budget", lambda: _check_budget(rec)),
         _item("action_limit", lambda: _check_action_limit(store, rec)),
-        _item("endgame_fixtures", lambda: _check_fixtures(fixtures_report, parity_identity, manual_confirmation)),
+        _item("endgame_fixtures", lambda: _check_fixtures(fixtures_report, parity_identity, client_meta,
+                                                          manual_confirmation)),
         _item("invariance", lambda: _check_per_agent(rec, invariance, "hidden-information invariance",
-                                                     _invariance_problems)),
-        _item("decode_roundtrip", lambda: _check_per_agent(rec, roundtrip, "decode round-trip", _roundtrip_problems)),
+                                                     _invariance_problems, salt)),
+        _item("decode_roundtrip", lambda: _check_per_agent(rec, roundtrip, "decode round-trip", _roundtrip_problems,
+                                                           salt)),
         _item("commitment_published", lambda: _check_published(store, rec)),
     ]
     return _save_preflight(store, rec, 1, items, {})
@@ -681,36 +735,47 @@ def record_result(store: Store, n, claim, passed: bool, evidence_list) -> str:
 
 
 def void(store: Store, n, reason, evidence_list) -> list:
-    """Voids the batch's evaluation (every key of the batch, all still in progress on it) for one of the reasons of
-    the execution contract. With the main score on vanilla, a simulator deviation is no reason."""
+    """Voids the batch's evaluation, every key of the batch, for one of the void reasons, also after its results or
+    its reveal: the keys may then take a new batch with the evidence of the fix. With the main score on vanilla, a
+    simulator deviation is no reason."""
     if reason not in VOID_REASONS:
         raise Refused(f"the reason is one of {', '.join(VOID_REASONS)}")
     if not evidence_list:
         raise Refused("voiding needs its evidence")
     rec = store.load(n)
-    _require_state(rec, CONSUMED)
+    _require_state(rec, CONSUMED, REVEALED, DEMOTED)
     if reason == "material-deviation" and rec.get("venue") == "vanilla":
         raise Refused("the main score is measured on vanilla: a simulator deviation does not void it")
     reg = store.register()
-    keys = _in_progress(reg, rec)
-    if len(keys) != len(rec["claims"]):
-        raise Refused(f"batch {n}'s evaluation already has results")
+    attempts = [(c, _attempt_on(reg, a, c, n)) for a, c in batch_keys(rec)]
+    if any(att["status"] == VOID for _, att in attempts):
+        raise Refused(f"batch {n}'s evaluation is already void")
     now = _now()
-    for a, c in keys:
-        att = _attempt_on(reg, a, c, n)
+    for _, att in attempts:
+        att["history"].append({"status": VOID, "at": now, "was": att["status"], "reason": reason,
+                               "evidence": list(evidence_list)})
         att["status"] = VOID
-        att["history"].append({"status": VOID, "at": now, "reason": reason, "evidence": list(evidence_list)})
     store.save_register(reg)
-    return [c for _, c in keys]
+    return [c for c, _ in attempts]
 
 
 # --------------------------------------------------------------------------------------------- reveal and checking
 
 
+def _record_matches(rec, index, opening, run) -> bool:
+    """Whether a run's record is of the manifest's opening at `index`, by the run's agent under its settings, with
+    the agent seed the run's evaluation salt gives that opening."""
+    o = rec.get("opening") or {}
+    return ((o.get("deck"), o.get("seed"), o.get("index")) == (opening["deck"], opening["seed"], index)
+            and rec.get("agent") == run["agent"] and rec.get("eval_settings") == run["eval_settings"]
+            and rec.get("agent_seed") == agent_seed(bytes.fromhex(run["salt"]), index))
+
+
 def verify(commitment, salt_hex, manifest: bytes, runs=()) -> dict:
     """Checks a revealed batch against its commitment: the salt and the manifest hash to the committed values, the
     manifest is exactly what the salt generates, and each simulator run directory in `runs` played this manifest's
-    openings with the derived evaluation salt, by a committed agent under its committed action limit."""
+    openings with the derived evaluation salt, by a committed agent under its committed action limit, every record
+    agreeing with the manifest and the run."""
     checks = []
 
     def check(name, ok, detail):
@@ -723,15 +788,19 @@ def verify(commitment, salt_hex, manifest: bytes, runs=()) -> dict:
     regenerated = manifest_bytes(build_manifest(commitment["batch"], salt, commitment["per_deck"]))
     check("regenerated", regenerated == manifest, "the manifest is the one the salt generates")
     m = json.loads(manifest)
-    ids = {o["id"] for o in m["openings"]}
+    by_id = {o["id"]: (i, o) for i, o in enumerate(m["openings"])}
     roles = {h: r for r, h in commitment["agents"].items()}
     for run_dir in runs:
         run = _read_json(Path(run_dir) / "run.json")
         recs = records.read(run_dir).by_id
         check(f"{run_dir}: openings",
-              run["panel"] == {"name": m["panel"], "sha256": msha} and recs.keys() <= ids
+              run["panel"] == {"name": m["panel"], "sha256": msha} and recs.keys() <= by_id.keys()
               and all(r["opening"]["panel"] == m["panel"] for r in recs.values()),
               f"{len(recs)} records, all of the committed manifest")
+        bad = [oid for oid, r in recs.items() if oid in by_id and not _record_matches(r, *by_id[oid], run)]
+        check(f"{run_dir}: records", not bad,
+              f"each record's opening, agent, settings and agent seed agree with the manifest and the run "
+              f"({len(bad)} do not)")
         check(f"{run_dir}: evaluation salt", run["salt"] == eval_salt(salt), "derived from the batch salt")
         role = roles.get(agent_sha256(run["agent"])) if run.get("agent") else None
         check(f"{run_dir}: agent", role is not None, f"a committed agent ({role})")
@@ -750,6 +819,8 @@ def reveal(store: Store, n, runs=()) -> dict:
         raise Refused(f"batch {n}'s evaluation is still in progress: the salt is revealed with the results")
     salt = store.salt(n)
     commitment = store.commitment_path(n).read_bytes()
+    if (rec.get("publication") or {}).get("commitment_sha256") != _sha256(commitment):
+        raise Refused(f"batch {n}'s commitment file is not the published commitment")
     res = verify(json.loads(commitment), salt.hex(), store.manifest_path(n).read_bytes(), runs)
     if not res["passed"]:
         raise Refused("the commitment does not check: " + "; ".join(
@@ -775,13 +846,16 @@ def demote(store: Store, n) -> Path:
 
 
 def status(store: Store, n=None) -> dict:
-    """The batches (or batch n, with its private manifest path and evaluation salt) and the one-chance register."""
+    """The batches (or batch n, with its private manifest path, evaluation salt and check salt) and the one-chance
+    register."""
     reg = store.register()
     keys = [{"agent": e["agent_sha256"], "claim": e["claim"], "result": e["attempts"][-1]["status"],
              "batches": [a["batch"] for a in e["attempts"]]} for e in reg["keys"].values()]
     if n is not None:
         rec = store.load(n)
-        return {**rec, "manifest": str(store.manifest_path(n)), "evaluation_salt": eval_salt(store.salt(n)),
+        salt = store.salt(n)
+        return {**rec, "manifest": str(store.manifest_path(n)), "evaluation_salt": eval_salt(salt),
+                "check_salt": check_salt(salt),
                 "keys": [k for k in keys if (k["agent"], k["claim"]) in batch_keys(rec)]}
     batches = []
     for m in store.numbers():

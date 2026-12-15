@@ -70,7 +70,7 @@ stateDiagram-v2
 | `agents` | 各角色智能体的产物哈希 |
 | `action_limits` | 各角色冻结的正式动作上限 |
 
-承诺以本项目公开仓库中带时间戳的提交发布，发布前由开发者确认全文。发布后用 `heldout publish --repo <本地克隆> --commit <提交> --path <仓库内路径>` 记录：命令核对该提交里这个文件与 `commitment.json` 逐字节相同，且提交已在某个远端跟踪分支上（已推送），再记下仓库地址、提交和提交时间。
+承诺以本项目公开仓库（`https://github.com/qiyi71w/JimboMind`）中带时间戳的提交发布，发布前由开发者确认全文。发布后用 `heldout publish --repo <本地克隆> --commit <提交> --path <仓库内路径>` 记录：命令核对该提交里这个文件与 `commitment.json` 逐字节相同，且提交已在本项目公开仓库的某个远端跟踪分支上（已推送并取回），再记下仓库、分支、提交和提交时间。远端地址只用来比对，不写入记录也不输出，其中的凭据因此不会落盘。
 
 ## 消耗前检查
 
@@ -78,18 +78,18 @@ stateDiagram-v2
 
 ### 第一阶段
 
-与场地无关，在首次使用真实留出开局之前完成（`heldout preflight --phase 1`）。批次每个角色的智能体都要满足：
+与场地无关，在首次使用真实留出开局之前完成（`heldout preflight --phase 1`），只能在批次处于 committed 时运行；消耗之后不能再跑。批次每个角色的智能体都要满足：
 
 | 项 | 要求 |
 | --- | --- |
 | `budget` | C4 身份声明了单局预算，换算系数是冻结的 `conversion-v1`。评测框架按声明的预算为每局开账、拒绝超出预算的用量 |
 | `action_limit` | 正式动作上限已冻结，且与批次记录一致 |
-| `endgame_fixtures` | 终局夹具报告（`fixtures-report.json`）为 `endgame-fixtures-v1`、4 个夹具三层通过；跑夹具的对拍工具与现在所用工具（`jimbomind-parity version` 的输出）的可执行文件哈希相同，游戏文件（`lua51.dll` 与脚本树）哈希相同；开发者手打夹具的记录存在。工具或游戏文件变了，就要重跑夹具和手打 |
-| `invariance` | 该智能体的隐藏信息不变性检验结果（`invariance-v1`）：通过、零差异、五类局面都有，至少 300 个决策点、每点 4 次扰动，投影版本为当前的 `visible-v1`，按声明预算运行 |
-| `decode_roundtrip` | 该智能体的解码往返检验结果：通过、零差异 |
+| `endgame_fixtures` | 终局夹具报告（`fixtures-report.json`）为 `endgame-fixtures-v1`、4 个夹具三层通过；跑夹具的对拍工具与现在所用工具（`jimbomind-parity version` 的输出）的可执行文件哈希相同，游戏文件（`lua51.dll` 与脚本树）哈希相同；当前判定器版本是夹具检验过的 `judge-v1`；夹具运行的带模组客户端身份（`client-meta.json`，`--client-meta`）中的模组是钉定版本（Lovely 0.9.0、Steamodded 1.0.0~BETA-1503a、BalatroBot 1.5.2）；开发者手打夹具的记录存在。其中任一项变了，就要重跑夹具和手打 |
+| `invariance` | 该智能体的隐藏信息不变性检验结果（`invariance-v1`）：用这批的检查盐运行，通过、零差异、五类局面都有，至少 300 个决策点、每点 4 次扰动，投影版本为当前的 `visible-v1`，按声明预算运行 |
+| `decode_roundtrip` | 该智能体的解码往返检验结果：用这批的检查盐运行，通过、零差异 |
 | `commitment_published` | 已记录发布，发布的内容就是这批的承诺 |
 
-不变性检验与解码往返检验的结果按其中的 `agent`（C4 身份）对应到智能体。解码往返检验的结果文件须是一个 JSON 对象，至少含 `passed`（布尔）、`differences`（差异数）和 `agent`（被检验智能体的 C4 身份）。
+不变性检验与解码往返检验的结果按其中的 `agent`（C4 身份）对应到智能体，并且必须为这一批重做：结果中的 `salt` 须等于这批的检查盐（`heldout status --batch N` 的 `check_salt`，由批次盐值派生，批次生成之前无从得知），例如 `jimbomind invariance --salt <check_salt> ...`。解码往返检验的结果文件须是一个 JSON 对象，至少含 `passed`（布尔）、`differences`（差异数）、`agent`（被检验智能体的 C4 身份）和 `salt`（运行所用的盐）。
 
 ### 第二阶段
 
@@ -117,29 +117,29 @@ stateDiagram-v2
 
 - 首次消耗（`heldout consume`）要求第一阶段通过，并把这批的每个键绑定到它。某个键已在别的批上进行中、中断或有了有效结果时，拒绝消耗。
 - 进行中或中断的评测只能在原批上续跑：对已消耗、各键仍在进行中的批再执行 `consume`，即为续跑。
-- 作废（`heldout void --reason ... --evidence ...`）只适用于各键都还在进行中的评测，理由限于执行契约规定的三种：`vanilla-gate-failed`（原版把关未通过）、`invariance-difference`（不变性检验出现差异）、`material-deviation`（模拟器上测主成绩时发现实质偏差）。第二阶段记下的场地是原版时，`material-deviation` 不构成作废理由。
+- 作废（`heldout void --reason ... --evidence ...`）针对这批的整次评测，把这批的每个键都记为作废待重测；在出结果之后、揭示或降为开发面板之后发现作废理由，同样可以作废。已作废的评测不能再作废。理由限于三种：`vanilla-gate-failed`（原版把关未通过）、`invariance-difference`（不变性检验出现差异）、`material-deviation`（模拟器上测主成绩时发现实质偏差）。第二阶段记下的场地是原版时，`material-deviation` 不构成作废理由。
 - 作废的键只有带上修复证据（`--fix-evidence`）才能消耗新的一批。
-- 有效结果（`heldout result --outcome passed|not-passed --evidence ...`）要求第二阶段通过；有效结果是最终的，同一键不能再消耗新批。
+- 有效结果（`heldout result --outcome passed|not-passed --evidence ...`）要求第二阶段通过；有效结果不换批，同一键不能再消耗新批，除非这次评测因上述理由作废。
 
 ## 揭示与核对
 
 在这批上用模拟器跑的评测须使用这批的开局清单、派生的评测盐和冻结的动作上限：
 
 ```bash
-jimbomind heldout status --store STORE --batch N   # manifest 与 evaluation_salt（私有）
+jimbomind heldout status --store STORE --batch N   # manifest、evaluation_salt 与 check_salt（私有）
 jimbomind eval --panel <manifest> --salt <evaluation_salt> --action-limit <冻结的上限> ...
 ```
 
 评测盐由批次盐值派生：`HMAC-SHA256(盐值, "jimbomind/heldout-v1/eval")` 的十六进制摘要的前 32 个字符。智能体的随机数种子和对局顺序因此也由承诺固定。
 
-`heldout reveal` 在这批没有进行中的键时执行（评测已有结果或已作废）：先核对承诺，通过后写出 `reveal.json`（盐值、清单与承诺的哈希）和 `verification.json`，状态变为 revealed。`heldout demote` 把揭示后的批降为开发面板，清单此后按普通面板使用。
+`heldout reveal` 在这批没有进行中的键时执行（评测已有结果或已作废）：先确认存放中的 `commitment.json` 就是已记录发布的那一份，再核对承诺，通过后写出 `reveal.json`（盐值、清单与承诺的哈希）和 `verification.json`，状态变为 revealed。`heldout demote` 把揭示后的批降为开发面板，清单此后按普通面板使用。
 
 任何人拿到承诺、盐值和清单，都能用 `heldout verify` 独立核对，无需存放目录：
 
 - 盐值的 SHA-256 等于承诺中的 `salt_sha256`；
 - 清单文件的 SHA-256 等于承诺中的 `manifest_sha256`；
 - 按上面的生成规则，用盐值重新生成的清单与揭示的清单逐字节相同；
-- 每个给出的模拟器运行目录（`--run`）：`run.json` 中的面板名与清单哈希就是承诺的这一份，每条记录的开局都在清单中；评测盐是由盐值派生的那一个；智能体的产物哈希在承诺中；动作上限等于承诺中该角色的冻结值。
+- 每个给出的模拟器运行目录（`--run`）：`run.json` 中的面板名与清单哈希就是承诺的这一份，每条记录的开局都在清单中；每条记录的牌组、种子和序号与清单中该开局一致，智能体与评测设置与 `run.json` 相同，智能体种子由运行的评测盐和该开局序号算出；评测盐是由盐值派生的那一个；智能体的产物哈希在承诺中；动作上限等于承诺中该角色的冻结值。
 
 原版场地的运行目录格式不同，不在 `verify` 的核对范围内。
 
@@ -151,7 +151,7 @@ jimbomind heldout new --store STORE --claim CLAIM [--claim CLAIM ...] --dev-run 
 jimbomind heldout commit --store STORE --batch N
 jimbomind heldout publish --store STORE --batch N --repo CLONE --commit SHA --path FILE
 jimbomind heldout preflight --store STORE --batch N --phase 1 --invariance FILE ... --roundtrip FILE ... \
-  --fixtures-report FILE --parity-identity FILE --manual-confirmation FILE
+  --fixtures-report FILE --parity-identity FILE --client-meta FILE --manual-confirmation FILE
 jimbomind heldout preflight --store STORE --batch N --phase 2 --gate FILE --venue simulator|vanilla \
   [--admission-run DIR --sim-wheel WHEEL]
 jimbomind heldout consume --store STORE --batch N [--fix-evidence FILE ...]
