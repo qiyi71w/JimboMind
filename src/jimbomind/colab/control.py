@@ -298,16 +298,20 @@ class Controller:
         return d
 
     def source_checkpoint(self, task):
-        """({run, update, sha256}, path) of the checkpoint a training starts from, on this server's mirror of its
-        source run; None for a training from scratch."""
+        """({run, update, sha256}, path) of the checkpoint a training starts from: the kept copy of that update on
+        this server's mirror of its source run, checked against the source run's record of it; None for a training
+        from scratch."""
         src = task.get("source")
         if not src:
             return None
         mirror = self.cfg.home / "runs" / src["run"] / "mirror"
+        name = rf.kept_name(int(src["update"]))
         entry = rf.latest_by_update(rf.read_jsonl(mirror / rf.CHECKPOINTS)).get(int(src["update"]))
-        if entry is None or not (mirror / entry["file"]).exists():
+        if entry is None or entry.get("file") != name or not (mirror / name).is_file():
             raise ControlError(f"no checkpoint of update {src['update']} of run {src['run']} on this server's mirror")
-        return {"run": src["run"], "update": int(src["update"]), "sha256": entry["sha256"]}, mirror / entry["file"]
+        if rf.sha256_file(mirror / name) != entry["sha256"]:
+            raise ControlError(f"{mirror / name}: SHA-256 differs from the source run's record of it")
+        return {"run": src["run"], "update": int(src["update"]), "sha256": entry["sha256"]}, mirror / name
 
     def results(self, task) -> dict:
         return _load_json(self.run_dir(task) / "results.json", {"task": task["name"], "kind": task["kind"],

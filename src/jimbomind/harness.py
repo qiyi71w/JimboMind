@@ -307,6 +307,8 @@ def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env
                 while slots[s] is None and pending:
                     g = slots[s] = pending.popleft()
                     g.t0 = time.monotonic()
+                    if checks[s] is not None:   # every attempt's record carries that attempt's checks
+                        checks[s].reset(g.opening.deck, g.opening.seed, g.opening.id)
                     try:
                         g.judge = Judge(envs[s].reset(g.opening.deck, g.opening.seed, rows(s)))
                         seen[s] = envs[s].visible()
@@ -315,8 +317,6 @@ def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env
                     except BaseException as e:   # noqa: BLE001 -- Rust panics arrive as PyO3's PanicException
                         env_fault(s, g, e, decided=False)
                         continue
-                    if checks[s] is not None:
-                        checks[s].reset(g.opening.deck, g.opening.seed, g.opening.id)
                     agent.begin(s, agent_seed(salt_b, g.opening.index), agent_budget(run["agent"]))
             live = [s for s in range(k) if slots[s] is not None]
             if not live:

@@ -80,3 +80,24 @@ def test_with_the_reorder_mask_each_record_carries_its_checks_and_the_twin_follo
         # The twin took every action of the game and offered the same legal actions but for the reorder.
         assert c["broken"] is None and c["decisions"] == r["n_actions"], r["opening"]["id"]
         assert c["counterexamples"] == 0
+
+
+def test_with_the_reorder_mask_a_game_whose_reset_keeps_failing_is_an_env_fault_with_its_own_checks(tmp_path):
+    p = load_panel()
+    openings = p.subset(1)[:3]
+    bad = openings[1].seed
+
+    class FailingReset(SimEnv):
+        def reset(self, deck, seed, rows):
+            if seed == bad:
+                raise RuntimeError("injected reset failure")
+            return super().reset(deck, seed, rows)
+
+    run = tmp_path / "run"
+    harness.evaluate(run, p, openings, agent_cmd("random-legal"), EvalSettings(reorder_mask=True), VERSION,
+                     batch=1, env_factory=FailingReset, log=lambda m: None)
+    recs = records.read(run).by_id
+    assert len(recs) == 3
+    r = recs[openings[1].id]
+    assert r["ending"] == records.ENV_FAULT and r["replays"] == harness.MAX_REPLAYS
+    assert r["reorder_mask_check"]["decisions"] == 0 and r["reorder_mask_check"]["masked"] == 0

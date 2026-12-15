@@ -109,31 +109,34 @@ def eval_command(run_dir: Path, spec: dict, update: int, wheel: Path, variant: s
 
 def average_checkpoints(run_dir: Path, updates, target: int) -> dict:
     """Writes averages/u<target>.pt: the equal-weight average of the networks of the kept checkpoints of `updates`
-    (summed in float64, stored in each tensor's own dtype), in the trainer's model-file format. An existing file
-    (written whole, through a rename) is kept. Returns its file and SHA-256 and the checkpoints it averages."""
+    (summed in float64, stored in each tensor's own dtype), in the trainer's model-file format, through a rename. It is
+    computed afresh each time, from kept copies that match their recorded SHA-256. Returns its file and SHA-256 and
+    the checkpoints it averages."""
     import torch
 
     out = run_dir / rf.average_name(target)
     entries = rf.latest_by_update(rf.read_jsonl(run_dir / rf.CHECKPOINTS))
     sources = [{"update": u, "file": rf.kept_name(u), "sha256": entries[u]["sha256"]} for u in updates]
-    if not out.exists():
-        cks = [torch.load(run_dir / s["file"], map_location="cpu", weights_only=False) for s in sources]
-        first = cks[0]
-        for s, ck in zip(sources, cks):
-            if ck["config"] != first["config"] or ck["model"].keys() != first["model"].keys():
-                raise SystemExit(f"{s['file']}: another network than {sources[0]['file']}; cannot average them")
-        avg = {}
-        for k, t in first["model"].items():
-            if t.is_floating_point():
-                avg[k] = (sum(ck["model"][k].double() for ck in cks) / len(cks)).to(t.dtype)
-            elif all(torch.equal(ck["model"][k], t) for ck in cks):
-                avg[k] = t.clone()
-            else:
-                raise SystemExit(f"{k}: a non-float tensor that differs between the checkpoints")
-        out.parent.mkdir(exist_ok=True)
-        tmp = out.with_name(f".{out.name}.tmp")
-        torch.save({"model": avg, "config": first["config"]}, tmp)
-        os.replace(tmp, out)
+    for s in sources:
+        if rf.sha256_file(run_dir / s["file"]) != s["sha256"]:
+            raise SystemExit(f"{s['file']}: SHA-256 differs from its checkpoint record; cannot average it")
+    cks = [torch.load(run_dir / s["file"], map_location="cpu", weights_only=False) for s in sources]
+    first = cks[0]
+    for s, ck in zip(sources, cks):
+        if ck["config"] != first["config"] or ck["model"].keys() != first["model"].keys():
+            raise SystemExit(f"{s['file']}: another network than {sources[0]['file']}; cannot average them")
+    avg = {}
+    for k, t in first["model"].items():
+        if t.is_floating_point():
+            avg[k] = (sum(ck["model"][k].double() for ck in cks) / len(cks)).to(t.dtype)
+        elif all(torch.equal(ck["model"][k], t) for ck in cks):
+            avg[k] = t.clone()
+        else:
+            raise SystemExit(f"{k}: a non-float tensor that differs between the checkpoints")
+    out.parent.mkdir(exist_ok=True)
+    tmp = out.with_name(f".{out.name}.tmp")
+    torch.save({"model": avg, "config": first["config"]}, tmp)
+    os.replace(tmp, out)
     return {"file": rf.average_name(target), "sha256": rf.sha256_file(out), "of": sources}
 
 

@@ -496,6 +496,43 @@ def test_a_source_checkpoint_not_on_the_server_halts_before_a_runtime_is_grabbed
     assert colab.assigned == [] and "no checkpoint of update 8 of run older" in ctl.state["halted"]
 
 
+def test_a_source_entry_naming_another_file_or_a_changed_mirror_copy_is_refused_before_sending(tmp_path):
+    ctl, _, _ = make(tmp_path)
+    mirror = ctl.cfg.home / "runs/base/mirror"
+    (mirror / "ckpts").mkdir(parents=True)
+    private = tmp_path / "server-private"
+    private.write_bytes(b"must stay on the server")
+    rf.append_jsonl(mirror / rf.CHECKPOINTS, {"update": 8, "next_seed": 1, "file": str(private),
+                                             "sha256": rf.sha256_file(private)})
+    task = train_task(source={"run": "base", "update": 8})
+    with pytest.raises(C.ControlError, match="update 8 of run base"):
+        ctl.source_checkpoint(task)
+    kept = mirror / rf.kept_name(8)
+    kept.write_bytes(b"a checkpoint")
+    rf.append_jsonl(mirror / rf.CHECKPOINTS, {"update": 8, "next_seed": 1, "file": rf.kept_name(8),
+                                             "sha256": "0" * 64})
+    with pytest.raises(C.ControlError, match="SHA-256"):
+        ctl.source_checkpoint(task)
+
+
+def test_the_average_is_computed_from_its_checked_inputs_never_taken_from_an_existing_file(tmp_path):
+    torch = pytest.importorskip("torch")
+    from jimbomind import train
+    for update, value in ((1, 1.0), (2, 3.0)):
+        path = tmp_path / rf.kept_name(update)
+        path.parent.mkdir(exist_ok=True)
+        torch.save({"config": {}, "model": {"w": torch.tensor([value])}}, path)
+        rf.append_jsonl(tmp_path / rf.CHECKPOINTS, {"update": update, "sha256": rf.sha256_file(path)})
+    out = tmp_path / rf.average_name(2)
+    out.parent.mkdir()
+    torch.save({"config": {}, "model": {"w": torch.tensor([99.0])}}, out)
+    w = train.average_checkpoints(tmp_path, [1, 2], 2)
+    assert torch.load(out, weights_only=True)["model"]["w"].item() == 2.0 and w["sha256"] == rf.sha256_file(out)
+    torch.save({"config": {}, "model": {"w": torch.tensor([5.0])}}, tmp_path / rf.kept_name(1))   # replaced input
+    with pytest.raises(SystemExit, match="SHA-256"):
+        train.average_checkpoints(tmp_path, [1, 2], 2)
+
+
 def test_the_average_is_played_at_the_target_after_the_routine_reading_and_only_of_kept_checkpoints():
     s = rf.Schedule.from_spec({"target_updates": 9000, "declared_updates": [8800, 8900, 9000],
                                "average": [8800, 8900, 9000], "eval": {"every": 1000}})
