@@ -147,6 +147,43 @@ def test_an_opening_that_runs_out_of_environment_replays_pairs_as_an_environment
     assert "environment faults: ['b_red/BBBBBBBB']" in pairing.render(rep)
 
 
+def test_simulator_games_that_run_out_of_environment_replays_pair_as_environment_faults(tmp_path, monkeypatch):
+    p = make_panel(["AAAAAAAA", "BBBBBBBB", "CCCCCCCC"])
+
+    class Failing(SimEnv):   # on every attempt, BBBBBBBB fails at its start and CCCCCCCC at its third step
+        def reset(self, deck, seed, rows):
+            if seed == "BBBBBBBB":
+                raise RuntimeError("planted reset failure")
+            self.seed, self.steps = seed, 0
+            return super().reset(deck, seed, rows)
+
+        def step(self, action, picks, rows):
+            self.steps += 1
+            if self.seed == "CCCCCCCC" and self.steps == 3:
+                raise RuntimeError("planted step failure")
+            return super().step(action, picks, rows)
+
+    sim, van = tmp_path / "sim", tmp_path / "van"
+    run(sim, p, SIM_VERSION, Failing)
+    run(van, p, VANILLA_VERSION, mirror({}))
+    recs = {r["opening"]["seed"]: r for r in records.read(sim).by_id.values()}
+    assert recs["BBBBBBBB"]["ending"] == recs["CCCCCCCC"]["ending"] == records.ENV_FAULT
+    assert recs["CCCCCCCC"]["n_actions"] == 2
+
+    monkeypatch.setattr(pairing, "SimEnv", Failing)   # pairing replays on the same simulator, which fails again
+    rep = pairing.pair(sim, van, SIM_VERSION)
+    cls = {g["id"].split("/")[1]: g for g in rep["games"]}
+    for s in ("BBBBBBBB", "CCCCCCCC"):
+        assert (cls[s]["class"], cls[s]["reason"], cls[s]["flip"]) == ("environment", "simulator", None)
+    # Each is compared as far as its simulator side got: the reset fault not at all, the other up to its fault.
+    for s, at in (("BBBBBBBB", 0), ("CCCCCCCC", 2)):
+        d = cls[s]["first_divergence"]
+        assert (d["decision"], d["kind"], d["sim_decisions"]) == (at, "length", at)
+    assert cls["AAAAAAAA"]["class"] == "none"
+    g = rep["gate"]
+    assert g["environment_faults"] == ["b_red/BBBBBBBB", "b_red/CCCCCCCC"] and g["simulator_bias"]["compared"] == 1
+
+
 def test_pairing_refuses_runs_that_do_not_pair(tmp_path):
     p = make_panel(["AAAAAAAA"])
     sim, van = tmp_path / "sim", tmp_path / "van"

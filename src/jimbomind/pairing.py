@@ -6,8 +6,9 @@ each opening the pairing reports:
 
 - the outcome on each side, as the independent judge read it from that side's trajectory, and whether it flips;
 - the first divergence of the two trajectories: the first decision point where the agent's inputs differ (the digest
-  of its visible state and arrays; the simulator side's are recomputed by replaying its record), where it chose
-  another action, or where one game ended before the other;
+  of its visible state and arrays; the simulator side's are recomputed by replaying its record, one that ended in an
+  environment fault only as far as the replay gets), where it chose another action, or where one game ended before
+  the other;
 - the game's class, after the evaluation's fault table:
   - `interface`: an interface deviation stopped the vanilla game (the bridge read the state wrong, the action layer
     offered or the agent chose something vanilla does not allow, vanilla did not perform the chosen action), or the
@@ -76,18 +77,26 @@ def check_runs(sim_run: dict, van_run: dict, simulator_version: dict):
 
 
 def sim_digests(rec) -> list:
-    """The agent's input digests at the decision points of a simulator record, replayed from its opening."""
-    env = SimEnv(EvalSettings.from_record(rec))
+    """The agent's input digests at the decision points of a simulator record, replayed from its opening. A record that
+    ended in an environment fault is replayed only as far as the simulator gets: where it fails again (at the start,
+    for one that failed there), the digests stop."""
     d = SimEnv.dims()
     rows = (np.zeros(d[0], np.float32), np.zeros(d[1], np.float32), np.zeros(d[2], np.uint8),
             np.zeros((d[3], 3), np.int32), np.zeros(d[4], np.int32))
-    env.reset(rec["opening"]["deck"], rec["opening"]["seed"], rows)
     out = []
-    for a, *picks in rec["actions"]:
-        out.append(input_digest(env.visible(), rows))
-        info = env.step(a, picks, rows)
-        if info["illegal"] or info["terminated"] or info["truncated"]:
-            break
+    try:
+        env = SimEnv(EvalSettings.from_record(rec))
+        env.reset(rec["opening"]["deck"], rec["opening"]["seed"], rows)
+        for a, *picks in rec["actions"]:
+            out.append(input_digest(env.visible(), rows))
+            info = env.step(a, picks, rows)
+            if info["illegal"] or info["terminated"] or info["truncated"]:
+                break
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException:   # noqa: BLE001 -- Rust panics arrive as PyO3's PanicException
+        if rec["ending"] != records.ENV_FAULT:
+            raise
     return out
 
 
@@ -130,7 +139,10 @@ def classify(sim, van, divergence) -> tuple:
 def _game(sim, van) -> dict:
     v = van["vanilla"]
     sd = sim_digests(sim)
-    div = first_divergence(sd, sim["actions"], v["input_digests"], van["actions"])
+    # A simulator game that ended in an environment fault is compared only as far as its replay got: the decision
+    # points after that have no known inputs.
+    sim_actions = sim["actions"][:len(sd)] if sim["ending"] == records.ENV_FAULT else sim["actions"]
+    div = first_divergence(sd, sim_actions, v["input_digests"], van["actions"])
     cls, reason = classify(sim, van, div)
     return {
         "id": van["opening"]["id"], "deck": van["opening"]["deck"], "class": cls, "reason": reason,
