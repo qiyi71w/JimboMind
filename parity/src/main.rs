@@ -661,8 +661,19 @@ fn cmd_worker(a: &Args) -> Result<ExitCode, Box<dyn Error>> {
 	Ok(ExitCode::SUCCESS)
 }
 
-/// Writes report.json and report.txt; returns whether every check passed.
+/// Writes report.json and report.txt; returns whether every check passed. Refuses, writing nothing, a run whose worker
+/// crashes an earlier version of this tool kept apart from the game records (`crashes.jsonl`), as they would go
+/// uncounted.
 fn write_report(out: &Path, games: &[PlannedGame]) -> Result<bool, Box<dyn Error>> {
+	let crashes = out.join("crashes.jsonl");
+	if crashes.exists() {
+		return Err(format!(
+			"{}: the run was written by an earlier jimbomind-parity, which kept worker crashes apart from the game \
+			 records; report it with the tool recorded in its meta.json",
+			crashes.display()
+		)
+		.into());
+	}
 	let meta = read_meta(out)?;
 	let records = read_records(out)?;
 	// Every failed attempt of a recorded game, caught or a crash of its worker, is among its record's faults.
@@ -954,6 +965,20 @@ mod tests {
 			record_crash(&out, 1, "exit code: 3").is_err(),
 			"no attempt is open in that worker"
 		);
+		fs::remove_dir_all(&out).expect("cleaned up");
+	}
+
+	#[test]
+	fn a_run_whose_crashes_an_earlier_tool_kept_apart_is_not_reported_over() {
+		let out = scratch("old-format");
+		fs::write(
+			out.join("crashes.jsonl"),
+			"{\"id\":\"b_red/wrapper/000\",\"status\":\"exit code: 3\"}\n",
+		)
+		.expect("written");
+		fs::write(out.join("report.json"), "{}\n").expect("written");
+		assert!(write_report(&out, &plan::plan(2)).is_err());
+		assert_eq!(fs::read_to_string(out.join("report.json")).expect("kept"), "{}\n");
 		fs::remove_dir_all(&out).expect("cleaned up");
 	}
 
