@@ -41,7 +41,7 @@ LOOKAHEAD = {
     "candidates": 3,         # the network's most likely legal actions compared, the greedy one first
     "worlds": 4,             # sampled worlds at most, the same for every candidate
     "rollout_actions": 40,   # network actions at most in a rollout after the candidate
-    "rollout_units": 8,      # the units a rollout is planned to cost, to size the worlds to the allowance
+    "rollout_units": 4,      # the units a rollout is planned to cost, to size the worlds to the allowance
     "margin": 0.0,           # how much better than the greedy action's value a candidate's must be
 }
 JOKER_ORDER = {"max_scorings": 720, "worlds": 1}

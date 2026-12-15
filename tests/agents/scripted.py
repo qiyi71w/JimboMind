@@ -10,6 +10,7 @@
     python scripted.py spy LOG random-legal # random-legal, logging argv, environment, cwd and every byte received
     python scripted.py stall                # says HELLO, then stops reading its input
     python scripted.py raw MODE             # answers every ACT with a broken reply: odd, short or overspend
+    python scripted.py aided CONFIG_JSON    # the aided agent (jimbomind.agent) on a stand-in network (FakeNet)
 """
 import hashlib
 import json
@@ -19,7 +20,8 @@ import time
 
 import numpy as np
 
-from jimbomind import budget, protocol
+from jimbomind import budget, inference, protocol, search
+from jimbomind.agent import AidedPolicy
 
 MAX_PICKS = protocol.MAX_PICKS
 # The selection verbs of AnteZero's lean actions, in verb order: play, discard, ten uses, eight pack picks, the joker
@@ -164,9 +166,52 @@ class VisibleHash(RandomLegal):
         return out
 
 
+def fewest_cards(a, specs):
+    """The fewest cards action `a` takes, from those that can be picked first."""
+    v = VERB_OF.get(int(a))
+    if v is None:
+        return []
+    lo, _, first = (int(x) for x in specs[v])
+    return [c for c in range(32) if first >> c & 1][:max(lo, 0)]
+
+
+class FakeNet:
+    """A stand-in for the shared network with its interface (`jimbomind.agent.GreedyPolicy.forward`), a fixed
+    function of each decision's rows: the playable actions ranked by the observation, their fewest cards, and a
+    value read off the observation."""
+
+    def __call__(self, obs, sel, mask, specs, hctx, actions=None):
+        n = len(obs)
+        rows = np.full((n, 1 + MAX_PICKS), -1, np.int32)
+        logp = np.full(mask.shape, -1e9, np.float32)
+        values = np.zeros(n, np.float32)
+        for i in range(n):
+            acts = np.array(sorted(a for a, _ in playable(mask[i], specs[i])))
+            score = 3 * np.cos(acts * 0.7 + float(obs[i, :64].sum()) * 0.01)
+            logp[i, acts] = score - np.log(np.exp(score).sum())
+            a = int(acts[np.argmax(score)]) if actions is None else int(actions[i])
+            picks = fewest_cards(a, specs[i])
+            rows[i, 0] = a
+            rows[i, 1:1 + len(picks)] = picks
+            values[i] = float(obs[i, :256].sum()) * 1e-3
+        return rows, logp, values
+
+
+class FakeAided(AidedPolicy):
+    """The aided agent with its inference configuration, on `FakeNet`."""
+
+    def __init__(self, config):
+        self.cfg = inference.normalize(json.loads(config) if isinstance(config, str) else config)
+        self._identity = {"agent": {"kind": "test-aided", "budget": self.cfg["budget"], "inference": self.cfg},
+                          "device": "cpu"}
+        self.forward = FakeNet()
+        self.env = search.search_env(self.cfg["reorder_mask"])
+        self.games = {}
+
+
 def raw(mode):
     """Says HELLO, then answers every ACT with a broken REPLY: `odd` (7 bytes), `short` (the actions without the
-    usage, 4-byte aligned) or `overspend` (a well-formed reply claiming 99 units per decision)."""
+    usage, 4-byte aligned) or `overspend` (a well-formed reply claiming each decision's first forward and 99 units)."""
     ch = protocol.Channel(0, 1)
     protocol.send_hello(ch, {"agent": {"kind": f"test-raw-{mode}"}, "device": "cpu"})
     while True:
@@ -185,6 +230,7 @@ def raw(mode):
         elif mode == "short":
             ch.send(protocol.REPLY, actions)
         else:
+            usage[:, budget.USAGE.index("first_forward")] = 1
             usage[:, budget.USAGE.index("units")] = 99
             protocol.send_reply(ch, actions, usage)
 
@@ -205,7 +251,8 @@ def spy(log):
 
 
 POLICIES = {"first-legal": FirstLegal, "illegal": Illegal, "exit-after-one": ExitAfterOne,
-            "random-legal": RandomLegal, "visible-hash": VisibleHash, "budgeted": Budgeted, "slow": Slow}
+            "random-legal": RandomLegal, "visible-hash": VisibleHash, "budgeted": Budgeted, "slow": Slow,
+            "aided": FakeAided}
 
 if __name__ == "__main__":
     args = sys.argv[1:]

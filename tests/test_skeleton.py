@@ -37,13 +37,14 @@ def _rows():
     return invariance._rows(SimEnv.dims())
 
 
-def _hand_point(points):
-    """A real game at a hand decision (an `antezero_sim.Game`) with two jokers, one of them eternal."""
+def _hand_point(points, jokers=("inject_joker 0 0 1", "inject_joker 5 0 0")):
+    """A real game at a hand decision (an `antezero_sim.Game`) with the `jokers` injected: by default two, one of
+    them eternal."""
     point = next(p for p in points["points"] if p["category"] == "hand")
     env = invariance._replay(point, EvalSettings(), _rows())
     dump = json.loads(env.game().state_json())
     joker = antezero_sim.Game("JOKERS")
-    for code in ("inject_joker 0 0 1", "inject_joker 5 0 0"):
+    for code in jokers:
         joker.inject(code)
     dump["jokers"] = json.loads(joker.state_json())["jokers"]
     game = antezero_sim.Game("REAL", dump["back"], dump["stake"])
@@ -78,7 +79,7 @@ def test_face_down_jokers_come_back_as_the_agent_saw_them_before_they_turned(poi
     for face_down_jokers in (remembered, None):
         rng = np.random.default_rng(0)
         for _ in range(5):
-            filled = skeleton.fill(skeleton.skeleton(state, rows[0], face_down_jokers=face_down_jokers),
+            filled = skeleton.fill(skeleton.skeleton(state, rows[0], rng=rng, face_down_jokers=face_down_jokers),
                                    state["available"], rng)
             twin, twin_rows = _start(filled)
             assert _same(rows, twin_rows) and twin.visible() == real.visible()
@@ -87,6 +88,54 @@ def test_face_down_jokers_come_back_as_the_agent_saw_them_before_they_turned(poi
             assert [j["ability"]["eternal"] for j in jokers] == [j["ability"]["eternal"] for j in dump["jokers"]]
             if face_down_jokers:
                 assert sorted(j["key"] for j in jokers) == sorted(j["key"] for j in dump["jokers"])
+
+
+SELL_JOKER_0 = 41
+
+
+def _one_sold(points, jokers):
+    """Two jokers the agent saw face up, then face down (The Amber Acorn), then it sold the one in slot 0: the visible
+    state and inputs after the sale, the agent's History, and (for comparison only) the key of the joker left."""
+    game, dump = _hand_point(points, jokers)
+    history = skeleton.History()
+    history.saw(visible.decode(_start(game)[0].visible()))
+    for c in dump["jokers"]:
+        c["facing"] = "back"
+    turned = antezero_sim.Game("REAL", dump["back"], dump["stake"])
+    turned.load_state(json.dumps(dump))
+    real, rows = _start(turned)
+    history.saw(visible.decode(real.visible()))
+    assert not real.step(SELL_JOKER_0, [], rows)["illegal"]
+    state = visible.decode(real.visible())
+    history.saw(state)
+    assert state["jokers"] == [visible.FACE_DOWN]
+    (left,) = json.loads(real.game().state_json())["jokers"]
+    return state, rows, history, left["key"]
+
+
+def test_after_a_face_down_joker_is_sold_the_one_left_is_drawn_among_those_the_sale_allows(points):
+    # Joker and Jolly Joker both sell for $1: either may be the one left, the agent's random numbers draw it, and
+    # each draw decodes to the real decision's inputs.
+    state, rows, history, _ = _one_sold(points, ("inject_joker 0 0 0", "inject_joker 5 0 0"))
+    assert history.sold == [1] and len(history.face_down_jokers(state)) == 2
+    left = set()
+    for seed in range(12):
+        game = skeleton.skeleton(state, rows[0], rng=np.random.default_rng(seed),
+                                 face_down_jokers=history.face_down_jokers(state), sold=history.sold)
+        left |= {j["key"] for j in json.loads(game.state_json())["jokers"]}
+        twin, twin_rows = _start(skeleton.fill(game, state["available"], np.random.default_rng(seed)))
+        assert _same(rows, twin_rows)
+    assert left == {"j_joker", "j_jolly"}
+    # Joker sells for $1, Four Fingers for $3: the $1 the sale brought leaves Four Fingers, in whatever order the
+    # jokers were remembered.
+    state, rows, history, truth = _one_sold(points, ("inject_joker 0 0 0", "inject_joker 17 0 0"))
+    assert history.sold == [1] and truth == "j_four_fingers"
+    remembered = history.face_down_jokers(state)
+    for order in (remembered, remembered[::-1]):
+        for seed in range(4):
+            dump = skeleton.decode(state, rows[0], rng=np.random.default_rng(seed), face_down_jokers=order,
+                                   sold=history.sold)
+            assert [j["key"] for j in dump["jokers"]] == ["j_four_fingers"]
 
 
 def test_a_reorder_the_agent_just_made_leaves_none_legal_in_the_skeleton(points):
@@ -99,7 +148,8 @@ def test_a_reorder_the_agent_just_made_leaves_none_legal_in_the_skeleton(points)
     assert not real.step(REORDER, [1, 0], rows)["illegal"] and not rows[2][REORDER]
     state = visible.decode(real.visible())
     history.saw(state)
-    filled = skeleton.fill(skeleton.skeleton(state, rows[0]), state["available"], np.random.default_rng(1))
+    filled = skeleton.fill(skeleton.skeleton(state, rows[0], rng=np.random.default_rng(1)), state["available"],
+                           np.random.default_rng(1))
     assert _same(rows, _start(filled, jokers_reordered=history.jokers_reordered)[1])
     assert _start(filled)[1][2][REORDER], "without the agent's history the reorder would be legal again"
 
@@ -109,7 +159,8 @@ def test_a_skeleton_environment_copy_plays_on_without_moving_the_original(points
     rows = _rows()
     state_bytes = invariance._replay(point, EvalSettings(), rows).visible()
     state = visible.decode(state_bytes)
-    filled = skeleton.fill(skeleton.skeleton(state, rows[0]), state["available"], np.random.default_rng(2))
+    filled = skeleton.fill(skeleton.skeleton(state, rows[0], rng=np.random.default_rng(2)), state["available"],
+                           np.random.default_rng(2))
     env, env_rows = _start(filled)
     shown = [r.copy() for r in env_rows]
     twin, twin_rows = env.clone(), [r.copy() for r in env_rows]
@@ -125,4 +176,4 @@ def test_inputs_of_two_decisions_do_not_decode_together(points):
     state_a = visible.decode(invariance._replay(a, EvalSettings(), rows_a).visible())
     invariance._replay(b, EvalSettings(), rows_b)
     with pytest.raises(skeleton.DecodeError):
-        skeleton.decode(state_a, rows_b[0])
+        skeleton.decode(state_a, rows_b[0], rng=np.random.default_rng(0))
