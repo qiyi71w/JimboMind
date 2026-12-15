@@ -1,5 +1,7 @@
+import gzip
 import hashlib
 import json
+import os
 import subprocess
 
 import pytest
@@ -15,6 +17,31 @@ CLIENT = {"lovely": "Lovely 0.9.0", "az_info": {"smods_version": "1.0.0~BETA-150
           "mods": {"smods": heldout.MOD_PINS["smods_tree"], "balatrobot": heldout.MOD_PINS["balatrobot_tree"]}}
 CLIENT_REPORT = {"kind": "fixtures", "games": 4, "replayed": 4, "incomplete": 0, "missing": [], "unplanned": [],
                  "judge_disagreements": 0, "fixtures_failed": 0, "vanilla_problems": [], "client": CLIENT}
+TOOL = {"tool": {"exe_sha256": "e" * 64}, "vanilla": {"lua51_sha256": "l" * 64, "scripts_sha256": "s" * 64}}
+FIXTURES = ("lose", "win", "mr_bones", "endless_loss")
+
+
+def fixtures_run(path, report=None, client=None):
+    """A passed endgame fixtures run replayed afterwards on the modded client, written in that order: the fixtures
+    report, then each game's vanilla trail, then its client trail, then the client report. `report` and `client`
+    change the two reports."""
+    path.mkdir(parents=True)
+    sha = {f: hashlib.sha256(f.encode()).hexdigest() for f in FIXTURES}
+    (path / "fixtures-report.json").write_text(json.dumps({
+        "version": "endgame-fixtures-v1", "passed": True, "tool": TOOL,
+        "fixtures": [{"file": f"{f}.jkr", "sha256": sha[f]} for f in FIXTURES], **(report or {})}))
+    for f in FIXTURES:
+        for side in ("vanilla", "client"):
+            (path / "games" / f).mkdir(parents=True, exist_ok=True)
+            (path / "games" / f / f"{side}.jsonl.gz").write_bytes(gzip.compress(b"{}\n"))
+    (path / "client-report.json").write_text(json.dumps({
+        **CLIENT_REPORT, "per_game": [{"id": f, "client_fixture": {"vanilla_file_sha256": sha[f]}} for f in FIXTURES],
+        **(client or {})}))
+    order = ["fixtures-report.json", *(f"games/{f}/vanilla.jsonl.gz" for f in FIXTURES),
+             *(f"games/{f}/client.jsonl.gz" for f in FIXTURES), "client-report.json"]
+    for t, name in enumerate(order):
+        os.utime(path / name, (1_000_000 + t, 1_000_000 + t))
+    return path
 
 
 def identity(name, units=0):
@@ -66,7 +93,7 @@ class Env:
         subprocess.run([*GIT, "clone", "-q", str(self.remote), str(self.repo)], check=True, capture_output=True)
         self.files = tmp / "evidence"
         self.files.mkdir()
-        self.n = 0
+        self.n = self.runs = 0
 
     def write(self, name, doc):
         p = self.files / name
@@ -107,11 +134,9 @@ class Env:
                 "agent": ident, "salt": salt}))
             inputs["roundtrip"].append(self.write(f"rt-{n}-{role}.json",
                                                   {"passed": True, "differences": 0, "agent": ident, "salt": salt}))
-        tool = {"tool": {"exe_sha256": "e" * 64}, "vanilla": {"lua51_sha256": "l" * 64, "scripts_sha256": "s" * 64}}
-        inputs["fixtures_report"] = self.write("fixtures-report.json", {
-            "version": "endgame-fixtures-v1", "passed": True, "fixtures": [{}] * 4, "tool": tool})
-        inputs["parity_identity"] = self.write("parity-version.txt", json.dumps(tool) + "\nthe vanilla game loads\n")
-        inputs["client_report"] = self.write("client-report.json", CLIENT_REPORT)
+        self.runs += 1
+        inputs["fixtures_run"] = fixtures_run(self.tmp / f"fixtures-{self.runs}")
+        inputs["parity_identity"] = self.write("parity-version.txt", json.dumps(TOOL) + "\nthe vanilla game loads\n")
         inputs["manual_confirmation"] = self.write("manual.md", "four fixtures played by hand\n")
         return {**inputs, **override}
 
@@ -276,8 +301,7 @@ def _invariance(env, n, **change):
         "passed": False, "differences": 1, "agent": identity("A1", 64)})]}),
     ("endgame_fixtures", lambda env, n: {"parity_identity": env.write("p.txt", json.dumps(
         {"tool": {"exe_sha256": "f" * 64}, "vanilla": {"lua51_sha256": "l" * 64, "scripts_sha256": "s" * 64}}))}),
-    ("endgame_fixtures", lambda env, n: {"fixtures_report": env.write("f.json", {
-        "version": "endgame-fixtures-v1", "passed": False, "fixtures": [{}] * 4, "tool": {}})}),
+    ("endgame_fixtures", lambda env, n: {"fixtures_run": fixtures_run(env.tmp / "f-bad", report={"passed": False})}),
     ("endgame_fixtures", lambda env, n: {"manual_confirmation": None}),
 ])
 def test_phase_one_fails_on_any_unmet_item_and_the_batch_cannot_be_consumed(env, item, override):
@@ -497,13 +521,37 @@ def test_fixture_evidence_must_match_the_judge_and_the_mod_pins(env, monkeypatch
         return [i["item"] for i in doc["items"] if not i["passed"]]
 
     assert failed() == []
-    assert failed(client_report=None) == ["endgame_fixtures"]
-    for change in [{"incomplete": 1}, {"replayed": 3}, {"kind": "smoke"}, {"judge_disagreements": 1},
-                   {"client": {**CLIENT, "lovely": "Lovely 0.10.0"}},
-                   {"client": {**CLIENT, "mods": {**CLIENT["mods"], "balatrobot": "0" * 64 + " (54 files)"}}}]:
-        assert failed(client_report=env.write("cr.json", {**CLIENT_REPORT, **change})) == ["endgame_fixtures"], change
+    assert failed(fixtures_run=None) == ["endgame_fixtures"]
+    for k, change in enumerate([{"incomplete": 1}, {"replayed": 3}, {"kind": "smoke"}, {"judge_disagreements": 1},
+                                {"client": {**CLIENT, "lovely": "Lovely 0.10.0"}},
+                                {"client": {**CLIENT, "mods": {**CLIENT["mods"],
+                                                               "balatrobot": "0" * 64 + " (54 files)"}}}]):
+        assert failed(fixtures_run=fixtures_run(env.tmp / f"cr-{k}", client=change)) == ["endgame_fixtures"], change
     monkeypatch.setattr(judge, "JUDGE_VERSION", "judge-v2")
     assert failed() == ["endgame_fixtures"]
+
+
+def test_fixture_evidence_must_be_one_run_replayed_on_the_client_after_it(env):
+    """A fixtures rerun (another parity tool build) rewrites the report and the vanilla trails in the run; the client
+    replay of the earlier run does not carry over to it."""
+    n = env.new()
+    env.publish(n)
+
+    def failed(run):
+        doc = heldout.preflight_phase1(env.store, n, **env.phase1_inputs(n, fixtures_run=run))
+        return [i["item"] for i in doc["items"] if not i["passed"]]
+
+    rerun = fixtures_run(env.tmp / "rerun")
+    os.utime(rerun / "fixtures-report.json", (2_000_000, 2_000_000))
+    assert failed(rerun) == ["endgame_fixtures"]
+    report_only = fixtures_run(env.tmp / "report-only")
+    os.utime(report_only / "games" / "win" / "vanilla.jsonl.gz", (2_000_000, 2_000_000))
+    os.utime(report_only / "fixtures-report.json", (2_000_000, 2_000_000))
+    os.utime(report_only / "client-report.json", (3_000_000, 3_000_000))
+    assert failed(report_only) == ["endgame_fixtures"]
+    other_files = fixtures_run(env.tmp / "other-files", client={"per_game": [
+        {"id": f, "client_fixture": {"vanilla_file_sha256": "0" * 64}} for f in FIXTURES]})
+    assert failed(other_files) == ["endgame_fixtures"]
 
 
 def test_phase_one_cannot_be_rerun_once_the_batch_is_consumed(env):

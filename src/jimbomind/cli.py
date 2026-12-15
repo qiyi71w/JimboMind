@@ -174,8 +174,7 @@ def _ho_publish(h, store, a):
 def _ho_preflight(h, store, a):
     if a.phase == 1:
         doc = h.preflight_phase1(store, a.batch, invariance=a.invariance or (), roundtrip=a.roundtrip or (),
-                                 fixtures_report=a.fixtures_report, parity_identity=a.parity_identity,
-                                 client_report=a.client_report,
+                                 fixtures_run=a.fixtures_run, parity_identity=a.parity_identity,
                                  manual_confirmation=a.manual_confirmation)
     else:
         if not (a.gate and a.venue):
@@ -335,9 +334,9 @@ def main(argv=None):
     p.add_argument("--phase", type=int, choices=[1, 2], required=True)
     p.add_argument("--invariance", action="append", help="phase 1: invariance result of each agent of the batch")
     p.add_argument("--roundtrip", action="append", help="phase 1: decode round-trip result of each agent")
-    p.add_argument("--fixtures-report", help="phase 1: fixtures-report.json of the endgame fixtures run")
+    p.add_argument("--fixtures-run", help="phase 1: the endgame fixtures run directory, replayed on the modded client "
+                                          "(fixtures-report.json, client-report.json and the games)")
     p.add_argument("--parity-identity", help="phase 1: `jimbomind-parity version` output of the tool in use")
-    p.add_argument("--client-report", help="phase 1: client-report.json of the fixtures run on the modded client")
     p.add_argument("--manual-confirmation", help="phase 1: record of the manual fixture playthrough")
     p.add_argument("--gate", help="phase 2: result of the paired vanilla gate")
     p.add_argument("--venue", choices=VENUES, help="phase 2: where the main score is measured")

@@ -74,8 +74,8 @@ INVARIANCE_POINTS = 20 * len(panel.DECKS)
 INVARIANCE_PERTURBATIONS = 4
 # The endgame-fixture evidence holds while the parity tool build and the game files are the ones it was run with (the
 # fixtures report's tool identity), the judge is the one it checked and the modded client, which replayed every
-# fixture, ran the pinned mods. A new judge version means rerunning the fixtures and the manual playthrough, then
-# naming that judge here.
+# fixture of that same run afterwards, ran the pinned mods. A new judge version means rerunning the fixtures and the
+# manual playthrough, then naming that judge here.
 FIXTURES_VERSION = "endgame-fixtures-v1"
 FIXTURES_JUDGE = "judge-v1"
 # The pinned modded client (Lovely 0.9.0, Steamodded 1.0.0~BETA-1503a, BalatroBot 1.5.2) as its client identity
@@ -512,11 +512,31 @@ def _client_mods(client) -> dict:
             "balatrobot_python": client["balatrobot_python"]}
 
 
-def _check_fixtures(fixtures_report, parity_identity, client_report, manual_confirmation):
-    _need(fixtures_report and parity_identity and client_report and manual_confirmation,
-          "needs the fixtures report, the identity of the parity tool in use, the client report of the fixtures run "
-          "and the manual playthrough record")
-    rep = _read_json(fixtures_report)
+def _check_same_run(run, rep, cr):
+    """The client report is of this fixtures run: it replayed the same fixture files, and it was written after the
+    fixtures report and after every game's trails, each client trail after its vanilla trail. A rerun of the fixtures
+    into the run rewrites the report and the vanilla trails, so the client replay must be redone after it."""
+    _need(sorted(f["sha256"] for f in rep["fixtures"])
+          == sorted(g["client_fixture"]["vanilla_file_sha256"] for g in cr["per_game"]),
+          "the client report replayed other fixture files than the fixtures report ran")
+    written = (run / "client-report.json").stat().st_mtime
+    _need(written >= (run / "fixtures-report.json").stat().st_mtime,
+          "the client report is older than the fixtures report: replay the fixtures on the client again")
+    games = sorted(p for p in (run / "games").iterdir() if p.is_dir())
+    _need(len(games) == 4, f"the run holds {len(games)} games, not the 4 fixtures")
+    for g in games:
+        vanilla, client = g / "vanilla.jsonl.gz", g / "client.jsonl.gz"
+        _need(vanilla.is_file() and client.is_file(), f"{g.name}: no vanilla or no client trail")
+        _need(vanilla.stat().st_mtime <= client.stat().st_mtime <= written,
+              f"{g.name}: the client trail predates its vanilla trail, or the client report predates the trail: "
+              "replay the fixtures on the client again")
+
+
+def _check_fixtures(fixtures_run, parity_identity, manual_confirmation):
+    _need(fixtures_run and parity_identity and manual_confirmation,
+          "needs the fixtures run directory, the identity of the parity tool in use and the manual playthrough record")
+    run = Path(fixtures_run)
+    rep = _read_json(run / "fixtures-report.json")
     _need(rep["version"] == FIXTURES_VERSION and rep["passed"] is True and len(rep["fixtures"]) == 4,
           f"the fixtures report is not a passed {FIXTURES_VERSION} run of the 4 fixtures")
     now = _first_json(Path(parity_identity).read_text())
@@ -529,18 +549,19 @@ def _check_fixtures(fixtures_report, parity_identity, client_report, manual_conf
     _need(judge.JUDGE_VERSION == FIXTURES_JUDGE,
           f"the fixtures checked {FIXTURES_JUDGE}, the judge is now {judge.JUDGE_VERSION}: rerun the fixtures and the "
           "manual playthrough")
-    cr = _read_json(client_report)
+    cr = _read_json(run / "client-report.json")
     _need(cr["kind"] == "fixtures" and cr["games"] == cr["replayed"] == 4 and cr["incomplete"] == 0
           and not cr["missing"] and not cr["unplanned"] and not cr["vanilla_problems"]
           and cr["judge_disagreements"] == 0 and cr["fixtures_failed"] == 0,
           "the client report is not a complete replay of the 4 fixtures with agreeing judges")
+    _check_same_run(run, rep, cr)
     mods = _client_mods(cr["client"])
     _need(mods == MOD_PINS, f"the fixtures' client ran {mods}, the pins are {MOD_PINS}: rerun the fixtures and the "
                             "manual playthrough")
     _need(Path(manual_confirmation).is_file(), f"no manual playthrough record at {manual_confirmation}")
     return (f"{FIXTURES_VERSION} passed on parity tool {built['tool']['exe_sha256'][:12]}, the same game files, "
-            f"{FIXTURES_JUDGE}, and replayed on the client with the pinned mods",
-            [evidence(fixtures_report), evidence(parity_identity), evidence(client_report),
+            f"{FIXTURES_JUDGE}, and replayed afterwards on the client with the pinned mods",
+            [evidence(run / "fixtures-report.json"), evidence(run / "client-report.json"), evidence(parity_identity),
              evidence(manual_confirmation)])
 
 
@@ -603,8 +624,8 @@ def _save_preflight(store, rec, phase, items, extra):
     return doc
 
 
-def preflight_phase1(store: Store, n, *, invariance=(), roundtrip=(), fixtures_report=None, parity_identity=None,
-                     client_report=None, manual_confirmation=None) -> dict:
+def preflight_phase1(store: Store, n, *, invariance=(), roundtrip=(), fixtures_run=None, parity_identity=None,
+                     manual_confirmation=None) -> dict:
     """The venue-independent checks, done before the first real use of the batch's openings (only while it is
     committed): declared budgets enforced, action limits frozen, endgame-fixture evidence present and applicable,
     zero-difference invariance and decode round-trip checks run for this batch by every agent of the batch, and the
@@ -615,8 +636,7 @@ def preflight_phase1(store: Store, n, *, invariance=(), roundtrip=(), fixtures_r
     items = [
         _item("budget", lambda: _check_budget(rec)),
         _item("action_limit", lambda: _check_action_limit(store, rec)),
-        _item("endgame_fixtures", lambda: _check_fixtures(fixtures_report, parity_identity, client_report,
-                                                          manual_confirmation)),
+        _item("endgame_fixtures", lambda: _check_fixtures(fixtures_run, parity_identity, manual_confirmation)),
         _item("invariance", lambda: _check_per_agent(rec, invariance, "hidden-information invariance",
                                                      _invariance_problems, salt)),
         _item("decode_roundtrip", lambda: _check_per_agent(rec, roundtrip, "decode round-trip", _roundtrip_problems,

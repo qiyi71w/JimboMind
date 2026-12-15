@@ -85,7 +85,7 @@ stateDiagram-v2
 | --- | --- |
 | `budget` | 冻结智能体身份声明了单局预算，换算系数是冻结的 `conversion-v1`。评测框架按声明的预算为每局开账、拒绝超出预算的用量 |
 | `action_limit` | 正式动作上限已冻结，且与批次记录一致 |
-| `endgame_fixtures` | 终局夹具报告（`fixtures-report.json`）为 `endgame-fixtures-v1`、4 个夹具三层通过；跑夹具的对拍工具与现在所用工具（`jimbomind-parity version` 的输出）的可执行文件哈希相同，游戏文件（`lua51.dll` 与脚本树）哈希相同；当前判定器版本是夹具检验过的 `judge-v1`；夹具运行在带模组客户端上的比对报告（`client-report.json`，`--client-report`）表明 4 个夹具全部完整重放、两侧判定一致、夹具检查无失败，报告记下的客户端是钉定的整套（Lovely 0.9.0，Steamodded 1.0.0~BETA-1503a 及其安装目录哈希，BalatroBot 1.5.2 的安装目录哈希与 Python 包版本）；开发者手打夹具的记录存在。其中任一项变了，就要重跑夹具和手打 |
+| `endgame_fixtures` | 读夹具运行目录（`--fixtures-run`，即 `fixtures-run` 的输出目录，随后在带模组客户端上重放并跑过 `client-report`）。终局夹具报告（`fixtures-report.json`）为 `endgame-fixtures-v1`、4 个夹具三层通过；跑夹具的对拍工具与现在所用工具（`jimbomind-parity version` 的输出）的可执行文件哈希相同，游戏文件（`lua51.dll` 与脚本树）哈希相同；当前判定器版本是夹具检验过的 `judge-v1`；同一目录里的客户端比对报告（`client-report.json`）表明 4 个夹具全部完整重放、两侧判定一致、夹具检查无失败，报告记下的客户端是钉定的整套（Lovely 0.9.0，Steamodded 1.0.0~BETA-1503a 及其安装目录哈希，BalatroBot 1.5.2 的安装目录哈希与 Python 包版本）；客户端重放的是这次夹具运行：重放的夹具文件哈希与夹具报告相同，且按修改时间，夹具报告早于各局原版轨迹，原版轨迹早于该局客户端轨迹，客户端轨迹早于客户端比对报告。在同一目录重跑夹具会改写报告和原版轨迹，之前的客户端重放就不再算数；开发者手打夹具的记录存在。其中任一项变了，就要重跑夹具和手打 |
 | `invariance` | 该智能体的隐藏信息不变性检验结果（`invariance-v1`）：用这批的检查盐运行，通过、零差异、五类局面都有，至少 300 个决策点、每点 4 次扰动，投影版本为当前的 `visible-v1`，按声明预算运行 |
 | `decode_roundtrip` | 该智能体的解码往返检验结果：用这批的检查盐运行，通过、零差异 |
 | `commitment_published` | 已记录发布，发布的内容就是这批的承诺 |
@@ -152,7 +152,7 @@ jimbomind heldout new --store STORE --claim CLAIM [--claim CLAIM ...] --dev-run 
 jimbomind heldout commit --store STORE --batch N
 jimbomind heldout publish --store STORE --batch N --repo CLONE --commit SHA --path FILE
 jimbomind heldout preflight --store STORE --batch N --phase 1 --invariance FILE ... --roundtrip FILE ... \
-  --fixtures-report FILE --parity-identity FILE --client-report FILE --manual-confirmation FILE
+  --fixtures-run DIR --parity-identity FILE --manual-confirmation FILE
 jimbomind heldout preflight --store STORE --batch N --phase 2 --gate FILE --venue simulator|vanilla \
   [--admission-run DIR --sim-wheel WHEEL]
 jimbomind heldout consume --store STORE --batch N [--fix-evidence FILE ...]
