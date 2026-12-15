@@ -39,6 +39,8 @@ def build_report(run_dir) -> dict:
     faults = Counter(r["fault"]["kind"] for r in rs if r["fault"] and r["fault"]["class"] == "agent")
     env_faults = [{"id": r["opening"]["id"], "messages": [*r["env_fault_messages"], r["fault"]["message"]]}
                   for r in rs if r["ending"] == records.ENV_FAULT]
+    interface = [{"id": r["opening"]["id"], "kind": r["fault"]["kind"], "message": r["fault"]["message"]}
+                 for r in rs if r["ending"] == records.INTERFACE]
     estimate, why_not = None, None
     if not complete:
         why_not = f"incomplete: {len(rs)} of {expected} openings recorded"
@@ -55,6 +57,7 @@ def build_report(run_dir) -> dict:
         "action_limit_exceeded": sum(r["action_limit_exceeded"] for r in rs),
         "agent_faults": dict(faults),
         "env_faults": env_faults,
+        "interface_deviations": interface,
         "softlocks": sum(r["softlock"] for r in rs),
         "replayed_games": sum(r["replays"] > 0 for r in rs),
         "mean_actions": sum(r["n_actions"] for r in rs) / len(rs) if rs else None,
@@ -145,6 +148,10 @@ def render(rep: dict) -> str:
                      f"games; max {1000 * c['max_outside_seconds']:.1f} ms)")
     for f in rep["env_faults"]:
         lines.append(f"  env fault {f['id']}: {f['messages'][-1]}")
+    if rep["interface_deviations"]:
+        lines.append(f"interface deviations (comparison unfinished, no win): {len(rep['interface_deviations'])}")
+    for f in rep["interface_deviations"]:
+        lines.append(f"  {f['id']}: {f['message'][:300]}")
     return "\n".join(lines)
 
 

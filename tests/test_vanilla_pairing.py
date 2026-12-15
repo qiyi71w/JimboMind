@@ -1,0 +1,142 @@
+"""Pairing a vanilla run with a simulator run, end to end on the real simulator, with an environment that stands in for
+the vanilla bridge: it plays the simulator's game and reports to the harness as the bridge does (input digests, rule
+deviations, an interface deviation raised as `harness.Unfinished`). Faults are planted per opening, so the pairing's
+classes, its unfinished-comparison list and the gate decision can be checked against what was planted."""
+import pytest
+
+from conftest import agent_cmd, make_panel
+from jimbomind import harness, pairing, records
+from jimbomind.report import build_report
+from jimbomind.simenv import EvalSettings, SimEnv
+from jimbomind.vanilla import input_digest
+
+pytest.importorskip("antezero_sim")
+
+COMMIT = "0" * 40
+SIM_VERSION = {"simulator": "antezero", "commit": COMMIT}
+VANILLA_VERSION = {"vanilla": {"lua51_sha256": "test"}, "bridge": {"exe_sha256": "test"},
+                   "simulator": {"commit": COMMIT}}
+SALT = "11" * 16
+
+
+def mirror(plans):
+    """An environment class standing in for the bridge; plans[seed] lists (what, decision): `stop` raises an
+    interface deviation at that decision point, `perturb` changes one observation float there, `rule` records a rule
+    deviation there."""
+
+    class Mirror:
+        concurrent_steps = True
+        dims = staticmethod(SimEnv.dims)
+
+        def __init__(self, settings):
+            self.env = SimEnv(settings)
+            self.g = None
+
+        def _decision(self, rows):
+            k = len(self.g["input_digests"])
+            what = plans.get(self.seed, ())
+            if ("stop", k) in what:
+                self.g["interface_deviation"] = {"kind": "read_back", "detail": "planted", "decision": k}
+                raise harness.Unfinished("read_back", f"read_back at decision {k}: planted")
+            if ("perturb", k) in what:
+                rows[0][0] += 1.0
+            if ("rule", k) in what:
+                self.g["rule_deviations"].append({"class": "rule", "kind": "transition", "decision": k,
+                                                  "detail": "planted"})
+            self.g["decision_categories"]["hand"] = self.g["decision_categories"].get("hand", 0) + 1
+            self.g["input_digests"].append(input_digest(self.env.visible(), rows))
+
+        def reset(self, deck, seed, rows):
+            self.seed = seed
+            self.g = {"engine_seconds": 0.5, "legal_seconds": 0.1, "bridge_seconds": 0.2, "commands": 0,
+                      "frame_offsets": 0, "decisions": 0, "decision_categories": {}, "rule_deviations": [],
+                      "interface_deviation": None, "input_digests": [], "history": []}
+            ante = self.env.reset(deck, seed, rows)
+            self._decision(rows)
+            return ante
+
+        def step(self, action, picks, rows):
+            info = self.env.step(action, picks, rows)
+            self.g["commands"] += 1
+            if not (info["illegal"] or info["terminated"] or info["truncated"]):
+                self._decision(rows)
+            return info
+
+        def visible(self):
+            return self.env.visible()
+
+        def record_extra(self):
+            g, self.g = self.g, None
+            if g is None:
+                return None
+            g["decisions"] = len(g["input_digests"])
+            return {"vanilla": g}
+
+    return Mirror
+
+
+def run(run_dir, panel, version, env_factory):
+    harness.evaluate(run_dir, panel, panel.openings, agent_cmd("visible-hash"), EvalSettings(), version, batch=4,
+                     salt=SALT, env_factory=env_factory, log=lambda m: None, per_decision=True)
+
+
+def test_pairing_classifies_planted_deviations_and_lists_unfinished_comparisons(tmp_path):
+    seeds = ["AAAAAAAA", "BBBBBBBB", "CCCCCCCC", "DDDDDDDD", "EEEEEEEE", "FFFFFFFF", "GGGGGGGG"]
+    p = make_panel(seeds)
+    plans = {"BBBBBBBB": [("stop", 2)], "CCCCCCCC": [("stop", 0)], "DDDDDDDD": [("perturb", 1)],
+             "EEEEEEEE": [("rule", 1)], "GGGGGGGG": [("perturb", 1), ("rule", 3)]}
+    sim, van = tmp_path / "sim", tmp_path / "van"
+    run(sim, p, SIM_VERSION, SimEnv)
+    run(van, p, VANILLA_VERSION, mirror(plans))
+
+    recs = {r["opening"]["seed"]: r for r in records.read(van).by_id.values()}
+    # Interface deviations stop the game, unreplayed, as no win; the run report lists them apart.
+    for s in ("BBBBBBBB", "CCCCCCCC"):
+        assert recs[s]["ending"] == records.INTERFACE and recs[s]["won"] is False and recs[s]["replays"] == 0
+        assert recs[s]["fault"]["class"] == "interface" and recs[s]["fault"]["kind"] == "read_back"
+    assert recs["BBBBBBBB"]["n_actions"] == 2 and recs["CCCCCCCC"]["n_actions"] == 0
+    assert {f["id"] for f in build_report(van)["interface_deviations"]} == {"b_red/BBBBBBBB", "b_red/CCCCCCCC"}
+
+    rep = pairing.pair(sim, van)
+    cls = {g["id"].split("/")[1]: g for g in rep["games"]}
+    assert cls["AAAAAAAA"]["class"] == "none" and cls["AAAAAAAA"]["first_divergence"] is None
+    assert cls["FFFFFFFF"]["class"] == "none"
+    assert cls["BBBBBBBB"]["class"] == cls["CCCCCCCC"]["class"] == "interface"
+    # Inputs that differ with no deviation seen by the bridge: the read-back does not give the simulator's inputs.
+    assert (cls["DDDDDDDD"]["class"], cls["DDDDDDDD"]["reason"]) == ("interface", "encoding")
+    assert cls["DDDDDDDD"]["first_divergence"] == {"decision": 1, "kind": "inputs"}
+    assert (cls["EEEEEEEE"]["class"], cls["EEEEEEEE"]["reason"]) == ("rule", "transition")
+    # A rule deviation seen after the inputs diverged does not explain the divergence.
+    assert (cls["GGGGGGGG"]["class"], cls["GGGGGGGG"]["reason"]) == ("interface", "encoding")
+    assert set(rep["rule_deviation_games"]) == {"b_red/EEEEEEEE", "b_red/GGGGGGGG"}
+    assert {u["id"] for u in rep["unfinished_comparisons"]} == {"b_red/BBBBBBBB", "b_red/CCCCCCCC",
+                                                                "b_red/DDDDDDDD", "b_red/GGGGGGGG"}
+    g = rep["gate"]
+    assert g["unfinished_share"] == pytest.approx(4 / 7) and g["passed"] is False
+    # The completed comparisons are the clean games and the rule deviation: no flips among 3.
+    assert g["simulator_bias"]["compared"] == 3 and g["simulator_bias"]["upper_bound_95"] == pytest.approx(1.0)
+    assert rep["vanilla_engine_seconds"]["mean"] == 0.5
+    assert "NOT PASSED" in pairing.render(rep)
+
+
+def test_pairing_refuses_runs_that_do_not_pair(tmp_path):
+    p = make_panel(["AAAAAAAA"])
+    sim, van = tmp_path / "sim", tmp_path / "van"
+    harness.evaluate(sim, p, p.openings, agent_cmd("visible-hash"), EvalSettings(), SIM_VERSION, salt=SALT,
+                     log=lambda m: None)   # several decisions per message
+    run(van, p, VANILLA_VERSION, mirror({}))
+    with pytest.raises(ValueError, match="one decision per message"):
+        pairing.pair(sim, van)
+    with pytest.raises(ValueError, match="not a vanilla run"):
+        pairing.pair(sim, sim)
+
+
+def test_first_divergence_on_known_trajectories():
+    a, b = ["d0", "d1", "d2"], [[0], [5, 1], [6]]
+    assert pairing.first_divergence(a, b, a, b) is None
+    assert pairing.first_divergence(a, b, ["d0", "x", "d2"], b) == {"decision": 1, "kind": "inputs"}
+    assert pairing.first_divergence(a, b, a, [[0], [5, 2], [6]])["kind"] == "action"
+    assert pairing.first_divergence(a, b, a[:2], b[:2]) == {"decision": 2, "kind": "length", "sim_decisions": 3,
+                                                            "vanilla_decisions": 2}
+    # The decision point after a side's last action is not compared.
+    assert pairing.first_divergence([*a, "end"], b, [*a, "other"], b) is None

@@ -1,6 +1,7 @@
-"""`jimbomind`: evaluate checkpoints on the development panel, report, compare and replay runs, check that agents see
-only player-visible information, measure the counting primitives' conversion factor, and keep held-out batches with
-their commitments, one-chance register and preflight checks."""
+"""`jimbomind`: evaluate checkpoints on the development panel, report, compare and replay runs, play them on the vanilla
+game and pair those games with the simulator's, check that agents see only player-visible information, measure the
+counting primitives' conversion factor, and keep held-out batches with their commitments, one-chance register and
+preflight checks."""
 import argparse
 import json
 import sys
@@ -23,19 +24,60 @@ def _write_or_print(text, out):
         sys.stdout.write(text)
 
 
+def _openings(a, p):
+    """The openings a run plays: `--openings` (a JSON list of opening ids) or the per-deck prefix."""
+    if a.openings:
+        if a.per_deck:
+            raise SystemExit("--openings and --per-deck exclude each other")
+        return p.pick(json.loads(Path(a.openings).read_text()))
+    return p.subset(a.per_deck)
+
+
 def cmd_eval(a):
     from . import harness, report, versions
     from .simenv import EvalSettings
 
     p = panel.load_panel(a.panel)
-    openings = p.subset(a.per_deck)
+    openings = _openings(a, p)
     settings = EvalSettings(action_limit=a.action_limit, disable_softlocks=a.disable_softlocks,
                             reorder_mask=a.reorder_mask)
     harness.evaluate(a.out, p, openings, harness.agent_command(a.checkpoint, a.device, a.autocast), settings,
-                     versions.simulator_version(a.sim_wheel), per_deck=a.per_deck, salt=a.salt, batch=a.batch)
+                     versions.simulator_version(a.sim_wheel), per_deck=a.per_deck, salt=a.salt, batch=a.batch,
+                     per_decision=a.per_decision)
     rep = report.build_report(a.out)
     (Path(a.out) / "report.json").write_text(json.dumps(rep, indent=1) + "\n")
     print(report.render(rep))
+
+
+def cmd_vanilla(a):
+    from . import harness, report, vanilla
+    from .simenv import EvalSettings
+
+    p = panel.load_panel(a.panel)
+    openings = _openings(a, p)
+    settings = EvalSettings(action_limit=a.action_limit, reorder_mask=a.reorder_mask)
+    inject = {k: v for k, v in (("wrong_action", a.inject_wrong_action), ("wrong_state", a.inject_wrong_state))
+              if v is not None}
+    envs = vanilla.VanillaEnvs(vanilla.BridgeConfig(Path(a.bridge), a.lua51, a.scripts, inject))
+    try:
+        harness.evaluate(a.out, p, openings, harness.agent_command(a.checkpoint, a.device, a.autocast), settings,
+                         vanilla.run_version(envs.identity()), per_deck=a.per_deck, salt=a.salt, batch=a.workers,
+                         env_factory=envs, per_decision=True, binding_extra={"inject": inject} if inject else None)
+    finally:
+        envs.close()
+    rep = report.build_report(a.out)
+    (Path(a.out) / "report.json").write_text(json.dumps(rep, indent=1) + "\n")
+    print(report.render(rep))
+
+
+def cmd_pair(a):
+    from . import pairing
+
+    rep = pairing.pair(a.sim_run, a.vanilla_run)
+    if a.out:
+        Path(a.out).write_text(json.dumps(rep, indent=1) + "\n")
+    print(json.dumps(rep, indent=1) if a.json else pairing.render(rep), end="")
+    return 0 if rep["gate"]["passed"] else 1
 
 
 def cmd_report(a):
@@ -230,6 +272,9 @@ def main(argv=None):
     e.add_argument("--out", required=True, help="run directory; rerunning the command resumes it")
     e.add_argument("--panel", help="panel manifest (default: the packaged development panel v1)")
     e.add_argument("--per-deck", type=int, help="only the first N openings of each deck (a stratified subset)")
+    e.add_argument("--openings", help="a JSON list of the panel's opening ids to play instead")
+    e.add_argument("--per-decision", action="store_true",
+                   help="one decision per message to the agent (for pairing with a vanilla run)")
     e.add_argument("--batch", type=_positive, default=256, help="games played at once")
     e.add_argument("--device", default="auto")
     e.add_argument("--autocast", default="auto", choices=["auto", "bf16", "none"])
@@ -239,6 +284,34 @@ def main(argv=None):
                    help="let the wrapper skip packs the game would be stuck in (off for every evaluation reading)")
     e.add_argument("--reorder-mask", action="store_true", help="AnteZero's mask of joker reorders that do nothing")
     e.set_defaults(fn=cmd_eval)
+
+    v = sub.add_parser("vanilla", help="play a panel's openings on the vanilla game (Windows, via the bridge)")
+    v.add_argument("--checkpoint", required=True, help="AnteZero 4475dad checkpoint (ckpt.pt, model.pt or run dir)")
+    v.add_argument("--bridge", required=True, help="jimbomind-parity.exe (built for Windows), as a WSL path")
+    v.add_argument("--lua51", required=True, help="the frozen game copy's lua51.dll, as a Windows path")
+    v.add_argument("--scripts", required=True, help="the game's extracted scripts, as a Windows path")
+    v.add_argument("--out", required=True, help="run directory; rerunning the command resumes it")
+    v.add_argument("--panel", help="panel manifest (default: the packaged development panel v1)")
+    v.add_argument("--per-deck", type=int, help="only the first N openings of each deck (a stratified subset)")
+    v.add_argument("--openings", help="a JSON list of the panel's opening ids to play instead")
+    v.add_argument("--workers", type=_positive, default=8, help="vanilla games played at once (one bridge each)")
+    v.add_argument("--device", default="auto")
+    v.add_argument("--autocast", default="auto", choices=["auto", "bf16", "none"])
+    v.add_argument("--salt", help="evaluation salt (hex); default: a random one, kept in run.json")
+    v.add_argument("--action-limit", type=int, default=3000)
+    v.add_argument("--reorder-mask", action="store_true", help="AnteZero's mask of joker reorders that do nothing")
+    v.add_argument("--inject-wrong-action", type=int, metavar="K",
+                   help="test the checks: at decision K of every game vanilla performs another legal action")
+    v.add_argument("--inject-wrong-state", type=int, metavar="K",
+                   help="test the checks: at decision K of every game the read-back is altered")
+    v.set_defaults(fn=cmd_vanilla)
+
+    pa = sub.add_parser("pair", help="pair a vanilla run with a simulator run game by game, and decide the gate")
+    pa.add_argument("sim_run")
+    pa.add_argument("vanilla_run")
+    pa.add_argument("--out", help="write the pairing report (JSON) here")
+    pa.add_argument("--json", action="store_true")
+    pa.set_defaults(fn=cmd_pair)
 
     r = sub.add_parser("report", help="per-deck and all-deck win rates of a run")
     r.add_argument("run")

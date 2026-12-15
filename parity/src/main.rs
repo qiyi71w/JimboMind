@@ -2,7 +2,8 @@
 //! wrapper) against the vanilla game run headless, the wrapper's hidden-information check on the parity positions,
 //! and the wrapper diagnostics, on admission parity (vanilla reference) or on an evaluation run (engine proxy); the
 //! endgame fixtures on the training layer, the simulator's statistics and the vanilla game; and the real-client smoke,
-//! which plays the vanilla game's games again in the real game (`parity/client/replay.py`) and compares them.
+//! which plays the vanilla game's games again in the real game (`parity/client/replay.py`) and compares them; and the
+//! vanilla bridge, which plays a frozen agent's games on the vanilla game for the evaluation harness.
 //!
 //! ```text
 //! jimbomind-parity admission --out DIR --wheel PATH [--per-deck 100] [--workers 8] [--max-steps 3000]
@@ -13,12 +14,15 @@
 //! jimbomind-parity fixtures-run --fixtures DIR --out DIR --wheel PATH
 //! jimbomind-parity smoke --out DIR [--per-deck 2] [--max-steps 3000]
 //! jimbomind-parity client-report --run DIR
+//! jimbomind-parity bridge
 //! jimbomind-parity version
 //! ```
 //!
-//! `admission`, `fixtures-build`, `fixtures-run`, `smoke` and `version` need Windows with the game's `lua51.dll`
+//! `bridge` serves the vanilla games of `jimbomind vanilla` (see `bridge`). `admission`, `bridge`, `fixtures-build`,
+//! `fixtures-run`, `smoke` and `version` need Windows with the game's `lua51.dll`
 //! (`BALATRO_LUA51`) and its extracted scripts (`BALATRO_SRC`); `diagnose`, `report` and `client-report` run anywhere.
 
+mod bridge;
 mod client;
 mod diag;
 mod duo;
@@ -769,6 +773,7 @@ const USAGE: &str = "usage: jimbomind-parity admission --out DIR --wheel PATH [-
        jimbomind-parity fixtures-run --fixtures DIR --out DIR --wheel PATH
        jimbomind-parity smoke --out DIR [--per-deck 2] [--max-steps 3000]
        jimbomind-parity client-report --run DIR
+       jimbomind-parity bridge
        jimbomind-parity version [--wheel PATH]";
 
 fn main() -> ExitCode {
@@ -787,6 +792,7 @@ fn main() -> ExitCode {
 		"fixtures-run" => cmd_fixtures_run(&a),
 		"smoke" => cmd_smoke(&a),
 		"client-report" => cmd_client_report(&a),
+		"bridge" => bridge::serve(),
 		"version" => cmd_version(&a),
 		_ => {
 			eprintln!("{USAGE}");

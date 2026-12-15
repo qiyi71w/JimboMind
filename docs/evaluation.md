@@ -114,6 +114,7 @@
 | 卡死 | 落败的一种：封装层已无合法动作，或对局停在离不开的卡包里；记录中 `softlock` 为真 | 负 | 不重放 |
 | 智能体故障 | 非法动作；智能体进程崩溃、超时（包括不再读取输入）或回复格式错误；达到动作上限仍未结束；回复的用量超出单局预算 | 负，按类别单列 | 不重放 |
 | 环境故障 | 模拟器调用抛出异常，包括 Rust 引擎的 panic | 负，单列，保留每次失败信息供登记缺陷 | 从头确定性重放，至多 2 次 |
+| 接口偏差 | 只在原版评测中出现：原版与模拟器之间的读回、动作映射或执行出了问题（见下文） | 负，按种类单列，这一局的比较未完成 | 不重放 |
 
 智能体进程崩溃时，正在进行的各局都计为智能体故障，框架重启智能体继续未开始的开局。分母不缩小：开局集合中的每个开局都恰好有一条记录。
 
@@ -149,12 +150,46 @@
 - 报告列出各牌组的已记录局数与应有局数、胜局数、胜率及区间，以及超出动作上限的局数、各类智能体故障数、环境故障列表、卡死数和重放过的局数，并汇总计算用量：每局用量的均值与最大值、被拒绝的调用次数，以及原语之外超过墙钟上限的决策数和所在局数。计数原语之前的运行目录（`record-v1`）没有用量记录，报告中计算用量为空，其余照常。还有开局没跑完的牌组不给胜率和区间；运行未完成时不给全牌组估计。
 - 评测设置不是标准设置（保留游戏自身的卡死、每局 3,000 个动作）时，报告与配对比较的 JSON 中 `standard_settings` 为假，文本输出标注 `not a standard reading`，例如打开 `--disable-softlocks` 的对照读数。
 
+## 原版评测与逐局配对
+
+`jimbomind vanilla` 让冻结的智能体在无界面原版上打开发面板的开局。原版由 Windows 上的 `jimbomind-parity bridge` 运行（[原版对拍](parity.md#原版评测桥)），评测框架和智能体进程照常在本机（WSL）运行，记录、判定器、预算、续跑和故障处理都与模拟器评测相同；每个并行对局有自己的桥（`--workers`，默认 8）。
+
+数据通路：原版局面导出 → 模拟器读回（`load_state`）→ 读回局面上新建的封装层写出观测、选牌观测与合法动作，评测框架用模拟器侧投影（`jimbomind.visible`）把读回局面投影成可见局面，其中游戏允许的操作取自原版的合法动作 → 经同一协议交给智能体。智能体收到的仍只有这三项，游戏文件、桥和原版局面都留在评测框架一侧。
+
+配对要求两侧对智能体逐决策调用（每条消息一个决策，`--per-decision`；`vanilla` 总是如此），这样网络在输入相同的地方给出相同的选择。原版运行的版本字段记下游戏文件的哈希、桥的构建标识和读回所用的模拟器提交；它必须与模拟器运行的分叉提交相同。每局记录另有 `vanilla`：原版引擎的单局耗时（开局与执行命令，不含推理和读回）、读取合法动作与桥的耗时、执行的命令数、帧偏移计数、各类决策点数、规则偏差、结束对局的接口偏差，以及每个决策点智能体输入的摘要（可见局面与五个数组的 SHA-256，取前 16 位十六进制）。报告单列接口偏差的局。
+
+`jimbomind pair SIM_RUN VANILLA_RUN` 逐开局配对同一冻结智能体在同一批开局上的模拟器运行（`eval --per-decision --openings`）与原版运行。两次运行的智能体标识、评测设置、动作层、可见局面版本、判定器、面板和分叉提交必须相同。对每个开局：
+
+- 两侧判定器各自的胜负，以及是否翻转；
+- 第一个分歧点：智能体输入不同（模拟器一侧的摘要按记录重放算出）、输入相同而动作不同，或一侧先结束；
+- 归类：
+
+| 类别 | 条件 | 比较 |
+| --- | --- | --- |
+| `interface` | 接口偏差结束了原版对局；或桥看到两侧局面与规则相同而输入不同（编码差异）；或两侧没有偏差却结局不同 | 未完成 |
+| `unattributed` | 输入相同而动作不同 | 未完成 |
+| `environment` | 任一侧以环境故障结束 | 不计入翻转 |
+| `rule` | 第一个分歧点或之前，桥看到规则偏差 | 完成 |
+| `none` | 轨迹与结局相同 | 完成 |
+
+门槛判定（`jimbomind.gate`）：
+
+- 未完成的比较单列；超过抽样局数的 5% 即不通过，恰好 5% 通过（按分数精确比较）。
+- 胜负翻转只在完成的比较中统计。N 个完成的比较中没有翻转时，模拟器对胜率的偏差以翻转率的 95% 上界约束，约为 3/N（三法则，至多为 1）；有翻转时改报逐局配对差（模拟器 − 原版）及其区间。
+- 原版胜率单独报告并附区间（合并的 Wilson 区间；每副牌组至少 2 局时另给全牌组估计），不设门槛。每个抽样局都计入：未完成的比较和环境故障都不算胜。
+
+报告还列出原版各类决策点（盲注选择、出牌或弃牌、商店、开包、暗牌 Boss）的点数与局数，以及原版引擎单局耗时的分布和每条命令的平均耗时。未通过时 `pair` 的退出码为 1。
+
 ## 命令
 
 ```bash
-jimbomind eval --checkpoint CKPT --sim-wheel WHEEL --out RUN [--per-deck N] [--batch 256] \
+jimbomind eval --checkpoint CKPT --sim-wheel WHEEL --out RUN [--per-deck N | --openings IDS.json] [--batch 256] \
   [--device auto|cpu|cuda] [--autocast auto|bf16|none] [--salt HEX] [--action-limit 3000] \
-  [--disable-softlocks] [--reorder-mask]
+  [--disable-softlocks] [--reorder-mask] [--per-decision]
+jimbomind vanilla --checkpoint CKPT --bridge EXE --lua51 DLL --scripts DIR --out RUN [--per-deck N | --openings IDS.json] \
+  [--workers 8] [--device auto|cpu|cuda] [--autocast auto|bf16|none] [--salt HEX] [--action-limit 3000] \
+  [--reorder-mask] [--inject-wrong-action K] [--inject-wrong-state K]
+jimbomind pair SIM_RUN VANILLA_RUN [--out FILE] [--json]
 jimbomind report RUN [--json]
 jimbomind paired RUN_A RUN_B [--json]
 jimbomind replay RUN --sim-wheel WHEEL [--ids ID ...] [--verbose]
@@ -171,3 +206,5 @@ jimbomind measure-conversion --checkpoint CKPT --sim-wheel WHEEL [--games 30] [-
 - `eval` 结束时把报告写入 `RUN/report.json` 并打印摘要。
 - `init-checkpoint` 写出 AnteZero 基线形状（d256 × 6 层 × 8 头，HL-Gauss 64 档价值头）的随机初始化检查点，格式与训练器的 `model.pt` 相同，用于工程冒烟。
 - `invariance` 不通过时退出码为 1。
+- `--openings` 是开局 ID 的 JSON 列表，与 `--per-deck` 互斥。
+- `vanilla` 的 `--bridge` 是 Windows 构建的 `jimbomind-parity.exe`（WSL 路径），`--lua51` 与 `--scripts` 是游戏文件的 Windows 路径；两个注入选项只用来检验桥的检查（[原版对拍](parity.md#原版评测桥)），注入设置写进绑定字段。

@@ -1,6 +1,6 @@
 # 原版对拍
 
-`jimbomind-parity`（仓库中的 `parity/`，Rust）在本机 Windows 上把模拟器与无界面原版逐步对拍，在对拍局面上检验封装层观测的隐藏信息，并统计封装层诊断。它也能在一次评测运行（如开发面板评测）的记录上统计封装层诊断，那时以底层引擎的合法动作代替原版的合法动作。此外它做出残局夹具并在三层上检查，并把原版的对局交给真实客户端重放比较。
+`jimbomind-parity`（仓库中的 `parity/`，Rust）在本机 Windows 上把模拟器与无界面原版逐步对拍，在对拍局面上检验封装层观测的隐藏信息，并统计封装层诊断。它也能在一次评测运行（如开发面板评测）的记录上统计封装层诊断，那时以底层引擎的合法动作代替原版的合法动作。此外它做出残局夹具并在三层上检查，把原版的对局交给真实客户端重放比较，并作为原版评测桥让冻结的智能体在无界面原版上对局（[评测](evaluation.md#原版评测与逐局配对)）。
 
 被测对象是本项目 AnteZero 分叉的一个提交：底层引擎 `Game`，以及训练器接入的封装层 `BalEnv`（Python 中的 `BalatroCoreEnv`）。工具编译时钉在这个提交上（`parity/Cargo.toml` 的 `rev` 与 `src/main.rs` 的 `FORK_COMMIT`），版本见[安装与更新](install.md)。
 
@@ -106,6 +106,37 @@ Steamodded 有自己的存档格式（卡区、卡牌能力和若干运行字段
 
 重放只执行记录的动作，客户端的种子和牌序不会交给任何智能体。客户端跑在自己的 `APPDATA` 副本上，不读写玩家的档案和存档。
 
+## 原版评测桥
+
+`bridge` 是一个服务进程：标准输入输出上每行一个 JSON 对象（协议 `vanilla-bridge-v1`），一次打一局。`jimbomind vanilla` 每个并行对局起一个，智能体进程仍由评测框架启动，见[评测](evaluation.md#原版评测与逐局配对)。
+
+每个决策点：
+
+1. 原版导出局面，模拟器读回（`Game::from_dump`，即分叉的 `load_state`），读回的规范局面必须与原版局面相同（与准入对拍比较的字段相同，不比时间线）。
+2. 在读回的局面上新建一个评测设置下的封装层。它自己会走的步骤（结算、唯一可选的盲注）交给原版执行，再读回，直到停在决策点。
+3. 这个封装层写出智能体的观测、选牌观测、合法动作掩码、选牌规格和手牌上下文；读回局面的导出连同原版的合法动作（游戏按钮判定，见上文）交给评测框架做可见局面投影。上一步是小丑重排时，按封装层的规则屏蔽重排。
+4. 智能体的选择由这个封装层映射成底层动作（含为排出牌顺序做的手牌移动），由原版经游戏自己的按钮回调执行；底层引擎从读回的局面执行同样的命令，与原版的结果比较（局面和时间线顺序）。
+
+原版的局面导出不带、而观测与可见局面要读的两项，从底层引擎执行同样命令的结果中带过来（开局时取引擎新开的一局）：上一手的得分、筹码、倍率与所对的盲注筹码（`from_dump` 把它们置 0，它们进入观测的回合上下文），以及原版尚无值时各区的实际卡牌上限（`real_card_limit` 要到该区改变大小后才有值）。引擎每条命令的结果都与原版局面比较过，所以带过来的是原版这局的值。单元测试在 7 副牌组、两种 `reorder_mask` 设置下逐决策点核对：读回局面上的封装层与一路对局的封装层写出的五项完全相同。
+
+桥按评测的故障表分类：
+
+| 类别 | 种类 | 含义 | 处理 |
+| --- | --- | --- | --- |
+| 接口偏差 | `read_back` | 读回的局面与原版不同或载入失败 | 结束对局，比较未完成 |
+| 接口偏差 | `offer_outside_vanilla` | 封装层给出原版不合法的动作（智能体看到的合法动作始终是原版的） | 同上 |
+| 接口偏差 | `chosen_outside_vanilla`、`mapping` | 所选动作映射到原版不允许的动作，或封装层执行了别的动作 | 同上 |
+| 接口偏差 | `executed_other` | 原版到达的是另一个合法动作的结果，而非所选动作的 | 同上 |
+| 接口偏差 | `wrapper_extension`、`wrapper_auto`、`sim_refused` | 封装层走了非底层动作的步骤、自动步骤停不下来、引擎拒绝原版允许的动作 | 同上 |
+| 规则偏差 | `legal_set` | 读回局面上底层引擎的合法动作集合与原版不同 | 记录，按原版局面继续 |
+| 规则偏差 | `transition` | 引擎执行同一命令到不了原版局面（局面或时间线顺序；时间线某项落在别的帧上只计数） | 同上 |
+| 规则偏差 | `pack_variant` | 引擎发的卡包是原版那张的另一种画面变体（如 `p_buffoon_normal_1` 与 `_2`）：两者名称、价格、权重与内容相同，规范比较不区分，但观测按键编码卡包，智能体的输入因此不同 | 同上 |
+| 环境故障 | — | 原版命令出错、模拟器 panic、桥崩溃或超时 | 评测框架换新的桥从头重放 |
+
+每局记下原版引擎自己的耗时（开局与执行命令，不含读回、读取合法动作和推理），以及读取合法动作和桥的总耗时。
+
+`--inject-wrong-action K` 与 `--inject-wrong-state K`（`jimbomind vanilla` 的选项）用来检验这些检查：前者在每局第 K 个决策点让原版执行另一个合法动作（应判 `executed_other`），后者把第 K 个决策点读回局面的金钱加 1（应判 `read_back`）。
+
 ## 命令
 
 ```text
@@ -118,6 +149,7 @@ jimbomind-parity fixtures-run --fixtures DIR --out DIR --wheel PATH
 jimbomind-parity smoke --out DIR [--per-deck 2] [--max-steps 3000]
 jimbomind-parity client-report --run RUN_DIR
 jimbomind-parity version [--wheel PATH]
+jimbomind-parity bridge
 python parity/client/replay.py --run RUN_DIR --game GAME_DIR --appdata APPDATA_DIR --mod-src MOD_DIR [--only ID ...]
 ```
 
@@ -129,7 +161,8 @@ python parity/client/replay.py --run RUN_DIR --game GAME_DIR --appdata APPDATA_D
 - `client-report`：比较 `smoke` 或 `fixtures-run` 运行目录里两侧的局面，写出 `client-report.json` 与 `client-report.txt`。应有的局一局不缺、没有多余，原版一侧完好，全部局重放完整、局面与合法动作集合逐步相同、两侧判定一致（夹具还须符合预期）才算通过。
 - `replay.py`：在 Windows 上用装好桥的 Python 运行，客户端的准备见[安装与更新](install.md#真实客户端)。已完整重放的局不再重放，未完成的从头重放；游戏或桥出错时重启游戏，同一局最多试 3 次。`client-meta.json` 记下桥、BalatroBot、Lovely、各模组目录和游戏文件的哈希；续跑时客户端与它记的不同就拒绝运行，换了客户端须换新的运行目录。
 - `version`：输出构建与游戏文件的标识，并试载无界面原版。
+- `bridge`：原版评测桥（见上），由 `jimbomind vanilla` 启动，不单独使用。启动时先回一行问候，带协议名和与 `version` 相同的标识。
 
-`admission`、`fixtures-build`、`fixtures-run`、`smoke` 和 `version` 需要 Windows 和游戏文件；`report`、`diagnose`、`client-report` 在任何平台都能运行。构建与游戏文件的准备见[安装与更新](install.md#原版对拍工具)。
+`admission`、`fixtures-build`、`fixtures-run`、`smoke`、`version` 和 `bridge` 需要 Windows 和游戏文件；`report`、`diagnose`、`client-report` 在任何平台都能运行。构建与游戏文件的准备见[安装与更新](install.md#原版对拍工具)。
 
 报告的耗时：`vanilla_game_s` 只计原版执行开局、动作和注入的时间（即无界面原版的单局耗时），不含读取合法动作和模拟器侧的检查；`wall_s` 为整局墙钟。

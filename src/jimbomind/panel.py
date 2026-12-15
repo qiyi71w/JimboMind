@@ -52,6 +52,18 @@ class Panel:
             raise ValueError("per_deck must be at least 1")
         return [o for o in self.openings if o.deck_index < per_deck]
 
+    def pick(self, ids):
+        """The openings with the ids `ids`, in panel order. Raises ValueError for an id the panel does not hold or one
+        given twice."""
+        wanted = list(ids)
+        if len(set(wanted)) != len(wanted):
+            raise ValueError("an opening id is given twice")
+        found = [o for o in self.openings if o.id in set(wanted)]
+        if len(found) != len(wanted):
+            unknown = sorted(set(wanted) - {o.id for o in found})
+            raise ValueError(f"{len(unknown)} ids are not openings of {self.name}: {unknown[:5]}")
+        return found
+
 
 def data_path(name: str) -> Path:
     return Path(str(resources.files("jimbomind") / "data" / name))

@@ -16,8 +16,9 @@ RECORD_FORMAT = "record-v2"
 RECORDS = "records.jsonl"
 
 # How a game ended. WON and LOST are natural endings (a softlock is a LOST game with `softlock` set); the faults
-# count as losses.
-WON, LOST, AGENT_FAULT, ENV_FAULT = "won", "lost", "agent_fault", "env_fault"
+# count as losses. INTERFACE is a game stopped by an interface deviation of the vanilla bridge: its comparison with the
+# simulator stays unfinished, and it counts as no win.
+WON, LOST, AGENT_FAULT, ENV_FAULT, INTERFACE = "won", "lost", "agent_fault", "env_fault", "interface_deviation"
 NATURAL = (WON, LOST)
 
 
