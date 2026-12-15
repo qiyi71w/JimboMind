@@ -6,7 +6,7 @@ import subprocess
 
 import pytest
 
-from jimbomind import budget, buckets, heldout, judge, panel, visible
+from jimbomind import budget, buckets, heldout, judge, panel, skeleton, visible
 from jimbomind.harness import agent_seed
 from jimbomind.heldout import Refused
 from jimbomind.simenv import EvalSettings
@@ -135,7 +135,8 @@ class Env:
                 "agent": ident, "salt": salt}))
             inputs["roundtrip"].append(self.write(f"rt-{n}-{role}.json", {
                 "format": "roundtrip-v1", "passed": True, "differences": 0, "uncovered_categories": [],
-                "points": 300, "visible_state": visible.FORMAT, "agent": ident, "salt": salt}))
+                "points": 300, "visible_state": visible.FORMAT, "decoder": skeleton.FORMAT, "agent": ident,
+                "salt": salt}))
         self.runs += 1
         inputs["fixtures_run"] = fixtures_run(self.tmp / f"fixtures-{self.runs}")
         inputs["parity_identity"] = self.write("parity-version.txt", json.dumps(TOOL) + "\nthe vanilla game loads\n")
@@ -293,6 +294,13 @@ def _invariance(env, n, **change):
     return {"invariance": [env.write("inv-bad.json", {**doc, **change})]}
 
 
+def _roundtrip(env, n, without=(), **change):
+    """The batch's round-trip results, the first agent's with `change` and without the keys `without`."""
+    first, *rest = env.phase1_inputs(n)["roundtrip"]
+    doc = {k: v for k, v in {**json.loads(first.read_text()), **change}.items() if k not in without}
+    return {"roundtrip": [env.write("rt-bad.json", doc), *rest]}
+
+
 @pytest.mark.parametrize("item, override", [
     ("invariance", lambda env, n: {"invariance": []}),
     ("invariance", lambda env, n: _invariance(env, n, passed=False, differences=2)),
@@ -302,6 +310,8 @@ def _invariance(env, n, **change):
     ("decode_roundtrip", lambda env, n: {"roundtrip": [env.write("rt-bad.json", {
         "format": "roundtrip-v1", "passed": False, "differences": 1, "uncovered_categories": [], "points": 300,
         "visible_state": visible.FORMAT, "agent": identity("A1", 64)})]}),
+    ("decode_roundtrip", lambda env, n: _roundtrip(env, n, without=["decoder"])),
+    ("decode_roundtrip", lambda env, n: _roundtrip(env, n, decoder="skeleton-obsolete")),
     ("endgame_fixtures", lambda env, n: {"parity_identity": env.write("p.txt", json.dumps(
         {"tool": {"exe_sha256": "f" * 64}, "vanilla": {"lua51_sha256": "l" * 64, "scripts_sha256": "s" * 64}}))}),
     ("endgame_fixtures", lambda env, n: {"fixtures_run": fixtures_run(env.tmp / "f-bad", report={"passed": False})}),

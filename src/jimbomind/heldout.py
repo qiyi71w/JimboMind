@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import budget, judge, panel, records, visible
+from . import budget, judge, panel, records, skeleton, visible
 from .harness import agent_seed
 from .invariance import RESULT_FORMAT as INVARIANCE_FORMAT
 from .roundtrip import RESULT_FORMAT as ROUNDTRIP_FORMAT
@@ -599,6 +599,8 @@ def _roundtrip_problems(doc, identity):
         out.append(f"{doc['points']} points, fewer than {INVARIANCE_POINTS}")
     if doc["visible_state"] != visible.FORMAT:
         out.append(f"projection {doc['visible_state']}, now {visible.FORMAT}")
+    if doc.get("decoder") != skeleton.FORMAT:
+        out.append(f"decoder {doc.get('decoder')}, now {skeleton.FORMAT}")
     return out
 
 

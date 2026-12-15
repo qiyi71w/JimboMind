@@ -87,7 +87,7 @@ stateDiagram-v2
 | `action_limit` | 正式动作上限已冻结，且与批次记录一致 |
 | `endgame_fixtures` | 读夹具运行目录（`--fixtures-run`，即 `fixtures-run` 的输出目录，随后在带模组客户端上重放并跑过 `client-report`）。终局夹具报告（`fixtures-report.json`）为 `endgame-fixtures-v1`、4 个夹具三层通过；跑夹具的对拍工具与现在所用工具（`jimbomind-parity version` 的输出）的可执行文件哈希相同，游戏文件（`lua51.dll` 与脚本树）哈希相同；当前判定器版本是夹具检验过的 `judge-v1`；同一目录里的客户端比对报告（`client-report.json`）表明 4 个夹具全部完整重放、两侧判定一致、夹具检查无失败，报告记下的客户端是钉定的整套（Lovely 0.9.0，Steamodded 1.0.0~BETA-1503a 及其安装目录哈希，BalatroBot 1.5.2 的安装目录哈希与 Python 包版本）；客户端重放的是这次夹具运行：重放的夹具文件哈希与夹具报告相同，且按修改时间，各局原版轨迹不晚于该局客户端轨迹，夹具报告与各局客户端轨迹都不晚于客户端比对报告。在原目录重跑夹具会改写原版轨迹和报告，而客户端重放会跳过已完整重放的局，之前的重放因此不再算数：重跑夹具要写到新的运行目录，再在客户端上重放该目录、生成比对报告。复制运行目录时保留文件修改时间；开发者手打夹具的记录存在。其中任一项变了，就要重跑夹具和手打 |
 | `invariance` | 该智能体的隐藏信息不变性检验结果（`invariance-v1`）：用这批的检查盐运行，通过、零差异、五类局面都有，至少 300 个决策点、每点 4 次扰动，投影版本为当前的 `visible-v1`，按声明预算运行 |
-| `decode_roundtrip` | 该智能体的[解码往返检验](evaluation.md#解码往返检验)结果（`roundtrip-v1`，带 `--checkpoint` 运行）：用这批的检查盐运行，通过、零差异、五类局面都有，至少 300 个决策点，投影版本为当前的 `visible-v1` |
+| `decode_roundtrip` | 该智能体的[解码往返检验](evaluation.md#解码往返检验)结果（`roundtrip-v1`，带 `--checkpoint` 运行）：用这批的检查盐运行，通过、零差异、五类局面都有，至少 300 个决策点，投影版本为当前的 `visible-v1`，解码器版本为当前的 `skeleton-v1` |
 | `commitment_published` | 已记录发布，发布的内容就是这批的承诺 |
 
 不变性检验与解码往返检验的结果按其中的 `agent`（冻结智能体身份）对应到智能体，并且必须为这一批重做：结果中的 `salt` 须等于这批的检查盐（`heldout status --batch N` 的 `check_salt`，由批次盐值派生，批次生成之前无从得知），例如 `jimbomind invariance --salt <check_salt> ...`、`jimbomind roundtrip --checkpoint CKPT --salt <check_salt> ...`。
