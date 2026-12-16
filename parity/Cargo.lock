@@ -129,7 +129,7 @@ dependencies = [
 [[package]]
 name = "oracle"
 version = "0.1.0"
-source = "git+https://github.com/qiyi71w/antezero?rev=5f2e11e8d446b42ded1403ef016aeebb1376471b#5f2e11e8d446b42ded1403ef016aeebb1376471b"
+source = "git+https://github.com/qiyi71w/antezero?rev=87d4e9eba272127c11b2db6f1b9263d88450d36d#87d4e9eba272127c11b2db6f1b9263d88450d36d"
 dependencies = [
  "serde_json",
  "sim",
@@ -209,7 +209,7 @@ dependencies = [
 [[package]]
 name = "sim"
 version = "0.1.0"
-source = "git+https://github.com/qiyi71w/antezero?rev=5f2e11e8d446b42ded1403ef016aeebb1376471b#5f2e11e8d446b42ded1403ef016aeebb1376471b"
+source = "git+https://github.com/qiyi71w/antezero?rev=87d4e9eba272127c11b2db6f1b9263d88450d36d#87d4e9eba272127c11b2db6f1b9263d88450d36d"
 dependencies = [
  "serde_json",
  "sha2",

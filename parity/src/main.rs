@@ -57,7 +57,7 @@ use crate::vanilla::Vanilla;
 
 /// The simulator under test: the fork commit this tool is built against (see Cargo.toml).
 pub const FORK_REPO: &str = "https://github.com/qiyi71w/antezero";
-pub const FORK_COMMIT: &str = "5f2e11e8d446b42ded1403ef016aeebb1376471b";
+pub const FORK_COMMIT: &str = "87d4e9eba272127c11b2db6f1b9263d88450d36d";
 
 /// A game is played at most this many times: one that ends in an environment fault, or crashes its worker
 /// process, is replayed from the start at most twice, whichever way its attempts failed.

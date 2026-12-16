@@ -9,8 +9,8 @@ publish = false
 # The simulator under test and its oracle, from the pinned commit of the project's AnteZero fork. Moving to another
 # simulator version moves `rev` here and FORK_COMMIT in src/main.rs together.
 [dependencies]
-oracle = { git = "https://github.com/qiyi71w/antezero", rev = "5f2e11e8d446b42ded1403ef016aeebb1376471b" }
-sim = { git = "https://github.com/qiyi71w/antezero", rev = "5f2e11e8d446b42ded1403ef016aeebb1376471b", features = ["trace-keys"] }
+oracle = { git = "https://github.com/qiyi71w/antezero", rev = "87d4e9eba272127c11b2db6f1b9263d88450d36d" }
+sim = { git = "https://github.com/qiyi71w/antezero", rev = "87d4e9eba272127c11b2db6f1b9263d88450d36d", features = ["trace-keys"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 sha2 = "0.11.3"
 flate2 = "1.1.11"

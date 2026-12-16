@@ -28,7 +28,7 @@
 //! - rule deviations are recorded and the game goes on from the vanilla state: the engine's legal set at the read-back
 //!   differs from vanilla's (`legal_set`); the engine performing a command from the read-back does not reach the
 //!   vanilla state (`transition`: state or timeline order; a timeline entry on another frame is only counted); or it
-//!   deals the first art variant of a pack where vanilla dealt the second (`pack_variant`: the two match in name, cost,
+//!   deals another art variant of a pack than vanilla dealt (`pack_variant`: the two match in name, cost,
 //!   weight and contents, and the canonical comparison does not tell them apart, but the observation encodes the pack
 //!   by its key, so the agent's inputs differ from the simulator's);
 //! - environment faults (a vanilla command fails, the simulator panics) end the game with a fault reply; the harness
