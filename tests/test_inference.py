@@ -38,6 +38,17 @@ def test_each_aid_and_allocation_switches_on_alone_and_a_config_that_names_anyth
         inference.load(path, reorder_mask=True)
 
 
+@pytest.mark.parametrize("text", ["1e309", "Infinity", "-Infinity", "NaN"])
+def test_a_budget_that_is_not_a_finite_number_is_refused_and_a_fractional_one_round_trips(tmp_path, text):
+    path = tmp_path / "cfg.json"
+    path.write_text(f'{{"budget": {text}, "aids": ["lookahead"]}}')
+    with pytest.raises(inference.ConfigError):
+        inference.load(path, reorder_mask=False)
+    path.write_text('{"budget": 2.5, "aids": ["lookahead"]}')
+    cfg = inference.load(path, reorder_mask=False)
+    assert cfg["budget"] == 2.5 and json.loads(json.dumps(cfg, allow_nan=False)) == cfg
+
+
 def _alloc(kind, **kw):
     return inference.normalize({"budget": 100, "aids": ["lookahead"],
                                 "allocation": {"kind": kind, "expected_decisions": 10, **kw}})["allocation"]

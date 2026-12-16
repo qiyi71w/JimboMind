@@ -27,7 +27,7 @@ jimbomind roundtrip --checkpoint CKPT --sim-wheel WHEEL --points POINTS --out RE
 - `budget`：单局预算，单位是共享网络的一个样本。
 - `aids`：要开的辅助，`lookahead`、`joker_order` 中的一项或两项。只有开了的辅助才能带参数。
 - `allocation`：三种分配方式选一种，见下文。
-- 省略的参数取默认值。未知的键、辅助、参数或牌组一律拒绝，避免拼错后悄悄换成另一个智能体。
+- 省略的参数取默认值。未知的键、辅助、参数或牌组一律拒绝，避免拼错后悄悄换成另一个智能体。数值参数（含 `budget`）必须是有限数，`1e309`、`Infinity`、`NaN` 在启动前就被拒绝。
 
 命令把配置补全默认值，并写入动作层的 `reorder_mask`（与运行设置一致；文件里写了不同的值就拒绝），再以 JSON 文本传给智能体进程的 `--inference`。补全后的配置和单局预算都是智能体标识（C4）的一部分，写进 HELLO、`run.json` 和每条记录。改动任何一项都算新的智能体，已有运行目录拒绝续跑。
 

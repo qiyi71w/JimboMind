@@ -28,6 +28,7 @@ search environments copy; `jimbomind eval`, `invariance` and `roundtrip` set it 
 HELLO and every record.
 """
 import json
+import math
 from pathlib import Path
 
 from .panel import DECKS
@@ -74,15 +75,19 @@ def _params(given, defaults, what):
     return {k: given.get(k, v) for k, v in defaults.items()}
 
 
+def _number(x):
+    return not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(x)
+
+
 def _positive(x, what, integer=False):
-    if isinstance(x, bool) or not isinstance(x, (int, float)) or not x > 0 or (integer and x != int(x)):
-        raise ConfigError(f"{what} must be a positive {'integer' if integer else 'number'}, not {x!r}")
+    if not _number(x) or not x > 0 or (integer and x != int(x)):
+        raise ConfigError(f"{what} must be a finite positive {'integer' if integer else 'number'}, not {x!r}")
     return int(x) if integer else float(x)
 
 
 def _nonnegative(x, what):
-    if isinstance(x, bool) or not isinstance(x, (int, float)) or not x >= 0:
-        raise ConfigError(f"{what} must be a number >= 0, not {x!r}")
+    if not _number(x) or not x >= 0:
+        raise ConfigError(f"{what} must be a finite number >= 0, not {x!r}")
     return float(x)
 
 
