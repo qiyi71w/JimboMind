@@ -237,7 +237,7 @@ def lookahead(d: Decision, cfg: dict):
         return None
     picked = [a for a in acts[1:] if a in VERB_ACTIONS]
     n_worlds = min(cfg["worlds"], int((d.left() - len(picked)) // (len(acts) * cfg["rollout_units"])))
-    if n_worlds < 1 or not d.affords(len(picked) + (2 + n_worlds) * budget.SIMULATOR_CALL_UNITS):
+    if n_worlds < cfg["min_worlds"] or not d.affords(len(picked) + (2 + n_worlds) * budget.SIMULATOR_CALL_UNITS):
         return None
     rows = {greedy: d.greedy}
     if picked:

@@ -23,6 +23,7 @@ def test_each_aid_and_allocation_switches_on_alone_and_a_config_that_names_anyth
     for bad in ({"budget": 16, "aids": []}, {"budget": 16, "aids": ["search"]}, {"budget": -1, "aids": ["lookahead"]},
                 {"budget": 16, "aids": ["lookahead"], "joker_order": {}},
                 {"budget": 16, "aids": ["lookahead"], "lookahead": {"world": 2}},
+                {"budget": 16, "aids": ["lookahead"], "lookahead": {"worlds": 2, "min_worlds": 3}},
                 {"budget": 16, "aids": ["lookahead"], "allocation": {"kind": "even"}},
                 {"budget": 16, "aids": ["lookahead"], "allocation": {"kind": "equal", "gap": 0.1}},
                 {"budget": 16, "aids": ["lookahead"],

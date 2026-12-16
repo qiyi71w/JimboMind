@@ -41,6 +41,7 @@ KINDS = ("blind_select", "hand", "boss_hand", "shop", "pack", "other")
 LOOKAHEAD = {
     "candidates": 3,         # the network's most likely legal actions compared, the greedy one first
     "worlds": 4,             # sampled worlds at most, the same for every candidate
+    "min_worlds": 1,         # fewest worlds worth a lookahead: a decision that cannot pay for them keeps greedy
     "rollout_actions": 40,   # network actions at most in a rollout after the candidate
     "rollout_units": 4,      # the units a rollout is planned to cost, to size the worlds to the allowance
     "margin": 0.0,           # how much better than the greedy action's value a candidate's must be
@@ -117,10 +118,12 @@ def normalize(cfg: dict) -> dict:
            "reorder_mask": cfg.get("reorder_mask", False)}
     if "lookahead" in aids:
         la = _params(cfg.get("lookahead"), LOOKAHEAD, "lookahead")
-        for k in ("candidates", "worlds", "rollout_actions"):
+        for k in ("candidates", "worlds", "min_worlds", "rollout_actions"):
             la[k] = _positive(la[k], f"lookahead.{k}", integer=True)
         if la["candidates"] < 2:
             raise ConfigError("lookahead.candidates must be at least 2")
+        if la["min_worlds"] > la["worlds"]:
+            raise ConfigError("lookahead.min_worlds must not exceed lookahead.worlds")
         la["rollout_units"] = _positive(la["rollout_units"], "lookahead.rollout_units")
         la["margin"] = _nonnegative(la["margin"], "lookahead.margin")
         out["lookahead"] = la

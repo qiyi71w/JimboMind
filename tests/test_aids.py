@@ -75,6 +75,19 @@ def test_lookahead_charges_its_work_to_the_game_and_keeps_the_greedy_action_once
     assert np.array_equal(again, first) and u["units"] == u2["units"] == spent[0]
 
 
+def test_a_lookahead_whose_allowance_pays_for_fewer_than_its_fewest_worlds_spends_nothing(points):
+    # 10 units: three candidates' lines of 2 planned units pay for one world, not the two asked for at least.
+    cfg = {"budget": 10, "aids": ["lookahead"], "allocation": {"kind": "equal", "expected_decisions": 1}}
+    point = next(p for p in points["points"] if p["category"] == "shop")
+    for fewest, works in ((1, True), (2, False)):
+        policy = FakeAided({**cfg, "lookahead": {"worlds": 2, "min_worlds": fewest, "rollout_units": 2}})
+        policy.begin(0, 7)
+        row, u, greedy = _decide(policy, point, 7, budget.Meter(10))
+        assert (u["units"] > 0) == works
+        if not works:
+            assert np.array_equal(row, greedy) and u["simulator_calls"] == 0
+
+
 def _hand_game(points, joker_codes):
     """A real game at a hand decision with the jokers `joker_codes` injected, and two hand cards of one rank."""
     for point in (p for p in points["points"] if p["category"] == "hand"):
