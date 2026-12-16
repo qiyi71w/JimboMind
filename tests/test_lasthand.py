@@ -94,3 +94,41 @@ def test_plays_are_scored_in_the_order_the_wrapper_plays_the_picked_cards():
         scores[picks] = env.step(0, list(picks), rows)["hand_score"]
         assert scores[picks] == lasthand._chips_after(game, lasthand.steps(picks, 8)) - game.chips
     assert scores[(6, 1, 2, 4, 0)] > scores[(0, 1, 2, 4, 6)]
+
+
+def lost_record(reorder_mask):
+    """The record of a real Gold-stake game played by a fixed policy until it is lost: the first legal action, a play
+    whenever one is legal, each with the fewest cards its pick spec allows (the first ones it lets be picked)."""
+    from jimbomind import records
+    from jimbomind.search import VERB_ACTIONS
+    from jimbomind.simenv import EvalSettings, SimEnv
+
+    settings, rows = EvalSettings(reorder_mask=reorder_mask), lasthand._rows()
+    env = SimEnv(settings)
+    ante, actions = env.reset("b_red", "LASTHAND", rows), []
+    while True:
+        legal = [int(a) for a in rows[2].nonzero()[0]]
+        a = lasthand.PLAY if lasthand.PLAY in legal else legal[0]
+        picks = []
+        if a in VERB_ACTIONS:
+            lo, _, eligible = (int(x) for x in rows[3][VERB_ACTIONS.index(a)])
+            picks = [i for i in range(32) if eligible >> i & 1][:lo]
+        info = env.step(a, picks, rows)
+        actions.append([a, *picks])
+        ante = int(info["ante"])
+        if info["terminated"]:
+            break
+    assert not info["won"]
+    return {"opening": {"id": "b_red/LASTHAND", "deck": "b_red", "seed": "LASTHAND"}, "won": False,
+            "final_ante": ante, "ending": records.LOST, "softlock": bool(info["softlock"]), "n_actions": len(actions),
+            "actions": actions, "eval_settings": settings.eval_settings(), "action_layer": settings.action_layer()}
+
+
+@pytest.mark.parametrize("reorder_mask", [False, True])
+def test_a_lost_game_is_diagnosed_from_its_record_alone(reorder_mask):
+    rec = lost_record(reorder_mask)
+    res = lasthand.diagnose_record(rec, worlds=4)
+    assert res["outcome"] in (lasthand.MISS, lasthand.LUCK_ONLY, lasthand.NO_PASS), res
+    assert res["played"] == rec["actions"][-1][1:] and res["other_plays"] > 0
+    # A record whose actions do not reach its recorded ending is set apart, not diagnosed.
+    assert lasthand.diagnose_record({**rec, "final_ante": rec["final_ante"] + 1})["outcome"] == lasthand.UNREPLAYABLE
