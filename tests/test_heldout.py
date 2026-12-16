@@ -45,6 +45,14 @@ def fixtures_run(path, report=None, client=None):
     return path
 
 
+def manual_record(run, **change):
+    """The manual playthrough record of fixtures run `run`: its four saves, on its game files, under judge-v1.
+    `change` replaces fields."""
+    rep = json.loads((run / "fixtures-report.json").read_text())
+    return {"format": "manual-fixtures-v1", "saves": {f["file"]: f["sha256"] for f in rep["fixtures"]},
+            "vanilla": rep["tool"]["vanilla"], "judge": "judge-v1", **change}
+
+
 def identity(name, units=0):
     return {"kind": name, "weights_sha256": hashlib.sha256(name.encode()).hexdigest(),
             "inference": {"aids": [name]}, "budget": units, "conversion_factor": budget.CONVERSION}
@@ -140,7 +148,7 @@ class Env:
         self.runs += 1
         inputs["fixtures_run"] = fixtures_run(self.tmp / f"fixtures-{self.runs}")
         inputs["parity_identity"] = self.write("parity-version.txt", json.dumps(TOOL) + "\nthe vanilla game loads\n")
-        inputs["manual_confirmation"] = self.write("manual.md", "four fixtures played by hand\n")
+        inputs["manual_confirmation"] = self.write("manual.json", manual_record(inputs["fixtures_run"]))
         return {**inputs, **override}
 
     def ready(self, n):
@@ -321,6 +329,8 @@ def _roundtrip(env, n, without=(), **change):
         {"tool": {"exe_sha256": "f" * 64}, "vanilla": {"lua51_sha256": "l" * 64, "scripts_sha256": "s" * 64}}))}),
     ("endgame_fixtures", lambda env, n: {"fixtures_run": fixtures_run(env.tmp / "f-bad", report={"passed": False})}),
     ("endgame_fixtures", lambda env, n: {"manual_confirmation": None}),
+    ("endgame_fixtures", lambda env, n: {"manual_confirmation": env.write("manual.md",
+                                                                          "four fixtures played by hand\n")}),
 ])
 def test_phase_one_fails_on_any_unmet_item_and_the_batch_cannot_be_consumed(env, item, override):
     n = env.new()
@@ -547,6 +557,53 @@ def test_fixture_evidence_must_match_the_judge_and_the_mod_pins(env, monkeypatch
         assert failed(fixtures_run=fixtures_run(env.tmp / f"cr-{k}", client=change)) == ["endgame_fixtures"], change
     monkeypatch.setattr(judge, "JUDGE_VERSION", "judge-v2")
     assert failed() == ["endgame_fixtures"]
+
+
+def test_the_manual_playthrough_must_confirm_this_runs_saves_game_files_and_judge(env):
+    n = env.new()
+    env.publish(n)
+    run = fixtures_run(env.tmp / "run")
+    saves = manual_record(run)["saves"]
+
+    def item(name, record):
+        record = env.write(name, record)
+        doc = heldout.preflight_phase1(env.store, n, **env.phase1_inputs(n, fixtures_run=run,
+                                                                         manual_confirmation=record))
+        return next(i for i in doc["items"] if i["item"] == "endgame_fixtures")
+
+    ok = item("m-ok.json", manual_record(run, evidence="the playthrough's screenshots"))
+    assert ok["passed"] and ok["evidence"][-1]["path"].endswith("m-ok.json")
+    for k, other in enumerate([{**saves, "win.jkr": "0" * 64},
+                               {f: s for f, s in saves.items() if f != "win.jkr"},
+                               {**saves, "win.jkr": saves["lose.jkr"]}]):
+        got = item(f"m-save-{k}.json", manual_record(run, saves=other))
+        assert not got["passed"] and "play this run's four saves by hand" in got["detail"], other
+    for k, change in enumerate([{"judge": "judge-v0"},
+                                {"vanilla": {**TOOL["vanilla"], "scripts_sha256": "t" * 64}}]):
+        got = item(f"m-{k}.json", manual_record(run, **change))
+        assert not got["passed"] and "rerun the fixtures and the manual playthrough" in got["detail"], change
+    for k, text in enumerate(["four fixtures played by hand\n",
+                              json.dumps(manual_record(run, format="manual-fixtures-v0")), "[]"]):
+        got = item(f"m-text-{k}.txt", text)
+        assert not got["passed"] and "is not a" in got["detail"] and "manual-fixtures-v1 record" in got["detail"]
+
+
+def test_a_fixtures_rerun_on_another_parity_tool_keeps_the_manual_playthrough_of_the_same_saves(env):
+    n = env.new()
+    env.publish(n)
+    record = manual_record(fixtures_run(env.tmp / "played"))
+    new_tool = {**TOOL, "tool": {"exe_sha256": "f" * 64}}
+
+    def item(run, tool):
+        doc = heldout.preflight_phase1(env.store, n, **env.phase1_inputs(
+            n, fixtures_run=run, parity_identity=env.write("p-new.txt", json.dumps(tool)),
+            manual_confirmation=env.write("m.json", record)))
+        return next(i for i in doc["items"] if i["item"] == "endgame_fixtures")
+
+    stale = item(fixtures_run(env.tmp / "old-tool"), new_tool)
+    assert not stale["passed"] and stale["detail"].endswith(
+        "rerun the fixtures; the manual playthrough still holds if the rerun yields the same four saves")
+    assert item(fixtures_run(env.tmp / "rerun", report={"tool": new_tool}), new_tool)["passed"]
 
 
 def test_fixture_evidence_must_be_one_run_replayed_on_the_client_after_it(env):
