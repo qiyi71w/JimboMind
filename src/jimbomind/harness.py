@@ -378,13 +378,31 @@ def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env
             finish(s, records.ENV_FAULT, final_ante=g.judge.ante if g.judge else 0,
                    fault={"class": "env", "kind": "simulator_error", "message": msg}, extra=extra)
 
+    def charge(s, used):
+        """Counts a reply of the agent's to slot s's game: the decision, its use and its time outside the
+        primitives."""
+        g = slots[s]
+        g.decisions += 1
+        g.usage += used
+        g.over_limit += bool(used[_OUTSIDE] > budget.OUTSIDE_LIMIT_SECONDS)
+        g.max_outside = max(g.max_outside, float(used[_OUTSIDE]))
+
     def ask(live):
-        """The agent's (actions, usage) for the games of `live`: one message for all, or one per decision."""
+        """The agent's (actions, usage) for the games of `live`: one message for all, or one per decision. When one
+        of the per-decision calls fails, the replies already received count (`charge`) before the failure is raised;
+        their actions are not taken."""
         if not per_decision:
             return agent.act(np.asarray(live), obs[live], sel[live], mask[live], specs[live], hctx[live],
                              [seen[s] for s in live])
-        parts = [agent.act(np.asarray([s]), obs[[s]], sel[[s]], mask[[s]], specs[[s]], hctx[[s]], [seen[s]])
-                 for s in live]
+        parts = []
+        try:
+            for s in live:
+                parts.append(agent.act(np.asarray([s]), obs[[s]], sel[[s]], mask[[s]], specs[[s]], hctx[[s]],
+                                       [seen[s]]))
+        except AgentFailure:
+            for s, (_, used) in zip(live, parts):
+                charge(s, used[0])
+            raise
         return np.concatenate([p[0] for p in parts]), np.concatenate([p[1] for p in parts])
 
     try:
@@ -426,10 +444,7 @@ def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env
             moves = []
             for s, row, used in zip(live, reply, usage):
                 g = slots[s]
-                g.decisions += 1
-                g.usage += used
-                g.over_limit += bool(used[_OUTSIDE] > budget.OUTSIDE_LIMIT_SECONDS)
-                g.max_outside = max(g.max_outside, float(used[_OUTSIDE]))
+                charge(s, used)
                 a = int(row[0])
                 picks = []
                 for p in row[1:]:

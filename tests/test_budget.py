@@ -27,10 +27,10 @@ def test_each_primitive_charges_its_units_and_refuses_what_the_game_cannot_pay()
     assert u["units"] == pytest.approx(spent) and u["other_network_units"] == 0.25
 
 
-def play(run_dir, scenarios, agent, batch=1):
+def play(run_dir, scenarios, agent, batch=1, per_decision=False):
     p = make_panel(list(scenarios))
     harness.evaluate(run_dir, p, p.openings, agent_cmd(*agent), EvalSettings(), VERSION, batch=batch,
-                     env_factory=fake_env_factory(scenarios), log=lambda m: None)
+                     env_factory=fake_env_factory(scenarios), log=lambda m: None, per_decision=per_decision)
     return {r["opening"]["seed"]: r for r in records.read(run_dir).by_id.values()}
 
 
@@ -77,6 +77,22 @@ def test_a_reply_claiming_more_than_the_budget_is_an_agent_fault(run_dir):
     # Over the budget at its first decision: the decision counts, as its forward does, though no action was taken.
     c = rec["compute"]
     assert rec["n_actions"] == 0 and c["decisions"] == c["first_forwards"] == c["all_attempts"]["decisions"] == 1
+
+
+def test_per_decision_replies_received_before_a_failed_call_still_count(run_dir):
+    # Two games in progress, one message per decision: the first game's reply arrives (1 unit, 30 ms outside the
+    # primitives), then the agent exits on the second game's. Both games end as agent faults; the received reply
+    # counts in its game's record, the failed call in none.
+    r = play(run_dir, {"AAAAAAAA": {"end": "loss", "length": 4}, "BBBBBBBB": {"end": "loss", "length": 4}},
+             ("spend-then-exit", "30"), batch=2, per_decision=True)
+    assert len(r) == 2 and {rec["fault"]["kind"] for rec in r.values()} == {"agent_failure"}
+    assert all(rec["n_actions"] == 0 for rec in r.values())
+    (got,) = [rec["compute"] for rec in r.values() if rec["compute"]["decisions"]]
+    (lost,) = [rec["compute"] for rec in r.values() if not rec["compute"]["decisions"]]
+    assert got["decisions"] == got["first_forwards"] == got["all_attempts"]["decisions"] == 1
+    assert got["budgeted"]["units"] == got["budgeted"]["network_samples"] == 1
+    assert got["decisions_over_outside_limit"] == 1 and got["max_outside_seconds"] >= 0.03
+    assert lost["first_forwards"] == lost["decisions_over_outside_limit"] == 0 and lost["budgeted"]["units"] == 0
 
 
 def test_decisions_and_their_timing_count_over_the_attempts_environment_faults_replay(run_dir):
