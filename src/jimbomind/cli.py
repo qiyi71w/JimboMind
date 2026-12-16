@@ -518,7 +518,8 @@ def main(argv=None):
     p.add_argument("--fixtures-run", help="phase 1: the endgame fixtures run directory, replayed on the modded client "
                                           "(fixtures-report.json, client-report.json and the games)")
     p.add_argument("--parity-identity", help="phase 1: `jimbomind-parity version` output of the tool in use")
-    p.add_argument("--manual-confirmation", help="phase 1: record of the manual fixture playthrough")
+    p.add_argument("--manual-confirmation", help="phase 1: the manual fixture playthrough record (manual-fixtures-v1 "
+                                                 "JSON: the SHA-256 of the four saves played, game files, judge)")
     p.add_argument("--gate", help="phase 2: result of the paired vanilla gate")
     p.add_argument("--venue", choices=VENUES, help="phase 2: where the main score is measured")
     p.add_argument("--admission-run", help="phase 2, simulator venue: admission parity run of the simulator version")

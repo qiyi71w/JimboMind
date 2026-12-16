@@ -75,10 +75,13 @@ INVARIANCE_POINTS = 20 * len(panel.DECKS)
 INVARIANCE_PERTURBATIONS = 4
 # The endgame-fixture evidence holds while the parity tool build and the game files are the ones it was run with (the
 # fixtures report's tool identity), the judge is the one it checked and the modded client, which replayed every
-# fixture of that same run afterwards, ran the pinned mods. A new judge version means rerunning the fixtures and the
-# manual playthrough, then naming that judge here.
+# fixture of that same run afterwards, ran the pinned mods. The developer's manual playthrough holds for the four saves
+# its record names, played on the game files and under the judge it names: a fixtures rerun on another parity tool
+# build that yields the same four saves keeps it, other saves mean playing those by hand. A new judge version means
+# rerunning the fixtures and the manual playthrough, then naming that judge here.
 FIXTURES_VERSION = "endgame-fixtures-v1"
 FIXTURES_JUDGE = "judge-v1"
+MANUAL_FORMAT = "manual-fixtures-v1"
 # The pinned modded client (Lovely 0.9.0, Steamodded 1.0.0~BETA-1503a, BalatroBot 1.5.2) as its client identity
 # records it: versions and the SHA-256 of each installed mod tree.
 MOD_PINS = {
@@ -536,6 +539,26 @@ def _check_same_run(run, rep, cr):
               f"trail: {again}")
 
 
+def _check_manual(path, rep):
+    """The manual playthrough record confirms the saves of this fixtures run, on its game files, under the judge in
+    use."""
+    try:
+        doc = _read_json(path)
+    except (OSError, ValueError) as e:
+        raise _Unmet(f"the manual playthrough record {path} is not a readable {MANUAL_FORMAT} record: "
+                     f"{type(e).__name__}") from e
+    _need(isinstance(doc, dict) and doc.get("format") == MANUAL_FORMAT,
+          f"the manual playthrough record {path} is not a {MANUAL_FORMAT} record")
+    _need(sorted(doc["saves"].values()) == sorted(f["sha256"] for f in rep["fixtures"]),
+          "the manual playthrough confirms other saves than this fixtures run played: play this run's four saves by "
+          "hand and record them")
+    _need(doc["vanilla"] == rep["tool"]["vanilla"],
+          "the manual playthrough was on other game files: rerun the fixtures and the manual playthrough")
+    _need(doc["judge"] == judge.JUDGE_VERSION,
+          f"the manual playthrough checked {doc['judge']}, the judge is now {judge.JUDGE_VERSION}: rerun the fixtures "
+          "and the manual playthrough")
+
+
 def _check_fixtures(fixtures_run, parity_identity, manual_confirmation):
     _need(fixtures_run and parity_identity and manual_confirmation,
           "needs the fixtures run directory, the identity of the parity tool in use and the manual playthrough record")
@@ -547,7 +570,8 @@ def _check_fixtures(fixtures_run, parity_identity, manual_confirmation):
     built = rep["tool"]
     _need(built["tool"]["exe_sha256"] == now["tool"]["exe_sha256"],
           f"the fixtures were run by parity tool {built['tool']['exe_sha256'][:12]}, the tool in use is "
-          f"{now['tool']['exe_sha256'][:12]}: rerun the fixtures and the manual playthrough")
+          f"{now['tool']['exe_sha256'][:12]}: rerun the fixtures; the manual playthrough still holds if the rerun "
+          "yields the same four saves")
     _need(built.get("vanilla") is not None and built["vanilla"] == now.get("vanilla"),
           "the fixtures were run on other game files: rerun the fixtures and the manual playthrough")
     _need(judge.JUDGE_VERSION == FIXTURES_JUDGE,
@@ -560,11 +584,12 @@ def _check_fixtures(fixtures_run, parity_identity, manual_confirmation):
           "the client report is not a complete replay of the 4 fixtures with agreeing judges")
     _check_same_run(run, rep, cr)
     mods = _client_mods(cr["client"])
-    _need(mods == MOD_PINS, f"the fixtures' client ran {mods}, the pins are {MOD_PINS}: rerun the fixtures and the "
-                            "manual playthrough")
-    _need(Path(manual_confirmation).is_file(), f"no manual playthrough record at {manual_confirmation}")
+    _need(mods == MOD_PINS, f"the fixtures' client ran {mods}, the pins are {MOD_PINS}: rerun the fixtures (the "
+                            "replay on the modded client); the manual playthrough is unaffected")
+    _check_manual(manual_confirmation, rep)
     return (f"{FIXTURES_VERSION} passed on parity tool {built['tool']['exe_sha256'][:12]}, the same game files, "
-            f"{FIXTURES_JUDGE}, and replayed afterwards on the client with the pinned mods",
+            f"{FIXTURES_JUDGE}, and replayed afterwards on the client with the pinned mods; the manual playthrough "
+            "confirms the same four saves",
             [evidence(run / "fixtures-report.json"), evidence(run / "client-report.json"), evidence(parity_identity),
              evidence(manual_confirmation)])
 
