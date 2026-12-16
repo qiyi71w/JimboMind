@@ -135,7 +135,7 @@ python3 -m jimbomind.colab status|stop|resume|ledger --config <控制端配置>
            "eval": {"every": 1000, "at_end": true}}}
 ```
 
-评测任务把 `train` 换成 `"eval": {"checkpoint": "<归档内路径>", "per_deck": null, "batch": 256}`。
+评测任务把 `train` 换成 `"eval": {"checkpoint": "<归档内路径>", "per_deck": null, "batch": 256}`，可选项：`workers`（`eval --workers`，工作进程数）、`reorder_mask`（打开屏蔽无效重排）、`salt`（十六进制评测盐）、`inference`（推理配置的 JSON 对象，见[推理辅助](inference.md)，提交时核对，控制端把它写到运行时上再以 `--inference` 传给评测）。
 
 从另一次运行的检查点分叉续训，例如第 8,000 次起固定学习率续 1,000 次并测均化版：
 

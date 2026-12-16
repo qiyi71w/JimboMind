@@ -58,7 +58,7 @@ def cmd_eval(a):
                             reorder_mask=a.reorder_mask)
     harness.evaluate(a.out, p, openings, _agent_command(a, settings), settings,
                      versions.simulator_version(a.sim_wheel), per_deck=a.per_deck, salt=a.salt, batch=a.batch,
-                     per_decision=a.per_decision)
+                     per_decision=a.per_decision, workers=a.workers)
     rep = report.build_report(a.out)
     (Path(a.out) / "report.json").write_text(json.dumps(rep, indent=1) + "\n")
     print(report.render(rep))
@@ -374,7 +374,9 @@ def main(argv=None):
     e.add_argument("--openings", help="a JSON list of the panel's opening ids to play instead")
     e.add_argument("--per-decision", action="store_true",
                    help="one decision per message to the agent (for pairing with a vanilla run)")
-    e.add_argument("--batch", type=_positive, default=256, help="games played at once")
+    e.add_argument("--batch", type=_positive, default=256, help="games played at once (by each worker)")
+    e.add_argument("--workers", type=_positive, default=1,
+                   help="worker processes, each with its own agent process, sharing out the games")
     e.add_argument("--device", default="auto")
     e.add_argument("--autocast", default="auto", choices=["auto", "bf16", "none"])
     e.add_argument("--salt", help="evaluation salt (hex); default: a random one, kept in run.json")

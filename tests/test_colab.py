@@ -489,6 +489,36 @@ def test_a_source_must_name_another_run_and_an_update(tmp_path):
             ctl.submit(train_task(source=bad))
 
 
+def test_an_evaluation_task_runs_the_aided_agent_masked_salted_in_workers_and_refuses_a_bad_configuration(tmp_path):
+    packages = {"bundle.tar.gz": {}, "sim.whl": {}, "n1.pt": {}}
+    ev = {"checkpoint": "n1.pt", "reorder_mask": True, "salt": "ab" * 16, "workers": 12,
+          "inference": {"budget": 1056, "aids": ["lookahead"]}}
+    task = {"name": "a", "kind": "eval", "run": "a", "gpu": "G4", "bundle": "bundle.tar.gz", "wheel": "sim.whl",
+            "cap_pool": "segment-1", "eval": ev}
+    C.check_task(task, packages)
+    for bad, what in (({"aids": ["search"]}, "inference"), ({"budget": float("nan")}, "inference"), ("x", "inference")):
+        with pytest.raises(C.ControlError, match=what):
+            C.check_task({**task, "eval": {**ev, "inference": bad}}, packages)
+    with pytest.raises(C.ControlError, match="salt"):
+        C.check_task({**task, "eval": {**ev, "salt": "not hex"}}, packages)
+    with pytest.raises(C.ControlError, match="workers"):
+        C.check_task({**task, "eval": {**ev, "workers": 0}}, packages)
+
+    ctl, colab, _ = make(tmp_path)
+    colab.new("s", "G4")
+    ctl.conn = FakeConnection(colab, "s")
+    root = Path(ctl.conn.root)
+    (root / "task").mkdir()
+    cmd = C.Controller.command(ctl, task, f"{C.ROOT}/env/x")
+    opt = lambda k: cmd[cmd.index(k) + 1]   # noqa: E731
+    assert opt("--workers") == "12" and opt("--salt") == "ab" * 16 and "--reorder-mask" in cmd
+    assert opt("--checkpoint") == f"{C.ROOT}/pkgs/n1.pt"
+    assert json.loads((root / "task" / "a-inference.json").read_text()) == ev["inference"]
+    assert opt("--inference") == f"{C.ROOT}/task/a-inference.json"
+    plain = C.Controller.command(ctl, {**task, "eval": {"checkpoint": "n1.pt"}}, f"{C.ROOT}/env/x")
+    assert not {"--workers", "--salt", "--reorder-mask", "--inference"} & set(plain)
+
+
 def test_a_source_checkpoint_not_on_the_server_halts_before_a_runtime_is_grabbed(tmp_path):
     ctl, colab, _ = make(tmp_path)
     ctl.submit(train_task(source={"run": "older", "update": 8}))

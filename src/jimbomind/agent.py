@@ -14,7 +14,9 @@ aids (`jimbomind.search`) within the configuration's per-game budget. At each ga
 `skeleton.History` and seeds the game's random numbers from the BEGIN's agent seed, both anew. Each decision takes
 the pure model's forward first; then, in the decision's block of the counting primitives, the agent records the
 visible state in the History, the allocation gives the decision its allowance, and the aids spend it through the
-primitives; a decision whose game has no budget left, or whose aid a primitive refuses, keeps the greedy action.
+primitives; a decision whose game has no budget left, or whose aid a primitive refuses, keeps the greedy action. The
+aids of all the decisions in a request advance together, their forwards batched into one per round
+(`search.serve`).
 """
 import argparse
 import hashlib
@@ -106,8 +108,8 @@ class GreedyPolicy:
 
     def forward(self, obs, sel, mask, specs, hctx, actions=None):
         """A forward of the shared network over decisions' rows, as AnteZero's greedy `Policy.act`: (action rows int32
-        [n, 1 + MAX_PICKS]: the most likely legal action, or `actions[k]`, with its most likely cards pick by pick;
-        log-probabilities float32 [n, actions] of the legal actions; values float32 [n])."""
+        [n, 1 + MAX_PICKS]: the most likely legal action, or `actions[k]` where it is not -1, with its most likely
+        cards pick by pick; log-probabilities float32 [n, actions] of the legal actions; values float32 [n])."""
         torch, dev, model = self.torch, self.dev, self.model
         with torch.inference_mode():
             x = torch.cat([torch.from_numpy(obs), torch.from_numpy(sel)], 1).to(dev)
@@ -117,8 +119,10 @@ class GreedyPolicy:
             with torch.autocast("cuda", torch.bfloat16, enabled=self.amp):
                 out = model(x, extra=True)
                 lp_a, _ = model.action_dist(out[0], out[3], m)
-            a = lp_a.argmax(1) if actions is None else torch.as_tensor(np.asarray(actions), dtype=torch.long,
-                                                                      device=dev)
+            a = lp_a.argmax(1)
+            if actions is not None:
+                given = torch.as_tensor(np.asarray(actions), dtype=torch.long, device=dev)
+                a = torch.where(given >= 0, given, a)
             vi = model.sel_vmap[a]
             lo_, hi_, el_ = spec_t.gather(1, vi.clamp(min=0)[:, None, None].expand(-1, 1, 3)).squeeze(1).unbind(1)
             hi_ = torch.where(vi >= 0, hi_, torch.full_like(hi_, -1))
@@ -175,22 +179,28 @@ class AidedPolicy(GreedyPolicy):
                                         decision=g.decisions, state=state, gap=_gap(logp[i], mask[i]))
             if allow <= 0:
                 return None
-            d = search.Decision(s, state, (obs[i], sel[i], mask[i], specs[i], hctx[i]), greedy[i], logp[i], g, prims,
-                                self.forward, self.env, allow)
-            try:
-                row = search.joker_order(d, cfg["joker_order"]) if "joker_order" in cfg["aids"] else None
-                if row is None and "lookahead" in cfg["aids"]:
-                    row = search.lookahead(d, cfg["lookahead"])
-            except skeleton.DecodeError:
-                return None
-            return row
+            return self._aids(search.Decision(s, state, (obs[i], sel[i], mask[i], specs[i], hctx[i]), greedy[i],
+                                              logp[i], g, prims, self.env, allow))
 
-        out = budget.with_fallback(greedy, slots, prims, aid)
+        # The aids of all the request's decisions advance together; their forwards run batched (`search.serve`).
+        out = budget.with_fallback(greedy, slots, prims, aid, run=search.serve(prims, self.forward))
         for i, s in enumerate(slots):
             with prims.decision(s):
                 self.games[s].history.acted(int(out[i, 0]))
                 self.games[s].decisions += 1
         return out
+
+    def _aids(self, d):
+        """The decision's aids in turn, a generator of their forwards: the row of the first aid that changes the
+        decision, or None."""
+        cfg = self.cfg
+        try:
+            row = (yield from search.joker_order(d, cfg["joker_order"])) if "joker_order" in cfg["aids"] else None
+            if row is None and "lookahead" in cfg["aids"]:
+                row = yield from search.lookahead(d, cfg["lookahead"])
+        except skeleton.DecodeError:
+            return None
+        return row
 
 
 def main(argv=None):

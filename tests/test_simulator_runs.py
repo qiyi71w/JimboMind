@@ -54,6 +54,24 @@ def test_agent_process_gets_only_visible_states_observations_and_legal_actions(t
     assert len(records.read(tmp_path / "run").by_id) == 4
 
 
+def test_workers_share_out_the_games_and_each_plays_as_it_would_alone(tmp_path):
+    p = load_panel()
+    openings = p.subset(1)
+    salt = "31" * 16
+    harness.evaluate(tmp_path / "one", p, openings, agent_cmd("random-legal"), EvalSettings(), VERSION, batch=4,
+                     salt=salt, log=lambda m: None)
+    n = harness.evaluate(tmp_path / "three", p, openings, agent_cmd("random-legal"), EvalSettings(), VERSION,
+                         batch=2, salt=salt, log=lambda m: None, workers=3)
+    one, three = records.read(tmp_path / "one"), records.read(tmp_path / "three")
+    assert n == len(openings) and three.duplicates == three.malformed == 0
+    assert set(three.by_id) == {o.id for o in openings}
+    for oid, rec in one.by_id.items():
+        assert three.by_id[oid]["actions"] == rec["actions"] and three.by_id[oid]["won"] == rec["won"]
+    # A rerun finds every opening recorded: nothing more is played.
+    assert harness.evaluate(tmp_path / "three", p, openings, agent_cmd("random-legal"), EvalSettings(), VERSION,
+                            salt=salt, log=lambda m: None, workers=3) == 0
+
+
 def test_naturally_ended_games_replay_from_their_records(tmp_path):
     p = load_panel()
     run = tmp_path / "run"

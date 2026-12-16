@@ -154,6 +154,8 @@
 
 `run.json` 记下这次评测的绑定字段、开局集合哈希（含各牌组局数）、评测盐和智能体标识。对同一目录再次执行同一条命令即为续跑：只补跑没有记录的开局；如果绑定字段或评测盐不同，命令在启动智能体之前拒绝运行，不追加记录；智能体标识不同同样拒绝。逐决策调用（`--per-decision`）和原版运行的注入设置也是绑定字段：续跑时加上或去掉它们同样拒绝。开局已全部记录时，命令仍会启动智能体核对标识，标识不同同样拒绝。中断留下的半行在续跑前截掉。读取时按开局 ID 去重，同一开局只保留第一条记录。
 
+`eval --workers N` 把未完成的开局按开局顺序轮流分给 N 个工作进程，每个工作进程有自己的智能体进程（启动时同样核对标识），每次同时打 `--batch` 局，记录都追加到同一个 `records.jsonl`（加文件锁）。每局的智能体种子只由评测盐和开局序号决定，与它落在哪个工作进程无关；工作进程数不是绑定字段，续跑时可以换。某个工作进程出错时，其余的照常打完，命令再报错退出，重跑即续跑。收到 SIGTERM 时所有工作进程一起停下。
+
 模拟器版本由 `--sim-wheel` 给出的 wheel 确定：框架先逐文件核对已安装的 `antezero_sim` 与这个 wheel 一致，再把它的 SHA-256 写进记录。
 
 ## 重放
@@ -216,7 +218,7 @@
 ## 命令
 
 ```bash
-jimbomind eval --checkpoint CKPT --sim-wheel WHEEL --out RUN [--per-deck N | --openings IDS.json] [--batch 256] \
+jimbomind eval --checkpoint CKPT --sim-wheel WHEEL --out RUN [--per-deck N | --openings IDS.json] [--batch 256] [--workers 1] \
   [--device auto|cpu|cuda] [--autocast auto|bf16|none] [--salt HEX] [--action-limit 3000] \
   [--disable-softlocks] [--reorder-mask] [--per-decision] [--inference CONFIG]
 jimbomind vanilla --checkpoint CKPT --bridge EXE --lua51 DLL --scripts DIR --out RUN [--per-deck N | --openings IDS.json] \

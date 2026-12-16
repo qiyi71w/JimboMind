@@ -27,6 +27,31 @@ def test_each_primitive_charges_its_units_and_refuses_what_the_game_cannot_pay()
     assert u["units"] == pytest.approx(spent) and u["other_network_units"] == 0.25
 
 
+def test_aids_served_together_keep_the_greedy_row_of_a_game_that_cannot_pay_and_serve_the_others():
+    # Two rounds of one sample per decision; slot 2 has 1 unit, enough for its first round only. Its decision keeps the
+    # greedy row, the round is served again for the others, and each game is charged its own samples.
+    meters = {1: budget.Meter(5), 2: budget.Meter(1), 3: budget.Meter(5)}
+    prims = budget.Primitives([1, 2, 3], meters)
+    prims.forward([1, 2, 3], lambda: None)                           # each decision's free first forward
+    served = []
+
+    def run(requests):
+        served.append(sorted(requests))
+        return prims.forward(requests, lambda: [10 * s for s in requests])
+
+    def aid(i, s):
+        got = yield s
+        got += yield s
+        return [got]
+
+    out = budget.with_fallback([[0], [0], [0]], [1, 2, 3], prims, aid, run=run)
+    assert out.tolist() == [[20], [0], [60]]
+    assert served == [[1, 2, 3], [1, 2, 3], [1, 3]]
+    u = prims.usage(0.0)
+    assert u[:, budget.USAGE.index("network_samples")].tolist() == [2, 1, 2]
+    assert u[:, budget.USAGE.index("refused")].tolist() == [0, 1, 0]
+
+
 def play(run_dir, scenarios, agent, batch=1, per_decision=False):
     p = make_panel(list(scenarios))
     harness.evaluate(run_dir, p, p.openings, agent_cmd(*agent), EvalSettings(), VERSION, batch=batch,

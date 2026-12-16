@@ -17,6 +17,7 @@ harness reports the decision.
 `jimbomind.protocol.serve` gives a policy a `Primitives` for each request: the meters of the request's games, and the
 calls that charge them.
 """
+import inspect
 import time
 from contextlib import contextmanager
 
@@ -165,11 +166,32 @@ class Primitives:
         return u
 
 
-def with_fallback(greedy, slots, prims, aid):
+def with_fallback(greedy, slots, prims, aid, run=None):
     """The actions of a policy with inference aids: `greedy[i]` is the pure model's action row for `slots[i]`, and
     `aid(i, slot)` returns another row or None, spending its game's budget through `prims`. A decision whose game has
-    no budget left, or whose aid is refused a primitive, keeps the greedy row. Each aid runs in its `decision` block."""
+    no budget left, or whose aid is refused a primitive, keeps the greedy row. Each aid runs in its `decision` block.
+
+    With `run`, an aid may instead return a generator that yields requests for primitive work and returns the row (or
+    None). The aids of all the decisions advance together: each round, `run(requests)` serves every pending request at
+    once (for example one forward of the shared network over all their samples, each charged to its game) and returns
+    their results in order, which go back into the generators, each step of a generator in its decision's block. A
+    round that some games cannot pay for is refused before anything runs (`BudgetExhausted`): those decisions keep
+    their greedy rows, and the others' requests are served again."""
     out = np.array(greedy, copy=True)
+    waiting = []   # (row index, slot, generator, its pending request)
+
+    def advance(i, s, gen, value):
+        try:
+            with prims.decision(s):
+                request = gen.send(value)
+        except StopIteration as done:
+            if done.value is not None:
+                out[i] = done.value
+        except BudgetExhausted:
+            pass
+        else:
+            waiting.append((i, s, gen, request))
+
     for i, s in enumerate(slots):
         if prims.remaining(s) <= _EPS:
             continue
@@ -178,6 +200,24 @@ def with_fallback(greedy, slots, prims, aid):
                 row = aid(i, s)
         except BudgetExhausted:
             continue
-        if row is not None:
+        if inspect.isgenerator(row):
+            if run is None:
+                raise TypeError("an aid that yields requests needs `run` to serve them")
+            advance(i, s, row, None)
+        elif row is not None:
             out[i] = row
+    while waiting:
+        batch = waiting[:]
+        waiting.clear()
+        try:
+            results = run([request for *_, request in batch])
+        except BudgetExhausted as e:
+            for x in batch:
+                if x[1] in e.slots:
+                    x[2].close()
+                else:
+                    waiting.append(x)
+            continue
+        for (i, s, gen, _), result in zip(batch, results):
+            advance(i, s, gen, result)
     return out

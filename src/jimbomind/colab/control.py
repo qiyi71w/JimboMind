@@ -23,7 +23,7 @@ import threading
 import time
 from pathlib import Path
 
-from .. import records
+from .. import inference, records
 from .. import runfiles as rf
 from . import ledger as L
 from .tools import AuthError, Colab, Connection, ControlError, Drive, RemoteError
@@ -222,6 +222,16 @@ def check_task(task: dict, packages: dict) -> dict:
         e = task.get("eval") or {}
         if e.get("checkpoint") not in packages:
             bad("eval needs a checkpoint from the archive")
+        if "inference" in e:
+            try:
+                inference.normalize({**e["inference"], "reorder_mask": bool(e.get("reorder_mask"))})
+            except (inference.ConfigError, TypeError) as err:
+                bad(f"eval inference: {err}")
+        if "salt" in e and not (isinstance(e["salt"], str) and re.fullmatch(r"(?:[0-9a-f]{2})+", e["salt"])):
+            bad("eval salt must be hex")
+        for k in ("per_deck", "batch", "workers"):
+            if k in e and e[k] is not None and not (isinstance(e[k], int) and e[k] > 0):
+                bad(f"eval {k} must be a positive integer")
     it = task.get("interrupt")
     if it is not None and not (isinstance(it, dict) and (isinstance(it.get("after_update"), int)
                                                        or isinstance(it.get("after_records"), int))):
@@ -761,6 +771,16 @@ class Controller:
                f"{ROOT}/runs/{task['run']}", "--batch", str(int(ev.get("batch", 256)))]
         if ev.get("per_deck"):
             cmd += ["--per-deck", str(int(ev["per_deck"]))]
+        if ev.get("workers"):
+            cmd += ["--workers", str(int(ev["workers"]))]
+        if ev.get("reorder_mask"):
+            cmd += ["--reorder-mask"]
+        if ev.get("salt"):
+            cmd += ["--salt", ev["salt"]]
+        if "inference" in ev:
+            path = f"{ROOT}/task/{task['run']}-inference.json"
+            self.conn.run(f"cat > {path}", input=json.dumps(ev["inference"]))
+            cmd += ["--inference", path]
         return cmd
 
     def restore(self, task) -> None:

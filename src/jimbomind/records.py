@@ -7,6 +7,7 @@ card picks, compute (the counting primitives' use against the budget, wall time 
 time, and the bindings: agent identity (C4), GPU, simulator version (C3), action layer, visible-state format and
 evaluation settings.
 """
+import fcntl
 import json
 import os
 from dataclasses import dataclass, field
@@ -23,9 +24,12 @@ NATURAL = (WON, LOST)
 
 
 def append(run_dir, rec: dict):
-    """Appends one record and syncs it to disk."""
+    """Appends one record and syncs it to disk, under an exclusive lock: the workers of one evaluation append to the
+    same file."""
+    line = json.dumps(rec, separators=(",", ":")) + "\n"
     with open(Path(run_dir) / RECORDS, "a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.write(line)
         f.flush()
         os.fsync(f.fileno())
 

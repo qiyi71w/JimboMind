@@ -111,14 +111,15 @@ def test_joker_order_solver_moves_added_mult_before_multiplied_mult(points):
         prims = budget.Primitives([0], {0: budget.Meter(10)})
         play = search._row(0, pair)
         logp = policy.forward(*(r[None] for r in rows))[1][0]
-        d = search.Decision(0, state, tuple(rows), play, logp, game, prims, policy.forward, policy.env, allow=10)
-        out = search.joker_order(d, policy.cfg["joker_order"])
+        d = search.Decision(0, state, tuple(rows), play, logp, game, prims, policy.env, allow=10)
+        solve = lambda i, s: search.joker_order(d, policy.cfg["joker_order"])   # noqa: E731
+        out = budget.with_fallback(play[None], [0], prims, solve, run=search.serve(prims, policy.forward))[0]
         u = dict(zip(budget.USAGE, prims.usage(0.0)[0]))
         # The skeleton, one world, then the play under the current order and, after a reorder, under each of the two
         # orders of two jokers.
         assert u["simulator_calls"] == 1 + 1 + 3 + 2 and u["network_samples"] == 0
         if expect is None:
-            assert out is None
+            assert np.array_equal(out, play)   # no better order: the network's play stands
             continue
         assert out[0] == search.REORDER and list(out[1:3]) == expect
         # On the real game the solver's order scores more than the current one.
@@ -150,8 +151,7 @@ def test_every_draw_of_a_world_is_charged_those_made_again_included(points, monk
     monkeypatch.setattr(skeleton, "draw", lambda *a: draws.append(draw(*a)) or draws[-1])
     prims = budget.Primitives([0], {0: budget.Meter(10)})
     logp = policy.forward(*(r[None] for r in rows))[1][0]
-    d = search.Decision(0, state, tuple(rows), search._row(1), logp, game, prims, policy.forward, policy.env,
-                        allow=10)
+    d = search.Decision(0, state, tuple(rows), search._row(1), logp, game, prims, policy.env, allow=10)
     assert all(d.world() is not None for _ in range(8))
     assert any(x is None for x in draws), "a draw was made again"
     u = dict(zip(budget.USAGE, prims.usage(0.0)[0]))
@@ -160,6 +160,36 @@ def test_every_draw_of_a_world_is_charged_those_made_again_included(points, monk
     d.allow = d.allow - d.left()
     n = len(draws)
     assert d.world() is None and len(draws) == n
+
+
+def test_decisions_aided_together_decide_and_spend_as_each_alone(points):
+    # The aids of a request's decisions run together, their forwards batched; with a network whose output for a row
+    # does not depend on the rows beside it, every decision is the same as when it is the request's only one.
+    cfg = {"budget": 40, "aids": ["lookahead", "joker_order"], "lookahead": {"worlds": 2, "rollout_units": 2},
+           "allocation": {"kind": "equal", "expected_decisions": 1}}
+    pts = points["points"][:8]
+    alone = []
+    for i, p in enumerate(pts):
+        policy = FakeAided(cfg)
+        policy.begin(0, 100 + i)
+        row, u, _ = _decide(policy, p, 100 + i, budget.Meter(40))
+        alone.append((row, u))
+    policy = FakeAided(cfg)
+    slots, rows, seen = list(range(len(pts))), [], []
+    for i, p in enumerate(pts):
+        policy.begin(i, 100 + i)
+        r = invariance._rows(SimEnv.dims())
+        seen.append(invariance._replay(p, EvalSettings(), r).visible())
+        rows.append(r)
+    prims = budget.Primitives(slots, {s: budget.Meter(40) for s in slots})
+    out = policy.act(np.array(slots, np.uint32), *(np.stack([r[k] for r in rows]) for k in range(5)), seen, prims)
+    usage = prims.usage(0.0)
+    assert sum(u["network_samples"] for _, u in alone) > len(pts), "the aids hardly ran"
+    for i, (row, u) in enumerate(alone):
+        assert np.array_equal(out[i], row)
+        together = dict(zip(budget.USAGE, usage[i]))
+        for k in ("network_samples", "simulator_calls", "units", "refused"):
+            assert together[k] == pytest.approx(u[k])
 
 
 CONFIGS = {

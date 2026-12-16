@@ -25,6 +25,13 @@ included), each action taken in a world (1), and in the solver, for each joker o
 play scored after it (1). An aid spends at most the allowance its decision got (`Decision.allow`); once the game's
 budget cannot pay a call, the primitive refuses it and the decision keeps the greedy action
 (`budget.with_fallback`).
+
+Both aids are generators that yield their shared-network forwards as requests (`Forward`) instead of running them:
+the aids of all the decisions in one request advance together, and `serve` runs what they ask in one round as one
+forward over all their samples, each charged to its own game. The work of a decision and the order of its calls are
+the same as one at a time; what the batch changes is only the floating-point rounding of each forward, which can
+depend on the other samples beside it (as the pure model's first forward of a request already does). With one
+decision per request (`--per-decision`), every forward holds that decision's samples alone.
 """
 import itertools
 import math
@@ -91,17 +98,49 @@ def _forward(net, rows, actions=None):
     return net(*(np.stack([r[k] for r in rows]) for k in range(5)), actions=actions)
 
 
+class Forward:
+    """An aid's request: a forward of the shared network over `rows` (each a tuple of the five arrays) for the game
+    in `slot`, taking `actions[k]` for row k, or each row's most likely legal action when `actions` is None."""
+
+    __slots__ = ("slot", "rows", "actions")
+
+    def __init__(self, slot, rows, actions=None):
+        self.slot, self.rows, self.actions = slot, rows, actions
+
+
+def serve(prims, net):
+    """How the aids of one request get their forwards (`budget.with_fallback`'s `run`): the `Forward`s pending in a
+    round, all in one forward of the shared network `net` through `prims`, each sample charged to its game; the
+    results, one (action rows, log-probabilities, values) per request. A game that cannot pay for its samples is
+    refused before anything runs (`budget.BudgetExhausted`)."""
+    def run(requests):
+        rows = [r for q in requests for r in q.rows]
+        actions = None
+        if any(q.actions is not None for q in requests):
+            # -1: the row's most likely legal action, as with no actions given.
+            actions = np.concatenate([np.full(len(q.rows), -1, np.int64) if q.actions is None
+                                      else np.asarray(q.actions, np.int64) for q in requests])
+        out = prims.forward([q.slot for q in requests for _ in q.rows], _forward, net, rows, actions)
+        results, k = [], 0
+        for q in requests:
+            n = len(q.rows)
+            results.append(tuple(x[k:k + n] for x in out))
+            k += n
+        return results
+
+    return run
+
+
 class Decision:
     """One decision of one game as the aids see it. `rows`: its five input arrays; `greedy`, `logp`: the pure model's
     action row and the log-probabilities of the legal actions from the decision's first forward; `game`: the agent's
-    `GameState`; `prims`, `slot`: the request's counting primitives and the game's slot; `net`: the shared network
-    (`jimbomind.agent.GreedyPolicy.forward`); `env`: the agent's search environment; `allow`: the units the decision
-    may spend."""
+    `GameState`; `prims`, `slot`: the request's counting primitives and the game's slot; `env`: the agent's search
+    environment; `allow`: the units the decision may spend."""
 
-    def __init__(self, slot, state, rows, greedy, logp, game, prims, net, env, allow):
+    def __init__(self, slot, state, rows, greedy, logp, game, prims, env, allow):
         self.slot, self.state, self.rows = slot, state, rows
         self.greedy, self.logp, self.game = greedy, logp, game
-        self.prims, self.net, self.env, self.allow = prims, net, env, allow
+        self.prims, self.env, self.allow = prims, env, allow
         self._start = prims.remaining(slot)
         self._skeleton = None
 
@@ -114,8 +153,9 @@ class Decision:
         return units <= self.left() + _EPS
 
     def forward(self, rows, actions=None):
-        """A forward of the shared network over `rows`, each sample charged to the game."""
-        return self.prims.forward([self.slot] * len(rows), _forward, self.net, rows, actions)
+        """A forward of the shared network over `rows`, each sample charged to the game: yields the request (`serve`
+        runs it) and returns its result; use as `yield from d.forward(...)`."""
+        return (yield Forward(self.slot, rows, actions))
 
     def simulate(self, fn, *args, calls, **kwargs):
         """`calls` simulator calls for the game, running `fn(*args, **kwargs)`."""
@@ -187,7 +227,8 @@ def _step(x) -> bool:
 
 
 def lookahead(d: Decision, cfg: dict):
-    """In-round determinized lookahead: another action row for the decision, or None to keep the greedy one."""
+    """In-round determinized lookahead, a generator of the decision's forwards (`Forward`): returns another action row
+    for the decision, or None to keep the greedy one."""
     legal = np.flatnonzero(d.rows[2])
     greedy = int(d.greedy[0])
     ranked = legal[np.argsort(-d.logp[legal], kind="stable")]
@@ -200,7 +241,7 @@ def lookahead(d: Decision, cfg: dict):
         return None
     rows = {greedy: d.greedy}
     if picked:
-        rows.update(zip(picked, d.forward([d.rows] * len(picked), np.array(picked))[0]))
+        rows.update(zip(picked, (yield from d.forward([d.rows] * len(picked), np.array(picked)))[0]))
     worlds = [w for w in (d.world() for _ in range(n_worlds)) if w is not None]
     if not worlds:
         return None
@@ -212,7 +253,7 @@ def lookahead(d: Decision, cfg: dict):
         live = [x for x in lines if x.open]
         if not live or not d.affords(len(live)):
             break
-        nxt, _, values = d.forward([tuple(x.rows) for x in live])
+        nxt, _, values = yield from d.forward([tuple(x.rows) for x in live])
         for x, row, v in zip(live, nxt, values):
             x.value = x.ret + float(v)
             x.next = row
@@ -281,7 +322,8 @@ def _score(world, play, ref, orders: _Orders):
 
 
 def joker_order(d: Decision, cfg: dict):
-    """The joker-order solver: a reorder row for the decision, or None to keep the network's choice."""
+    """The joker-order solver, a generator of the decision's forwards (`Forward`): returns a reorder row for the
+    decision, or None to keep the network's choice."""
     s, mask = d.state, d.rows[2]
     jokers = s["jokers"]
     if (s["state"] != "SELECTING_HAND" or not mask[REORDER] or len(jokers) < 2
@@ -294,7 +336,7 @@ def joker_order(d: Decision, cfg: dict):
         plays = [a for a in PLAYS if mask[a]]
         if not plays or not d.affords(1):
             return None
-        play = d.forward([d.rows], np.array([max(plays, key=lambda a: d.logp[a])]))[0][0]
+        play = (yield from d.forward([d.rows], np.array([max(plays, key=lambda a: d.logp[a])])))[0][0]
     elif greedy in PLAYS:
         play = d.greedy
     else:

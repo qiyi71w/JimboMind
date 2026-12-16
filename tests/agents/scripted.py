@@ -212,7 +212,7 @@ class FakeNet:
             acts = np.array(sorted(a for a, _ in playable(mask[i], specs[i])))
             score = 3 * np.cos(acts * 0.7 + float(obs[i, :64].sum()) * 0.01)
             logp[i, acts] = score - np.log(np.exp(score).sum())
-            a = int(acts[np.argmax(score)]) if actions is None else int(actions[i])
+            a = int(acts[np.argmax(score)]) if actions is None or actions[i] < 0 else int(actions[i])
             picks = fewest_cards(a, specs[i])
             rows[i, 0] = a
             rows[i, 1:1 + len(picks)] = picks

@@ -27,8 +27,10 @@ environment's `mask_check`), whose result goes into its record as `reorder_mask_
 import hashlib
 import hmac
 import json
+import multiprocessing
 import os
 import secrets
+import signal
 import subprocess
 import sys
 import tempfile
@@ -240,7 +242,7 @@ def _check_agent(run_dir, run, hello):
 
 def evaluate(run_dir, panel, openings, agent_cmd, settings: EvalSettings, run_version, *, per_deck=None, salt=None,
              batch=256, env_factory=SimEnv, hello_timeout=600.0, act_timeout=300.0, log=None, per_decision=False,
-             binding_extra=None):
+             binding_extra=None, workers=1):
     """Plays every opening of `openings` (from `panel`) without a record in `run_dir`, appending a record per game.
     The agent is started, and its identity checked against the run's, even when nothing is left to play. Returns the
     number of games recorded.
@@ -248,7 +250,12 @@ def evaluate(run_dir, panel, openings, agent_cmd, settings: EvalSettings, run_ve
     With `per_decision`, every message to the agent holds one decision, so its network sees the same batch of one
     whichever games run beside it: two runs of the same agent on the same openings then decide alike wherever their
     inputs are alike (pairing a vanilla run with a simulator run needs this). `binding_extra` adds fields the run
-    binds, which a resume must match."""
+    binds, which a resume must match.
+
+    With `workers` > 1 the games left are shared out among that many worker processes, each with its own agent
+    process playing `batch` games at a time (every `workers`-th game in play order), all appending to the run's
+    records. A game's agent seed, and so its play, does not depend on the worker it lands in. `env_factory` must then
+    be picklable (a class such as `SimEnv`)."""
     log = log or (lambda msg: print(msg, file=sys.stderr, flush=True))
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -264,8 +271,67 @@ def evaluate(run_dir, panel, openings, agent_cmd, settings: EvalSettings, run_ve
         if not pending:
             log(f"{run_dir}: all {len(openings)} openings have a record")
             return 0
+        if workers > 1:
+            agent.close()   # each worker starts its own, checked against the identity just recorded
+            return _play_workers(run_dir, panel, [g.opening for g in pending], agent_cmd, settings, run_version,
+                                 batch, env_factory, hello_timeout, act_timeout, per_decision, workers, log)
         return _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env_factory, log,
                      per_decision)
+    finally:
+        agent.close()
+
+
+def _play_workers(run_dir, panel, openings, agent_cmd, settings, run_version, batch, env_factory, hello_timeout,
+                  act_timeout, per_decision, workers, log):
+    """Plays `openings` (in play order) in `workers` processes; a SIGTERM stops them all. Returns the number of games
+    recorded; a worker that fails is reported once the others are done."""
+    ctx = multiprocessing.get_context("spawn")
+    before = len(records.read(run_dir).by_id)
+    workers = min(workers, len(openings))
+    log(f"{run_dir}: {len(openings)} openings to play in {workers} workers")
+    procs = [ctx.Process(target=_worker, args=(w, run_dir, panel, openings[w::workers], agent_cmd, settings,
+                                               run_version, batch, env_factory, hello_timeout, act_timeout,
+                                               per_decision))
+             for w in range(workers)]
+
+    def stop(signum, _frame):
+        for p in procs:
+            p.terminate()
+        raise SystemExit(128 + signum)
+
+    old = signal.signal(signal.SIGTERM, stop)
+    try:
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join()
+    finally:
+        signal.signal(signal.SIGTERM, old)
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+                p.join()
+    played = len(records.read(run_dir).by_id) - before
+    failed = [(w, p.exitcode) for w, p in enumerate(procs) if p.exitcode]
+    if failed:
+        raise SystemExit(f"{run_dir}: worker(s) {', '.join(f'{w} (exit {c})' for w, c in failed)} failed after "
+                         f"{played} games were recorded; run the command again to resume")
+    log(f"{run_dir}: {played} games recorded by {workers} workers")
+    return played
+
+
+def _worker(w, run_dir, panel, openings, agent_cmd, settings, run_version, batch, env_factory, hello_timeout,
+            act_timeout, per_decision):
+    """One worker of `_play_workers`: its own agent process, checked against the run's identity, plays `openings`."""
+    def log(msg):
+        print(f"[worker {w}] {msg}", file=sys.stderr, flush=True)
+
+    run = json.loads((Path(run_dir) / RUN_FILE).read_text())
+    agent = AgentProcess(agent_cmd, hello_timeout, act_timeout)
+    try:
+        _check_agent(run_dir, run, agent.start())
+        _play(Path(run_dir), run, panel, deque(Game(o) for o in openings), agent, settings, run_version, batch,
+              env_factory, log, per_decision)
     finally:
         agent.close()
 
