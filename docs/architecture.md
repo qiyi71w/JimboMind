@@ -18,7 +18,7 @@ flowchart LR
   end
   loop -- "BEGIN 智能体种子与预算 / ACT 可见局面、观测与合法动作" --> agent
   agent -- "REPLY 动作、选牌与用量" --> loop
-  rec --> report[report / paired / replay]
+  rec --> report[report / paired / replay / last-hand]
 ```
 
 | 模块 | 职责 |
@@ -38,6 +38,7 @@ flowchart LR
 | `pairing`、`gate` | 原版运行与模拟器运行的逐局配对、归类与第一个分歧点；门槛判定 |
 | `records` | 记录的追加、去重读取和半行修复 |
 | `replay` | 凭记录在模拟器上重放 |
+| `lasthand` | 末手漏过关诊断：凭记录重放到败局的最后一次出牌，在下界副本与重抽的局面上检验动作层能选出的其他出牌 |
 | `stats`、`report` | 分层胜率与配对差，报告 |
 | `invariance` | 隐藏信息不变性检验：抽取决策点、扰动与比较 |
 | `skeleton` | 智能体侧的解码器：可见局面与网络观测解码成骨架局面，用智能体的随机数补齐隐藏部分；每局的智能体历史，见[搜索用骨架局面](visible-state.md#搜索用骨架局面解码器) |

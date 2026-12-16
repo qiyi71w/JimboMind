@@ -173,6 +173,27 @@ def cmd_mask_check(a):
     return 1 if rep["counterexamples"] or rep["games_checks_stopped_count"] else 0
 
 
+def cmd_last_hand(a):
+    from . import lasthand, versions
+    from .harness import RUN_FILE
+
+    version = versions.simulator_version(a.sim_wheel, a.sim_commit or versions.FORK_COMMIT)
+    run_file = Path(a.run) / RUN_FILE
+    if not run_file.is_file():
+        raise SystemExit(f"{a.run} is not an evaluation run: no {RUN_FILE}")
+    run = json.loads(run_file.read_text())
+    recs = records.read(a.run).by_id
+    rs = [recs[oid] for oid in a.ids] if a.ids else list(recs.values())
+    for r in [run, *rs]:
+        if r["run_version"] != version:
+            raise SystemExit(f"{a.run} was played on simulator {r['run_version']}, the installed one is {version}")
+    rep = lasthand.diagnose_run(rs, worlds=a.worlds or lasthand.WORLDS, log=lambda m: print(m, file=sys.stderr))
+    rep["run"] = {k: run[k] for k in ("panel", "run_version", "action_layer", "eval_settings", "agent")}
+    if a.out:
+        Path(a.out).write_text(json.dumps(rep, indent=1) + "\n")
+    print(json.dumps(rep, indent=1) if a.json else lasthand.render(rep))
+
+
 def cmd_panel(a):
     _write_or_print(panel.dump_manifest(panel.build_dev_panel()), a.out)
 
@@ -426,6 +447,19 @@ def main(argv=None):
     mk.add_argument("--sim-wheel", required=True)
     mk.add_argument("--json", action="store_true")
     mk.set_defaults(fn=cmd_mask_check)
+
+    lh = sub.add_parser("last-hand", help="find the last-hand misses of a run's lost games by replaying their records")
+    lh.add_argument("run")
+    lh.add_argument("--sim-wheel", required=True)
+    lh.add_argument("--sim-commit", default=None,
+                    help="the fork commit the wheel was built from (default: the pinned one); the run's records must "
+                         "bind this commit and the wheel")
+    lh.add_argument("--worlds", type=_positive, default=None,
+                    help="worlds drawn anew per play besides the game as it is (default: 16)")
+    lh.add_argument("--ids", nargs="*", help="opening ids (default: every game of the run)")
+    lh.add_argument("--out", help="also write the JSON report (every lost game's diagnosis) to this file")
+    lh.add_argument("--json", action="store_true")
+    lh.set_defaults(fn=cmd_last_hand)
 
     pa = sub.add_parser("panel", help="regenerate the development panel v1 manifest")
     pa.add_argument("--out")

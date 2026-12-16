@@ -1,0 +1,134 @@
+"""Last-hand misses: how the other plays of a lost blind's last decision are judged, on positions built on the real
+simulator (a round of a Gold-stake game with its hand, jokers and blind replaced)."""
+import json
+
+import pytest
+
+from jimbomind import lasthand
+
+pytest.importorskip("antezero_sim")
+
+import antezero_sim   # noqa: E402
+
+SUITS = {"S": ("Spades", 0.004), "H": ("Hearts", 0.003), "C": ("Clubs", 0.002), "D": ("Diamonds", 0.001)}
+RANKS = {**{str(r): r for r in range(2, 10)}, "T": 10, "J": 11, "Q": 12, "K": 13, "A": 14}
+BLOODSTONE, MISPRINT = "inject_joker 116 0 0", "inject_joker 26 0 0"   # 1 in 2: x1.5 Mult per Heart; +0 to 23 Mult
+FOUR_ACES = ["S_A", "H_A", "C_A", "D_A", "S_2", "H_3", "C_5", "D_7"]
+
+
+def _round_dump():
+    game = antezero_sim.Game("LASTHAND", "b_red", 8)
+    while game.phase != "round":
+        codes = game.legal_codes()
+        game.step(next((c for c in codes if c.startswith("select")), codes[0]))
+    return json.loads(game.state_json())
+
+
+def position(cards, target, jokers=(), face_down=()):
+    """A decision before the last hand of a blind of `target` chips, none scored yet: the hand `cards` (codes such as
+    "H_A"; the positions `face_down` turned face down) and the jokers `jokers` injects."""
+    dump = _round_dump()
+    hand = []
+    for i, (template, code) in enumerate(zip(dump["hand"], cards)):
+        suit, nominal = SUITS[code[0]]
+        card = dict(template, card=code, rank=RANKS[code[2]], suit=suit, suit_nominal_original=nominal)
+        hand.append(dict(card, facing="back") if i in face_down else card)
+    injected = antezero_sim.Game("JOKERS")
+    for code in jokers:
+        injected.inject(code)
+    dump.update(hand=hand, chips=0, hands_left=1, jokers=json.loads(injected.state_json())["jokers"],
+                blind=dict(dump["blind"], chips=target))
+    return lasthand._load(dump)
+
+
+def every_play(game):
+    return [p for m in lasthand.legal_sets(game) for p in lasthand.orders(m)]
+
+
+def diagnose(game, played):
+    return lasthand.diagnose(game, every_play(game), played, key="test")
+
+
+@pytest.mark.parametrize("jokers", [(), (MISPRINT,)])
+def test_a_play_that_beats_the_blind_whatever_chance_does_is_a_miss(jokers):
+    # Four Aces score (60 + 4 x 11) x 7 = 728 against 300, whatever Misprint adds; the play made was a single Two.
+    res = diagnose(position(FOUR_ACES, 300, jokers), (4,))
+    assert res["outcome"] == lasthand.MISS and res["need"] == 300
+    assert res["best"]["class"] == lasthand.GUARANTEED and {0, 1, 2, 3} <= set(res["best"]["play"])
+    assert res["best"]["lowest_score"] >= 728
+
+
+@pytest.mark.parametrize("joker", [BLOODSTONE, MISPRINT])
+def test_a_play_that_needs_a_lucky_trigger_is_not_a_miss(joker):
+    # Every play of this all-Hearts hand falls one chip short unless Bloodstone fires or Misprint adds Mult.
+    cards = ["H_2", "H_4", "H_6", "H_8", "H_T", "H_Q", "H_3", "H_5"]
+    plain = position(cards, 10 ** 9)
+    best = max(lasthand._chips_after(plain, lasthand.steps(p, len(cards))) for p in every_play(plain))
+    res = diagnose(position(cards, best + 1, (joker,)), (0,))
+    assert res["outcome"] == lasthand.LUCK_ONLY and res["guaranteed"] == res["unproven"] == 0
+    assert res["best"]["class"] == lasthand.LUCKY and res["best"]["lowest_score"] < res["need"]
+
+
+def test_a_hand_of_one_card_leaves_no_other_play():
+    res = diagnose(position(["S_A"], 300), (0,))
+    assert res["outcome"] == lasthand.NO_OTHER_PLAY and res["best"] is None
+
+
+def test_a_face_down_card_in_hand_leaves_the_game_unresolved():
+    # The Four Aces still beat the blind in every world drawn, but the face-down card is only sampled, never covered.
+    res = diagnose(position(FOUR_ACES, 300, face_down=(7,)), (4,))
+    assert res["outcome"] == lasthand.UNRESOLVED and res["guaranteed"] == 0
+    assert res["best"]["class"] == lasthand.UNPROVEN and res["best"]["sampled_only"] == ["face_down_cards"]
+
+
+def test_plays_are_scored_in_the_order_the_wrapper_plays_the_picked_cards():
+    # A Flush of Hearts with Hanging Chad, which retriggers the first card scored twice: picked first, the Ace adds
+    # 2 x 11 chips, the Two 2 x 2. The wrapper (action 0) and the game's moves of the hand score each order alike.
+    from jimbomind.simenv import EvalSettings, SimEnv
+
+    game = position(["H_2", "H_9", "H_5", "S_3", "H_7", "C_6", "H_A", "D_8"], 10 ** 9, ("inject_joker 114 0 0",))
+    scores = {}
+    for picks in [(0, 1, 2, 4, 6), (6, 1, 2, 4, 0), (4, 6, 0, 2, 1)]:
+        env, rows = SimEnv(EvalSettings()), lasthand._rows()
+        env.reset_game(game, rows)
+        scores[picks] = env.step(0, list(picks), rows)["hand_score"]
+        assert scores[picks] == lasthand._chips_after(game, lasthand.steps(picks, 8)) - game.chips
+    assert scores[(6, 1, 2, 4, 0)] > scores[(0, 1, 2, 4, 6)]
+
+
+def lost_record(reorder_mask):
+    """The record of a real Gold-stake game played by a fixed policy until it is lost: the first legal action, a play
+    whenever one is legal, each with the fewest cards its pick spec allows (the first ones it lets be picked)."""
+    from jimbomind import records
+    from jimbomind.search import VERB_ACTIONS
+    from jimbomind.simenv import EvalSettings, SimEnv
+
+    settings, rows = EvalSettings(reorder_mask=reorder_mask), lasthand._rows()
+    env = SimEnv(settings)
+    ante, actions = env.reset("b_red", "LASTHAND", rows), []
+    while True:
+        legal = [int(a) for a in rows[2].nonzero()[0]]
+        a = lasthand.PLAY if lasthand.PLAY in legal else legal[0]
+        picks = []
+        if a in VERB_ACTIONS:
+            lo, _, eligible = (int(x) for x in rows[3][VERB_ACTIONS.index(a)])
+            picks = [i for i in range(32) if eligible >> i & 1][:lo]
+        info = env.step(a, picks, rows)
+        actions.append([a, *picks])
+        ante = int(info["ante"])
+        if info["terminated"]:
+            break
+    assert not info["won"]
+    return {"opening": {"id": "b_red/LASTHAND", "deck": "b_red", "seed": "LASTHAND"}, "won": False,
+            "final_ante": ante, "ending": records.LOST, "softlock": bool(info["softlock"]), "n_actions": len(actions),
+            "actions": actions, "eval_settings": settings.eval_settings(), "action_layer": settings.action_layer()}
+
+
+@pytest.mark.parametrize("reorder_mask", [False, True])
+def test_a_lost_game_is_diagnosed_from_its_record_alone(reorder_mask):
+    rec = lost_record(reorder_mask)
+    res = lasthand.diagnose_record(rec, worlds=4)
+    assert res["outcome"] in (lasthand.MISS, lasthand.LUCK_ONLY, lasthand.NO_PASS), res
+    assert res["played"] == rec["actions"][-1][1:] and res["other_plays"] > 0
+    # A record whose actions do not reach its recorded ending is set apart, not diagnosed.
+    assert lasthand.diagnose_record({**rec, "final_ante": rec["final_ante"] + 1})["outcome"] == lasthand.UNREPLAYABLE

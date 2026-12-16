@@ -160,6 +160,18 @@
 
 自然结束的局（通关、落败、卡死）可以只凭记录重放：用记录中的开局和评测设置新开一局，依次执行记录的动作，再由判定器判定。`jimbomind replay <run> --sim-wheel <wheel>` 逐局比较结局、胜负、终局底注、卡死标记和动作数。模拟器版本与记录不同时，命令拒绝重放。故障局不保证能重放出相同的终局。
 
+## 末手漏过关诊断
+
+`jimbomind last-hand RUN --sim-wheel WHEEL [--sim-commit SHA]` 离线检查一次运行的败局里有没有[末手漏过关](../GLOSSARY.md)，只用 CPU，不需要智能体和网络。每局按记录绑定的模拟器版本、动作层（含 `reorder_mask`）和评测设置，从开局重放记录的动作；已安装的模拟器（`--sim-wheel` 的 wheel 与 `--sim-commit` 给出的分叉提交，默认是当前钉定的提交）与运行的版本不同时，命令拒绝运行。所以检查旧版本跑出的运行，要先装上那次运行的 wheel。
+
+- 对象：重放能到达记录的终局，且最后一个动作就是输掉这个盲注的那次出牌的败局。在这次出牌之前的决策上，经模拟器侧投影取可见局面，消耗牌和小丑顺序保持不动，逐一检查动作层能直接选出的其他合法出牌。
+- 出牌包括打出的顺序：封装层先打出 Boss 强制选中的牌，再按选牌顺序打出其余的牌（为此在手牌中移动它们），顺序会影响 Hanging Chad、Photograph 以及 +倍率与 ×倍率的先后。动作 0 接受的牌可按任意顺序打出；只有声明牌型的动作合法时，按其选牌规则逐个顺序检验。出牌的得分在局面副本上按封装层的移牌方式计算；实际打出的那手和报告的最佳出牌另与封装层自己的计分核对。
+- 保证通过：在可见信息允许的所有结果下都够分。计分中的随机效果只会加分（幸运牌、Bloodstone、Space Joker、Reserved Parking 与 Business Card 的钱经 Bull、Bootstraps 计分、Misprint 的 0 到 23 倍率），最坏的结果是都不触发、Misprint 加 0。诊断在一份下界副本上计分：概率置 0（每个「N 分之一」都不触发），每张 Misprint 置为失效（不加倍率）。游戏本来必定触发的（Oops! All 6s）在这里也不触发，失效 Misprint 的版本效果也不计，都只会压低下界。下界副本原样计一次，再用 `resample_hidden` 重抽隐藏部分 16 次（`--worlds`）各计一次，每次都够分且得分完全相同，才算保证通过。
+- 抽样只能覆盖、不能穷举的情形不判保证通过：手中有面朝下的牌、有面朝下的小丑（顺序不可见），或 The Hook 生效且出牌后手中还有牌（随机弃掉其中两张）。
+- 每局归入第一个成立的结局：`miss`（有保证通过的出牌，即末手漏过关）；`unresolved`（有出牌在每个下界副本里都够分，但得分不同或涉及只能抽样的情形，证据不足）；`luck_only`（有出牌只在部分结果下够分：某个下界副本，或原局及其重抽）；`no_pass`（其他出牌在所有检查的结果下都不够分）；`no_other_play`（动作层没有其他出牌）。`unresolved`、`unreplayable`（故障结束、重放不到记录的终局或重现不了末次决策、读回副本或封装层计分不一致、模拟器出错）和 `no_last_play`（卡死结束，或最后一个动作不是出牌）这三类单列，不猜测。
+- 报告给出全部与各牌组的败局数、各结局局数、末手漏过关在败局中的占比，以及在未单列的局中的占比；`--out` 另写出每局的诊断（需分、实际出牌及得分、其他出牌数、保证通过的出牌数、最佳出牌及其下界得分）。重抽种子由开局 ID 确定，结果可以复现。
+- 诊断结果只供开发者参考，不回传智能体；末手漏过关的局数也不等于可挽回的胜局数。
+
 ## 统计
 
 统计单位是开局，区间只含开局抽样误差。
@@ -215,6 +227,7 @@ jimbomind report RUN [--json]
 jimbomind paired RUN_A RUN_B [--json]
 jimbomind contrast [--json] -- WEIGHT:RUN WEIGHT:RUN ...
 jimbomind replay RUN --sim-wheel WHEEL [--ids ID ...] [--verbose]
+jimbomind last-hand RUN --sim-wheel WHEEL [--sim-commit SHA] [--worlds 16] [--ids ID ...] [--out FILE] [--json]
 jimbomind panel [--out FILE]
 jimbomind init-checkpoint --out FILE [--seed N]
 jimbomind bucket SEED ...

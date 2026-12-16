@@ -43,8 +43,9 @@ def check_installed(wheel, package_dir=None):
                 raise RuntimeError(f"the installed {installed} differs from {name} in {wheel}")
 
 
-def simulator_version(wheel) -> dict:
-    """The C3 version of the installed simulator, after checking it is `wheel`'s build."""
+def simulator_version(wheel, commit=FORK_COMMIT) -> dict:
+    """The C3 version of the installed simulator, after checking it is `wheel`'s build; `commit` is the fork commit the
+    wheel was built from (the pinned one by default; an older run's when its records are replayed on its own wheel)."""
     check_installed(wheel)
-    return {"simulator": "antezero", "source": FORK_REPO, "commit": FORK_COMMIT, "fork": True,
+    return {"simulator": "antezero", "source": FORK_REPO, "commit": commit, "fork": True,
             "wheel_sha256": sha256_file(wheel)}
