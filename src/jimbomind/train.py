@@ -18,9 +18,14 @@ a record.
 
 A run with a `source` ({"run", "update", "sha256"}: another run's checkpoint) starts from that checkpoint, which must
 be in place as the run directory's ckpt.pt before the first start: the driver checks its SHA-256 and update, records
-it as the run's first checkpoint (kind `source`, not evaluated again) and resumes from it like from its own. With the
-KL controller off (`target_kl=0`) the learning rate carries no controller factor: a factor resumed from a checkpoint
-the controller had moved is set back to 1 (`segments.jsonl` records the old one).
+it as the run's first checkpoint (kind `source`, not evaluated again unless the specification's `eval.source` asks for
+its routine evaluation on this run's simulator, played before training) and resumes from it like from its own. With
+the KL controller off (`target_kl=0`) the learning rate carries no controller factor: a factor resumed from a
+checkpoint the controller had moved is set back to 1 (`segments.jsonl` records the old one).
+
+With `early_stop` ({"from", "lag", "patience"}, `runfiles.EarlyStop`) the run ends after the routine evaluation that
+makes `patience` consecutive ones from update `from` on each play no better, opening by opening, than the checkpoint
+`lag` updates before it; it exits 0 like at the target, and the segment's end line records the comparisons.
 
 A STOP file in the run directory, or SIGTERM, ends the run after the current update with a checkpoint (exit 143); an
 evaluation under way is stopped too (the next start finishes it). The target reached exits 0. The trainer's own greedy
@@ -82,11 +87,53 @@ def evaluated(run_dir: Path) -> set:
 
 def pending_evals(run_dir: Path, sched: rf.Schedule, update: int) -> list:
     """The (update, variant) evaluations of the saved checkpoints up to `update` that are due and not done yet, in
-    the order they run. A source checkpoint is its own run's to evaluate."""
+    the order they run. A source checkpoint is its own run's to evaluate, unless the schedule plays its routine
+    evaluation here too (`eval_source`)."""
     done = evaluated(run_dir)
-    return [(u, v) for u, e in rf.latest_by_update(rf.read_jsonl(run_dir / rf.CHECKPOINTS)).items()
-            if u <= update and rf.SOURCE not in e.get("kinds", ())
-            for v in sched.evals_due(u) if (u, v) not in done]
+    out = []
+    for u, e in rf.latest_by_update(rf.read_jsonl(run_dir / rf.CHECKPOINTS)).items():
+        if u > update:
+            continue
+        due = ([None] if sched.eval_source else []) if rf.SOURCE in e.get("kinds", ()) else sched.evals_due(u)
+        out += [(u, v) for v in due if (u, v) not in done]
+    return out
+
+
+def routine_wins(run_dir: Path, update: int) -> dict:
+    """Opening id -> won in the routine evaluation of `update`, from its packed records (an opening's first record)."""
+    import zstandard
+
+    raw = zstandard.ZstdDecompressor().decompress((run_dir / rf.eval_name(update) / RECORDS_PACKED).read_bytes())
+    out = {}
+    for line in raw.decode("utf-8").splitlines():
+        rec = json.loads(line)
+        out.setdefault(rec["opening"]["id"], bool(rec["won"]))
+    return out
+
+
+def early_stop_due(run_dir: Path, sched: rf.Schedule, update: int) -> dict | None:
+    """The early stop the routine evaluations up to `update` call for: the first routine evaluation from the rule's
+    start on that ends `patience` consecutive ones whose wins, over the same openings, minus those of the checkpoint
+    `lag` updates before come to 0 or less. Returns its update and those comparisons (update, reference, openings,
+    win difference), or None. A comparison waits for both evaluations; a pending one ends the search."""
+    es = sched.early_stop
+    if es is None:
+        return None
+    done = evaluated(run_dir)
+    streak = []
+    for k in range(es.start, update + 1, sched.eval_every):
+        ref = k - es.lag
+        if (k, None) not in done or (ref, None) not in done:
+            return None
+        a, b = routine_wins(run_dir, k), routine_wins(run_dir, ref)
+        if a.keys() != b.keys():
+            raise SystemExit(f"the routine evaluations of updates {k} and {ref} played other openings; cannot pair them")
+        diff = sum(a.values()) - sum(b.values())
+        streak = streak + [{"update": k, "reference": ref, "openings": len(a), "win_difference": diff}] \
+            if diff <= 0 else []
+        if len(streak) >= es.patience:
+            return {"update": k, "comparisons": streak[-es.patience:]}
+    return None
 
 
 def eval_command(run_dir: Path, spec: dict, update: int, wheel: Path, variant: str | None = None,
@@ -218,6 +265,12 @@ def main(argv=None):
     run_dir.mkdir(parents=True, exist_ok=True)
     spec = bind_spec(run_dir, spec)
     sched = rf.Schedule.from_spec(spec)
+    source = spec.get("source")
+    base = int(source["update"]) if source else 0   # the update the run's first segment starts from
+    try:
+        sched.check_start(base, bool(source))
+    except ValueError as e:
+        raise SystemExit(str(e))
     os.chdir(Path(a.agent_dir).resolve())   # the trainer's paths (config, embeddings, start pool) are relative to it
 
     import numpy as np
@@ -241,8 +294,6 @@ def main(argv=None):
     env = make_vec_env(cfg)
     net = models.build(cfg, env.groups, dev)
     algo = algorithms.make(cfg, net, dev)
-    source = spec.get("source")
-    base = int(source["update"]) if source else 0   # the update the run's first segment starts from
     from_source = bool(source) and not rf.read_jsonl(run_dir / rf.CHECKPOINTS)
     if from_source:
         ck = run_dir / "ckpt.pt"
@@ -317,11 +368,14 @@ def main(argv=None):
             reason = "stopped"
             break
         log.last_time += line["seconds"]
+    early = None if reason == "stopped" else early_stop_due(run_dir, sched, state.update)
+    if early:
+        reason = "early stop"
     progress = run_dir / rf.PROGRESS
     if not progress.exists():
         progress.write_text("update,steps,time,segment,train_win_mixed\n")
     last_save = time.monotonic()
-    while reason != "stopped" and state.update < sched.target_updates:
+    while reason == "target" and state.update < sched.target_updates:
         plan.set_update(state.update)
         algo.begin_update(state)
         t0 = time.perf_counter()
@@ -344,15 +398,22 @@ def main(argv=None):
         if stopping:
             reason = "stopped"
             break
-        for variant in sched.evals_due(state.update):
+        due = sched.evals_due(state.update)
+        for variant in due:
             line = evaluate(state.update, variant)
             if line is None:
                 reason = "stopped"
                 break
             log.last_time += line["seconds"]
-    rf.append_jsonl(run_dir / rf.SEGMENTS, {
-        "event": "end", "segment": segment, "time": time.time(), "update": state.update, "steps": state.steps,
-        "reason": reason, "gpu_memory": _gpu_memory(torch)})
+        if reason == "target" and None in due:
+            early = early_stop_due(run_dir, sched, state.update)
+            if early:
+                reason = "early stop"
+    if early:
+        print(f"{cfg.name}: early stop at update {early['update']}: {early['comparisons']}", flush=True)
+    end = {"event": "end", "segment": segment, "time": time.time(), "update": state.update, "steps": state.steps,
+           "reason": reason, "gpu_memory": _gpu_memory(torch)}
+    rf.append_jsonl(run_dir / rf.SEGMENTS, {**end, "early_stop": early} if early else end)
     log.finish(stopped=run.stopped)
     run.finish(net)
 

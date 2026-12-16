@@ -11,11 +11,13 @@ holds:
   copy under `ckpts/` with its SHA-256 and size, why it was saved (`kinds`), and the log offset (rows and bytes of
   log.csv when it was saved).
 - `segments.jsonl`: one `start` line each time the driver starts (resumed update, next seed, log rows, GPU, torch)
-  and one `end` line when it stops normally (update reached, why, peak GPU memory).
+  and one `end` line when it stops normally (update reached, why, peak GPU memory, and for an early stop the routine
+  evaluations that called for it).
 - `progress.csv`: update, steps, unix time and segment of every update, for the learning curve's time axes, and
   `train_win_mixed`: the sampled win rate of the last 2,000 finished training games, start-pool games included.
 - `evals.jsonl`: one line per finished development-panel evaluation (`evals/uNNNNN/`), with its timing and reading;
   a variant of the routine evaluation (`variant`, e.g. `softlocks-on`) has its own directory `evals/uNNNNN-<variant>/`.
+  A run from a source checkpoint whose specification sets `eval.source` evaluates that checkpoint too.
 - `averages/uNNNNN.pt`: the equal-weight average of the kept checkpoints the specification's `average` names, played
   as the `avg` variant at the target.
 
@@ -123,6 +125,26 @@ def read_jsonl(path) -> list:
 
 
 @dataclass(frozen=True)
+class EarlyStop:
+    """Ends a run at a routine evaluation once `patience` consecutive routine evaluations, from update `start` on,
+    each played no better than the checkpoint `lag` updates before it: over the same openings, the later
+    checkpoint's wins minus the earlier one's sum to zero or less (the paired difference's point estimate is not
+    above 0; its interval plays no part)."""
+    start: int
+    lag: int
+    patience: int = 2
+
+    @classmethod
+    def from_spec(cls, spec: dict | None) -> "EarlyStop | None":
+        if spec is None:
+            return None
+        try:
+            return cls(start=int(spec["from"]), lag=int(spec["lag"]), patience=int(spec.get("patience", 2)))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise ValueError(f"early_stop {spec!r}: needs integer from and lag, and optionally patience") from None
+
+
+@dataclass(frozen=True)
 class Schedule:
     """When the driver saves a checkpoint and runs the development-panel evaluation.
 
@@ -131,7 +153,9 @@ class Schedule:
     stop. The evaluation runs after the checkpoints at every multiple of `eval_every` and at the target; once when
     both fall on the same update. At the target, after its routine evaluation, the average of the kept checkpoints of
     the `average` updates is played (`AVERAGE`), then with `softlocks_on_at_end` the target's checkpoint once more
-    with `disable_softlocks` on."""
+    with `disable_softlocks` on. With `eval_source` a run from a source checkpoint plays that checkpoint's routine
+    evaluation first (its own run's reading was taken on another simulator); with `early_stop` the run ends at the
+    routine evaluation the rule names."""
     target_updates: int
     checkpoint_minutes: float = 30.0
     milestone_every: int = 1000
@@ -140,6 +164,8 @@ class Schedule:
     eval_at_end: bool = True
     softlocks_on_at_end: bool = False
     average: tuple = ()
+    eval_source: bool = False
+    early_stop: EarlyStop | None = None
 
     def __post_init__(self):
         kept = [u for u in self.average if u in self.declared or u == self.target_updates
@@ -148,6 +174,22 @@ class Schedule:
                              or min(self.average) < 1 or len(self.average) < 2):
             raise ValueError(f"average {list(self.average)}: two or more updates up to the target, each a declared, "
                              f"milestone or the target's checkpoint (kept to the end)")
+        es = self.early_stop
+        if es is not None and not (self.eval_every > 0 and es.lag > 0 and es.patience >= 1
+                                   and es.start % self.eval_every == 0 and es.lag % self.eval_every == 0):
+            raise ValueError(f"early_stop {es}: from and lag multiples of eval.every (above 0), patience 1 or more")
+
+    def check_start(self, base: int, source: bool) -> None:
+        """Raises ValueError when a run starting at update `base` (from a `source` checkpoint, or 0) would not play
+        every reference evaluation of the early stop: the first one, `lag` before its `start`, must be a later routine
+        evaluation of the run, or the source checkpoint's with `eval_source`."""
+        es = self.early_stop
+        if es is None:
+            return
+        ref = es.start - es.lag
+        if ref < base or (ref == base and not (source and self.eval_source)):
+            raise ValueError(f"early_stop from {es.start} with lag {es.lag} compares with update {ref}, which a run "
+                             f"from update {base} does not evaluate" + (" (set eval.source)" if source else ""))
 
     @classmethod
     def from_spec(cls, spec: dict) -> "Schedule":
@@ -158,7 +200,9 @@ class Schedule:
                    declared=tuple(sorted(int(u) for u in spec.get("declared_updates", ()))),
                    eval_every=int(ev.get("every", 1000)), eval_at_end=bool(ev.get("at_end", True)),
                    softlocks_on_at_end=bool(ev.get("softlocks_on_at_end", False)),
-                   average=tuple(sorted({int(u) for u in spec.get("average", ())})))
+                   average=tuple(sorted({int(u) for u in spec.get("average", ())})),
+                   eval_source=bool(ev.get("source", False)),
+                   early_stop=EarlyStop.from_spec(spec.get("early_stop")))
 
     def kinds(self, update: int, minutes_since_save: float, stopping: bool = False) -> list:
         out = []

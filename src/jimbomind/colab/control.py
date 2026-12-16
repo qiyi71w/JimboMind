@@ -209,15 +209,18 @@ def check_task(task: dict, packages: dict) -> dict:
         t = task.get("train") or {}
         if not isinstance(t.get("config"), str) or not isinstance(t.get("target_updates"), int):
             bad("train needs config and an integer target_updates")
-        try:
-            rf.Schedule.from_spec(t)
-        except (ValueError, TypeError) as e:
-            bad(str(e))
         src = task.get("source")
         if src is not None and not (isinstance(src, dict) and isinstance(src.get("run"), str)
                                     and NAME.match(src["run"]) and src["run"] != task["run"]
                                     and isinstance(src.get("update"), int)):
             bad("source names another run and the update of its checkpoint to start from")
+        try:
+            sched = rf.Schedule.from_spec(t)
+            if sched.eval_source and src is None:
+                raise ValueError("eval.source evaluates a source checkpoint, and the task has no source")
+            sched.check_start(src["update"] if src else 0, src is not None)
+        except (ValueError, TypeError) as e:
+            bad(str(e))
     else:
         e = task.get("eval") or {}
         if e.get("checkpoint") not in packages:

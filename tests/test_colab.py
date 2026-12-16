@@ -580,6 +580,67 @@ def test_a_source_checkpoint_is_not_evaluated_again(tmp_path):
     assert train.pending_evals(tmp_path, s, 9000) == [(9000, None)]
 
 
+def test_a_source_checkpoint_on_another_simulator_is_evaluated_first_when_asked(tmp_path):
+    from jimbomind import train
+    s = rf.Schedule.from_spec({"target_updates": 11000, "eval": {"every": 1000, "source": True}})
+    rf.append_jsonl(tmp_path / rf.CHECKPOINTS, {"update": 9000, "next_seed": 1, "kinds": [rf.SOURCE]})
+    rf.append_jsonl(tmp_path / rf.CHECKPOINTS, {"update": 10000, "next_seed": 2, "kinds": [rf.MILESTONE]})
+    assert train.pending_evals(tmp_path, s, 10000) == [(9000, None), (10000, None)]
+
+
+def _routine_eval(run_dir, update, wins, openings=10):
+    """A finished routine evaluation of `update` that won the openings numbered in `wins`."""
+    import zstandard
+
+    from jimbomind import train
+    out = run_dir / rf.eval_name(update)
+    out.mkdir(parents=True)
+    raw = "".join(json.dumps({"opening": {"id": f"o{i}"}, "won": i in wins}) + "\n" for i in range(openings))
+    (out / train.RECORDS_PACKED).write_bytes(zstandard.ZstdCompressor().compress(raw.encode()))
+    rf.append_jsonl(run_dir / rf.EVALS, {"update": update, "variant": None, "dir": rf.eval_name(update)})
+
+
+def test_the_early_stop_ends_at_the_second_reading_in_a_row_no_better_than_the_one_three_thousand_before(tmp_path):
+    pytest.importorskip("zstandard")
+    from jimbomind import train
+    s = rf.Schedule.from_spec({"target_updates": 20000, "eval": {"every": 1000, "source": True},
+                               "early_stop": {"from": 12000, "lag": 3000}})
+    wins = {9000: {0, 1, 2}, 10000: {0, 1, 2, 3}, 11000: {0, 1, 2, 3},
+            12000: {3, 4, 5},           # as many as 9,000 (other openings): no better
+            13000: {0, 1, 2, 3, 4},     # better than 10,000: the run of no-better readings starts over
+            14000: {0, 1, 2},           # worse than 11,000
+            15000: {7, 8, 9}}           # as many as 12,000: the second in a row
+    for u, w in wins.items():
+        _routine_eval(tmp_path, u, w)
+    assert train.early_stop_due(tmp_path, s, 14000) is None
+    assert train.early_stop_due(tmp_path, s, 16000) == {"update": 15000, "comparisons": [
+        {"update": 14000, "reference": 11000, "openings": 10, "win_difference": -1},
+        {"update": 15000, "reference": 12000, "openings": 10, "win_difference": 0}]}
+    _routine_eval(tmp_path, 16000, {0}, openings=9)
+    s1 = rf.Schedule.from_spec({"target_updates": 20000, "early_stop": {"from": 16000, "lag": 3000, "patience": 1}})
+    with pytest.raises(SystemExit, match="other openings"):
+        train.early_stop_due(tmp_path, s1, 16000)
+
+
+def test_an_early_stop_must_compare_with_readings_the_run_takes(tmp_path):
+    es = {"from": 12000, "lag": 3000}
+    rf.Schedule.from_spec({"target_updates": 20000, "early_stop": es}).check_start(0, False)
+    sourced = rf.Schedule.from_spec({"target_updates": 20000, "eval": {"source": True}, "early_stop": es})
+    sourced.check_start(9000, True)
+    with pytest.raises(ValueError, match="update 9000"):
+        sourced.check_start(10000, True)   # the reference precedes the run
+    with pytest.raises(ValueError, match="eval.every"):
+        rf.Schedule.from_spec({"target_updates": 20000, "early_stop": {"from": 12500, "lag": 3000}})
+    ctl, _, _ = make(tmp_path)
+    with pytest.raises(C.ControlError, match="eval.source"):   # the source's own reading came from elsewhere
+        ctl.submit(train_task(source={"run": "base", "update": 8},
+                              train={"eval": {"every": 4}, "early_stop": {"from": 12, "lag": 4}}))
+    with pytest.raises(C.ControlError, match="no source"):
+        ctl.submit(train_task(train={"eval": {"every": 4, "source": True}}))
+    with pytest.raises(C.ControlError, match="early_stop"):
+        ctl.submit(train_task(train={"early_stop": {"lag": 4}}))
+
+
 def test_continuity_of_a_run_from_a_source_counts_from_the_source_update(tmp_path):
     (tmp_path / rf.LOG).write_text("update,steps\n9,90\n10,100\n")
     rf.append_jsonl(tmp_path / rf.CHECKPOINTS, {"update": 8, "next_seed": 5})
