@@ -499,8 +499,9 @@ def test_a_grab_racing_another_account_runs_the_task_there_unless_that_account_h
                        race_colabs={"c": other}, grab_hours=0.001)
     busy = ctl.cfg.home / "controllers" / "c" / "state.json"
     busy.parent.mkdir(parents=True)
-    busy.write_text(json.dumps({"session": {"session": "x", "account": "c"}}))
-    assert not ctl.grab(train_task()) and other.assigned == []   # C9: account c already runs a task
+    for held in ({"session": "x", "account": "c"}, {"session": "x"}):   # the latter from a state without accounts
+        busy.write_text(json.dumps({"session": held}))
+        assert not ctl.grab(train_task()) and other.assigned == []   # C9: account c already runs a task
     busy.write_text(json.dumps({"session": None}))
     ctl.submit(train_task())
     assert ctl.run() == 0

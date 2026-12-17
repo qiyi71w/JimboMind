@@ -472,10 +472,11 @@ class Controller:
         return self.colabs[s.get("account", self.cfg.account)] if s else self.colab
 
     def account_busy(self, account: str) -> bool:
-        """C9: another controller holds a runtime on `account` (a session that names its account)."""
+        """C9: another controller holds a runtime on `account`. A session recorded without its account (a state from
+        before sessions named theirs) counts as on every account."""
         for p in (self.cfg.home / "controllers").glob("*/state.json"):
             s = _load_json(p, {}).get("session") if p.parent != self.dir else None
-            if s and s.get("account") == account:
+            if s and s.get("account", account) == account:
                 return True
         return False
 
