@@ -27,9 +27,9 @@ class FakeColab:
     """An account: runtimes are directories; usage charges `rate` CU an hour per runtime, plus `others` runtimes of
     another project at `other_rate` each. A runtime disappears `lose_after` seconds after it is assigned."""
 
-    def __init__(self, base, rate=36.0, balance=100.0, others=0, other_rate=5.0, lose_after=None):
+    def __init__(self, base, rate=36.0, balance=100.0, others=0, other_rate=5.0, lose_after=None, grant=True):
         self.base, self.rate, self.balance = Path(base), rate, balance
-        self.others, self.other_rate, self.lose_after = others, other_rate, lose_after
+        self.others, self.other_rate, self.lose_after, self.grant = others, other_rate, lose_after, grant
         self.live, self.t = {}, time.time()
         self.assigned = []
 
@@ -44,6 +44,8 @@ class FakeColab:
 
     def new(self, name, gpu, high_mem=False):
         self._tick()
+        if not self.grant:
+            return "busy", ""
         root = self.base / name / "jm"
         root.mkdir(parents=True)
         self.live[name] = (root, time.time())
@@ -150,7 +152,7 @@ class FakeDrive:
 
 class Ctl(C.Controller):
     def new_connection(self, session):
-        return FakeConnection(self.colab, session)
+        return FakeConnection(self.colab_of(), session)
 
     def setup_env(self, task, envdir):
         return {"python": "3.12", "torch": "fake", "cuda_available": "True"}
@@ -160,7 +162,7 @@ class Ctl(C.Controller):
         return [sys.executable, str(FAKE_TRAINER), "--spec", f"{C.ROOT}/task/spec.json", "--runs", f"{C.ROOT}/runs"]
 
 
-def make(tmp_path, *, colab=None, drive=None, caps=None, cls=None, sleep=None, **cfg):
+def make(tmp_path, *, colab=None, drive=None, caps=None, cls=None, sleep=None, race_colabs=None, **cfg):
     if shutil.which("rsync") is None:
         pytest.skip("the controller pulls run directories with rsync")
     home = tmp_path / "home"
@@ -179,7 +181,7 @@ def make(tmp_path, *, colab=None, drive=None, caps=None, cls=None, sleep=None, *
     colab = colab or FakeColab(tmp_path / "runtimes")
     drive = drive or FakeDrive(tmp_path / "drive")
     sleep = sleep or (lambda s: time.sleep(min(s, 0.05)))
-    return (cls or Ctl)(conf, colab=colab, drive=drive, sleep=sleep), colab, drive
+    return (cls or Ctl)(conf, colab=colab, drive=drive, sleep=sleep, race_colabs=race_colabs), colab, drive
 
 
 def train_task(name="t", run="r", **extra):
@@ -487,6 +489,24 @@ def test_a_source_must_name_another_run_and_an_update(tmp_path):
     for bad in ({"run": "older"}, {"run": "r", "update": 8}, {"checkpoint": "ckpts/ckpt_u08000.pt"}):
         with pytest.raises(C.ControlError, match="source"):
             ctl.submit(train_task(source=bad))
+
+
+def test_a_grab_racing_another_account_runs_the_task_there_unless_that_account_holds_a_runtime(tmp_path):
+    (tmp_path / "c.json").write_text(json.dumps({"name": "c", "account": "c", "colab": "colab-c", "identity": "key",
+                                                 "home": "home", "drive": "fake:"}))
+    other = FakeColab(tmp_path / "runtimes-c")
+    ctl, own, _ = make(tmp_path, colab=FakeColab(tmp_path / "runtimes", grant=False), race=["c.json"],
+                       race_colabs={"c": other}, grab_hours=0.001)
+    busy = ctl.cfg.home / "controllers" / "c" / "state.json"
+    busy.parent.mkdir(parents=True)
+    busy.write_text(json.dumps({"session": {"session": "x", "account": "c"}}))
+    assert not ctl.grab(train_task()) and other.assigned == []   # C9: account c already runs a task
+    busy.write_text(json.dumps({"session": None}))
+    ctl.submit(train_task())
+    assert ctl.run() == 0
+    [s] = ctl.ledger.read()["sessions"]
+    assert s["account"] == "c" and other.assigned == [s["session"]] and own.assigned == [] and not other.live
+    assert json.loads((ctl.cfg.home / "runs/r/results.json").read_text())["outcome"] == "done"
 
 
 def test_an_evaluation_task_runs_the_aided_agent_masked_salted_in_workers_and_refuses_a_bad_configuration(tmp_path):

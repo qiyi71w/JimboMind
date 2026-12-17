@@ -79,7 +79,7 @@ python3 -m jimbomind.colab status|stop|resume|ledger --config <控制端配置>
 
 一件任务：
 
-1. **抢卡。** 按任务的 GPU 型号（不写为 CPU 运行时）分几路错开请求（`lanes`，默认 8 路，每路约 55 秒请求一次），先分到的留下，其余停掉。会话名以 `jimbomind-` 开头。下一件任务要别的型号时先放掉当前运行时。分到之后列不出会话时，先把分到的那台记进状态和账本，再停下等开发者。
+1. **抢卡。** 按任务的 GPU 型号（不写为 CPU 运行时）分几路错开请求（`lanes`，默认 8 路，每路约 55 秒请求一次），先分到的留下，其余停掉。会话名以 `jimbomind-` 开头。下一件任务要别的型号时先放掉当前运行时。分到之后列不出会话时，先把分到的那台记进状态和账本，再停下等开发者。控制端配置了 `race` 时，除了自己的账号，也用 `race` 中列出的控制端的账号各开同样多路请求；哪个账号先分到，任务就在那台运行时上跑，会话和扣费记在分到它的账号名下（会话丢失后重新抢卡时也一样）。某个账号上已经有别的控制端持有运行时时，这个账号的各路请求暂停，直到那台运行时放掉为止（C9）。
 2. **准备。** 记下 GPU、驱动、CUDA 和 Colab 镜像标签，与上一个会话不同时在结果里标出（`environment_changed`）；发包、核对哈希、装环境，记下 torch 等版本。
 3. **放回。** 运行时上还没有这个运行目录时，把服务器的镜像放回去，`ckpt.pt` 指向镜像里最新的检查点，再用同一条命令起驱动，从那里续训。
 4. **运行中。** 每 30 秒查一次进程和显存占用；有新检查点、新段或到同步间隔（默认 10 分钟）就把运行目录拉回服务器镜像，再传到 Drive 的 `runs/<运行名>/`（不传 `ckpt.pt`、`last.pt` 和评测打包前的原始记录），rclone 核对大小和哈希后，逐个核对每个检查点在 Drive 上的 SHA-256 与驱动记录的一致。
@@ -126,7 +126,7 @@ python3 -m jimbomind.colab status|stop|resume|ledger --config <控制端配置>
  "home": "<home>", "drive": "<remote>:<路径>", "rclone": "<rclone>", "policy": "release"}
 ```
 
-可选项：`idle_release_minutes`、`lanes`、`grab_hours`、`session_hours`、`sync_minutes`、`poll_seconds`、`usage_minutes`、`reconnect_seconds`、`stop_timeout_minutes`、`cap_margin_minutes`、`loss_limit`、`rate_guess`。
+可选项：`idle_release_minutes`、`lanes`、`grab_hours`、`session_hours`、`sync_minutes`、`poll_seconds`、`usage_minutes`、`reconnect_seconds`、`stop_timeout_minutes`、`cap_margin_minutes`、`loss_limit`、`rate_guess`、`race`（其他控制端配置文件的路径列表，相对于本配置文件，抢卡时也用这些账号请求）。
 
 训练任务：
 

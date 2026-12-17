@@ -1,5 +1,7 @@
 """The controller: runs the tasks of one Colab account's queue, one at a time on one runtime (C9 allows one task per
-account at a time; the two accounts' controllers run side by side and share the CU ledger and caps).
+account at a time; the two accounts' controllers run side by side and share the CU ledger and caps). With `race` a
+controller also requests runtimes on other controllers' accounts, keeps whichever is granted first, and runs its task
+there.
 
 For each task it holds a runtime of the task's GPU, prepares the environment from the archive (the code bundle and
 the simulator wheel, both checked by SHA-256 at both ends; nothing is built on the runtime), puts back the run
@@ -37,7 +39,7 @@ DEFAULTS = {
     "session_hours": 23.0, "sync_minutes": 10.0, "poll_seconds": 30.0, "usage_minutes": 5.0,
     "reconnect_seconds": 120.0, "stop_timeout_minutes": 40.0, "cap_margin_minutes": 10.0, "loss_limit": 2,
     "settle_seconds": 90.0, "upload_tries": 3, "upload_retry_seconds": 60.0, "rclone": "rclone", "python": "3.12",
-    "torch": "torch==2.15.0+cu132",
+    "torch": "torch==2.15.0+cu132", "race": [],
     "torch_index": "https://download.pytorch.org/whl/cu132",
     # Assumed hourly rates (CU) while a session's own is not measured yet: high on purpose, for the cap.
     "rate_guess": {"CPU": 0.2, "T4": 2.0, "L4": 2.5, "A100": 12.0, "G4": 12.0, "H100": 15.0, "default": 15.0},
@@ -174,6 +176,9 @@ class Config:
             raise ControlError("config: policy is release or hold")
         self.home = (base / self.home).resolve()
         self.identity = str((base / self.identity).resolve())
+        if not (isinstance(self.race, list) and all(isinstance(p, str) for p in self.race)):
+            raise ControlError("config: race lists other controllers' config files")
+        self.race = [str((base / p).resolve()) for p in self.race]
 
     @classmethod
     def load(cls, path) -> "Config":
@@ -254,12 +259,17 @@ def _save_json(path: Path, data) -> None:
 
 
 class Controller:
-    def __init__(self, cfg: Config, *, colab=None, drive=None, sleep=time.sleep, clock=time.time):
+    def __init__(self, cfg: Config, *, colab=None, drive=None, sleep=time.sleep, clock=time.time, race_colabs=None):
         self.cfg = cfg
         self.dir = cfg.control
         for sub in ("queue", "done", "ssh", "sessions"):
             (self.dir / sub).mkdir(parents=True, exist_ok=True)
         self.colab = colab or Colab(cfg.colab)
+        # Each account a grab requests on (the own one, then those of `race`): its colab CLI and the wrapper's path.
+        others = [Config.load(p) for p in cfg.race]
+        self.colabs = {cfg.account: self.colab,
+                       **{o.account: (race_colabs or {}).get(o.account) or Colab(o.colab) for o in others}}
+        self.wrappers = {cfg.account: cfg.colab, **{o.account: o.colab for o in others}}
         self.drive = drive or Drive(cfg.rclone, cfg.drive)
         self.ledger = L.Ledger(cfg.home / "ledger")
         self.sleep, self.clock = sleep, clock
@@ -396,7 +406,7 @@ class Controller:
                 self.sample_usage()
                 if self.queue() or (self.dir / "stop-requested").exists():
                     return self._loop()
-                listed = self.colab.sessions()
+                listed = self.colab_of().sessions()
                 if listed is not None and name not in listed:
                     self.session_gone("lost while idle")
                     return 0
@@ -456,9 +466,22 @@ class Controller:
 
     # ---- sessions ---------------------------------------------------------------------------------------------------
 
-    def sample_usage(self, s=None):
-        u = self.colab.usage()
+    def colab_of(self, s=None):
+        """The colab CLI of the account a session is on (the held one by default; the own account without one)."""
         s = s or self.state["session"]
+        return self.colabs[s.get("account", self.cfg.account)] if s else self.colab
+
+    def account_busy(self, account: str) -> bool:
+        """C9: another controller holds a runtime on `account` (a session that names its account)."""
+        for p in (self.cfg.home / "controllers").glob("*/state.json"):
+            s = _load_json(p, {}).get("session") if p.parent != self.dir else None
+            if s and s.get("account") == account:
+                return True
+        return False
+
+    def sample_usage(self, s=None):
+        s = s or self.state["session"]
+        u = self.colab_of(s).usage()
         if u is not None and s:
             with self.ledger.locked() as data:
                 try:
@@ -468,40 +491,49 @@ class Controller:
         return u
 
     def grab(self, task) -> bool:
-        """Staggered assignment requests in `lanes` lanes until one is granted; the others are stopped. The session
-        is entered in the ledger with the account's usage sampled just before its request."""
+        """Staggered assignment requests in `lanes` lanes on each account (the own one and those of `race`) until
+        one is granted; any other runtime this grab got is stopped. An account's lanes wait while another controller
+        holds a runtime on it (C9). The session is entered in the ledger on the account that granted it, with that
+        account's usage sampled just before its request."""
         gpu, high_mem = task.get("gpu"), bool(task.get("high_mem"))
         base = f"jimbomind-{self.cfg.name}-{secrets.token_hex(3)}"
         won, finished, lock = [], threading.Event(), threading.Lock()
         failures, auth = [], []
+        period = self.cfg.grab_period_seconds
 
-        def lane(n):
-            if finished.wait((n - 1) * self.cfg.grab_period_seconds / self.cfg.lanes):
+        def lane(account, n):
+            colab = self.colabs[account]
+            tag = "" if account == self.cfg.account else account
+            if finished.wait((n - 1) * period / self.cfg.lanes):
                 return
             attempt = 0
             while not finished.is_set():
-                attempt += 1
-                before = self.colab.usage()
                 began = time.monotonic()
-                name = f"{base}-{n}-{attempt}"
-                result, out = self.colab.new(name, gpu, high_mem)
-                with lock:
-                    if result == "ok":
-                        won.append((name, before, self.clock()))
-                        finished.set()
-                        return
-                    failures.append(result)
-                    if result == "auth":
-                        auth.append(out.strip()[-300:])
-                        finished.set()
-                        return
-                rest = self.cfg.grab_period_seconds - (time.monotonic() - began)
-                if finished.wait(max(0.0, rest + random.uniform(0, self.cfg.grab_period_seconds / 5))):
+                if not self.account_busy(account):
+                    attempt += 1
+                    before = colab.usage()
+                    name = f"{base}-{tag}{n}-{attempt}"
+                    result, out = colab.new(name, gpu, high_mem)
+                    with lock:
+                        if result == "ok":
+                            won.append((name, before, self.clock(), account))
+                            finished.set()
+                            return
+                        failures.append(result)
+                        if result == "auth":
+                            auth.append(out.strip()[-300:])
+                            finished.set()
+                            return
+                rest = period - (time.monotonic() - began)
+                if finished.wait(max(0.0, rest + random.uniform(0, period / 5))):
                     return
 
         started = self.clock()
-        log(f"grabbing a {gpu or 'CPU'} runtime ({base})")
-        lanes = [threading.Thread(target=lane, args=(n,), daemon=True) for n in range(1, self.cfg.lanes + 1)]
+        accounts = list(self.colabs)
+        log(f"grabbing a {gpu or 'CPU'} runtime ({base})"
+            + (f" on {', '.join(accounts)}" if len(accounts) > 1 else ""))
+        lanes = [threading.Thread(target=lane, args=(a, n), daemon=True)
+                 for a in accounts for n in range(1, self.cfg.lanes + 1)]
         for t in lanes:
             t.start()
         while any(t.is_alive() for t in lanes):
@@ -510,43 +542,52 @@ class Controller:
             self.sleep(1)
         if auth:
             raise AuthError(f"Colab authorisation failed: {auth[0]}")
-        listed = None
-        for _ in range(5):
-            listed = self.colab.sessions()
-            if listed is not None:
-                break
-            self.sleep(10)
-        if listed is None and not won:
+        listed = {}
+        for a in accounts:
+            for _ in range(5):
+                listed[a] = self.colabs[a].sessions()
+                if listed[a] is not None:
+                    break
+                self.sleep(10)
+        unlisted = any(v is None for v in listed.values())
+        if unlisted and not won:
             raise ControlError(f"cannot list sessions after grabbing ({base}); check Colab for runtimes still billed")
-        ours = [won[0][0]] if listed is None else [n for n in listed if n.startswith(f"{base}-")]
-        keep = won[0][0] if won and won[0][0] in ours else (ours[0] if ours else None)
-        for n in ours:
-            if n != keep:
-                self.colab.stop(n)
+        ours = [(a, n) for a in accounts
+                for n in (listed[a] if listed[a] is not None else [w[0] for w in won if w[3] == a])
+                if n.startswith(f"{base}-")]
+        first = (won[0][3], won[0][0]) if won else None
+        keep = first if first in ours else (ours[0] if ours else None)
+        for a, n in ours:
+            if (a, n) != keep:
+                self.colabs[a].stop(n)
         if keep is None:
             return False
-        before = won[0][1] if won and won[0][0] == keep else None   # None: no usage sample before the request
+        account, name = keep
+        before = won[0][1] if first == keep else None   # None: no usage sample before the request
         assigned = won[0][2] if won else self.clock()
-        s = {"session": keep, "gpu": gpu, "assigned_at": assigned, "grab_seconds": round(assigned - started, 1),
-             "grab_failures": len(failures), "prepared": [], "task_start": {}}
+        s = {"session": name, "account": account, "gpu": gpu, "assigned_at": assigned,
+             "grab_seconds": round(assigned - started, 1), "grab_failures": len(failures), "prepared": [],
+             "task_start": {}}
         self.state["session"] = s
         self.save()
         with self.ledger.locked() as data:   # charged to the task from the assignment, setup included
-            data["sessions"].append({"session": keep, "account": self.cfg.account, "controller": self.cfg.name,
+            data["sessions"].append({"session": name, "account": account, "controller": self.cfg.name,
                                      "gpu": gpu, "assigned_at": assigned,
                                      "before": {k: getattr(before, k, None) for k in ("balance", "rate",
                                                                                        "assignments")},
                                      "tasks": [{"task": task["name"], "run": task["run"], "start": assigned,
                                                 "pool": task.get("cap_pool")}]})
-        log(f"holding {keep} after {assigned - started:.0f} s, {len(failures)} refusals")
+        log(f"holding {name}" + (f" on {account}" if len(accounts) > 1 else "")
+            + f" after {assigned - started:.0f} s, {len(failures)} refusals")
         self.sample_usage()
-        if listed is None:
-            raise ControlError(f"cannot list sessions after grabbing ({base}): holding {keep}; other requests of "
+        if unlisted:
+            raise ControlError(f"cannot list sessions after grabbing ({base}): holding {name}; other requests of "
                                f"this grab may still be billed, check Colab")
         return True
 
     def new_connection(self, session: str) -> Connection:
-        return Connection(self.cfg.colab, self.cfg.identity, session, self.dir / "ssh" / f"{session[-24:]}.sock",
+        return Connection(self.wrappers[(self.state["session"] or {}).get("account", self.cfg.account)],
+                          self.cfg.identity, session, self.dir / "ssh" / f"{session[-24:]}.sock",
                           self.dir / "sessions" / session / "ssh.log")
 
     def connect(self) -> bool:
@@ -556,7 +597,7 @@ class Controller:
         self.conn = self.conn or self.new_connection(s["session"])
         deadline, tries = time.monotonic() + self.cfg.reconnect_seconds, 0
         while time.monotonic() < deadline:
-            listed = self.colab.sessions()
+            listed = self.colab_of().sessions()
             if listed is not None and s["session"] not in listed:
                 return False
             if listed is not None and self.conn.open(min(60.0, max(1.0, deadline - time.monotonic())),
@@ -575,8 +616,8 @@ class Controller:
             self.conn.close()
             self.conn = None
         for _ in range(5):
-            self.colab.stop(s["session"])
-            listed = self.colab.sessions()
+            self.colab_of(s).stop(s["session"])
+            listed = self.colab_of(s).sessions()
             if listed is not None and s["session"] not in listed:
                 break
             self.sleep(10)
@@ -588,7 +629,7 @@ class Controller:
         s = self.state["session"]
         ended = self.clock()
         self.sleep(self.cfg.settle_seconds)   # let the account's balance and rate settle
-        u = self.colab.usage()
+        u = self.colab_of(s).usage()
         runs = []
         with self.ledger.locked() as data:
             try:
@@ -977,7 +1018,7 @@ class Controller:
         self.event(task, "controlled interruption: stopping the runtime", progress=p)
         self.conn.close()
         self.conn = None
-        self.colab.stop(s["session"])
+        self.colab_of(s).stop(s["session"])
         return "lost", "controlled interruption"
 
     # ---- mirror, Drive, retention -----------------------------------------------------------------------------------
