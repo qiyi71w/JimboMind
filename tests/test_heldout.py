@@ -648,3 +648,26 @@ def test_phase_one_cannot_be_rerun_once_the_batch_is_consumed(env):
     heldout.consume(env.store, n)
     with pytest.raises(Refused, match="committed"):
         heldout.preflight_phase1(env.store, n, **env.phase1_inputs(n, invariance=[]))
+
+
+def test_same_network_can_measure_pure_again_without_consuming_another_claim(env):
+    from jimbomind import review_bundle
+
+    pure = identity("shared")
+    pure["inference"] = {"aids": []}
+    claim = "pure-model-above-best-public"
+    first = env.new(["above-best-public", claim], {"evaluated": identity("shared", 64), "pure_model": pure})
+    env.ready(first)
+    heldout.consume(env.store, first)
+    assert heldout.preflight_phase2(env.store, first, gate=env.gate(first), venue="vanilla")["passed"]
+    for name in ("above-best-public", claim):
+        heldout.record_result(env.store, first, name, False, [{"what": "score"}])
+    second = env.new(["above-best-public"], {"evaluated": identity("shared", 128), "pure_model": pure})
+    env.ready(second)
+    heldout.consume(env.store, second)
+    assert len(heldout.batch_keys(env.store.load(second))) == 1
+    assert env.status(first, claim) == heldout.NOT_PASSED
+    heldout.void(env.store, first, "invariance-difference", [{"what": "difference"}])
+    history = review_bundle._history(env.store, second, {"claims": {"above-best-public": {"passed": True}}})
+    assert set(history) == {str(first), str(second)}
+    assert history[str(first)][claim]["timeline"] == [heldout.IN_PROGRESS, heldout.NOT_PASSED, heldout.VOID]

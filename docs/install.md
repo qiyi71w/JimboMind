@@ -5,7 +5,7 @@
 - Linux x86_64，Python ≥ 3.12，[uv](https://docs.astral.sh/uv/)，构建 wheel 时需要 Docker。
 - 模拟器：本项目的 AnteZero 分叉 [`qiyi71w/antezero`](https://github.com/qiyi71w/antezero)，提交 `87d4e9eba272127c11b2db6f1b9263d88450d36d`。它在上游 `4475dad` 之上改了这几处：训练开局只用训练桶种子；封装层能交出局面副本（`BalatroCoreEnv.game()`），也能原地重抽隐藏信息（`resample_hidden_into`），能在给定的局面上开局（`reset_game_into`）并复制自身（`clone`），局面能读写上一手牌的得分、筹码与倍率（`Game.last_hand`，局面导出里没有这几项）；封装层观测中的本底注优惠券要等商店展示后才给出，石头牌不给点数和花色（大理石小丑生成的石头牌，点数花色随机，玩家看不到）；另有三处规则按原版改正（Familiar、Grim、Incantation 生成的牌不算加入牌组，摧毁时不刷新减益；小丑栏满时可以在商店里买下立即使用 Ankh，钱花掉、牌没了；每局第一个商店必有的 Buffoon 包按未改动的原版发 `p_buffoon_normal_1` 或 `_2` 画面变体，上游总发 `_1`）。观测的布局和维度与上游相同。Rust 扩展 `antezero_sim` 在本机 manylinux 容器中编成一份 `abi3` wheel；运行版本记为"分叉提交 + 该 wheel 的 SHA-256"。wheel 不进仓库。
 - 智能体代码：同一提交的 `antezero-agent` Python 包（网络结构与检查点格式，与上游 `4475dad` 相同），从 Git 直接安装，不带依赖（它声明的 `wandb` 等训练依赖评测用不到）。
-- 智能体进程需要 `torch`（`jimbomind[agent]`）。
+- `jimbomind[agent]` 安装智能体需要的 `torch` 和本机解包评测记录需要的 `zstandard`。
 
 ## 构建模拟器 wheel
 

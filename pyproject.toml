@@ -13,7 +13,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # The agent process: the AnteZero network runs on torch.
-agent = ["torch>=2.9"]
+agent = ["torch>=2.9", "zstandard>=0.22"]
 # The training driver (jimbomind.train): AnteZero's trainer reads YAML configs; evaluation records are packed with zstd.
 train = ["torch>=2.9", "pyyaml>=6.0", "zstandard>=0.22"]
 

@@ -1,8 +1,10 @@
 """Private, self-contained evidence. Publish only after independent review and approval."""
 import json
+import math
 from pathlib import Path
 
-from . import claims, gate, heldout as h, panel, provenance, records, versions
+from . import agent, claims, harness, pairing, panel, provenance, records, versions
+from . import heldout as h
 from .formal_worker import save
 from .heldout import EVALUATED, PURE_MODEL, Refused
 from .simenv import EvalSettings
@@ -23,6 +25,35 @@ def unpack(out):
 
     raw = zstandard.ZstdDecompressor().decompress((out / "records.jsonl.zst").read_bytes())
     h._write(out / records.RECORDS, raw)
+
+
+def venue(seconds, sampled, total):
+    hours = seconds * total / sampled / 3600
+    if not math.isfinite(hours) or hours <= 0:
+        raise Refused("missing gate timing")
+    return {"vanilla_seconds": seconds, "estimated_machine_hours": hours,
+            "venue": "vanilla" if hours <= 24 else "simulator"}
+
+
+def paired_gate(sim, van, version, p, parallelism):
+    report = pairing.pair(sim, van, version)
+    del report["simulator_run"], report["vanilla_run"]
+    games = report["games"]
+    # Wall time includes inference, bridging and retries. Occupied slot seconds at full capacity exclude idle tails.
+    seconds = sum(r["wall_seconds"] for r in records.read(van).by_id.values()) / parallelism
+    material = [g["id"] for g in games if g["flip"] or any(
+        d["kind"] != "pack_variant" for d in g["rule_deviations"])]
+    report.update(panel={"name": p.name, "sha256": p.sha256}, passed=report["gate"]["passed"],
+                  parallelism=parallelism, material_deviations=material, **venue(seconds, len(games), len(p.openings)))
+    return report
+
+
+def valid_budget(record):
+    compute = record["compute"]
+    if compute["budgeted"]["units"] <= compute["budget"] + harness.BUDGET_TOLERANCE:
+        return True
+    return (record["ending"] == records.AGENT_FAULT and not record["won"]
+            and (record["fault"] or {}).get("kind") == "budget_exceeded")
 
 
 def outcomes(runs, agents, p, salt, version):
@@ -48,7 +79,7 @@ def outcomes(runs, agents, p, salt, version):
             if (not r or not h._record_matches(r, o.index, vars(o), run) or r["opening"]["panel"] != p.name
                     or r["run_version"] != version or type(r["won"]) is not bool or r["ending"] == records.INTERFACE
                     or r["compute"]["budget"] != a["identity"]["budget"]
-                    or r["compute"]["budgeted"]["units"] > r["compute"]["budget"] + 1e-9
+                    or not valid_budget(r)
                     or (simulator and (not r["gpu"] or r["gpu"] == "cpu"))):
                 raise Refused(f"{role}: invalid record or unresolved interface deviation for opening {o.index}")
             scores[role][o.id] = (o.deck, r["won"])
@@ -64,7 +95,11 @@ def _history(store, n, results):
             status = attempt["status"]
             if number == n:
                 status = h.PASSED if results["claims"][name]["passed"] else h.NOT_PASSED
-            history.setdefault(str(number), {})[name] = {"agent": entry["agent_sha256"], "status": status}
+            timeline = [event["status"] for event in attempt["history"]]
+            if number == n:
+                timeline.append(status)
+            history.setdefault(str(number), {})[name] = {
+                "agent": entry["agent_sha256"], "status": status, "timeline": timeline}
     return history
 
 
@@ -104,8 +139,16 @@ def build(store, n, report, results, runs, weights, plan, trial):
                         versions.sha256_file(p) == ev["sha256"] for p in work.rglob(ev["path"]) if root not in p.parents):
                     raise Refused("changed check or gate evidence")
         save(root / f"phase{phase}.json", doc)
+    frozen_weights = h._read_json(work / "binding.json")["weights"]
+    for repair in (work / "repairs").glob("*/repair.json"):
+        proof = h._read_json(repair)
+        for ev in [proof["fix"], *proof.get("fixtures", [])]:
+            ev["path"] = Path(ev["path"]).name
+        save(root / "repairs" / repair.parent.name / repair.name, proof)
     for role, path in weights.items():
         h._write(root / "weights" / f"{role}.pt", path.read_bytes())
+        if versions.sha256_file(root / "weights" / f"{role}.pt") != frozen_weights[role]:
+            raise Refused("checkpoint changed while evaluating")
         for check in ("invariance.json", "roundtrip.json"):
             h._write(root / "checks" / role / check, (work / "checks" / role / check).read_bytes())
     sources = {"gate-vanilla": work / "gate-vanilla", "gate-simulator": work / "gate-simulator"}
@@ -138,8 +181,9 @@ def _validate(root):
         if check["phase"] != phase or not check["passed"] or not all(i["passed"] for i in check["items"]):
             raise Refused("failed preflight")
     report = h._read_json(root / "gate.json")
-    if (not report["passed"] or report["gate"] != gate.decide(report["games"]) or not report["gate"]["passed"]
-            or report["agent"] != agents[EVALUATED]["identity"] or report["panel"]["sha256"] != p.sha256):
+    replayed = paired_gate(root / "gate-simulator", root / "gate-vanilla", report["simulator_version"], p,
+                           report["parallelism"])
+    if report != replayed or not report["passed"] or report["agent"] != agents[EVALUATED]["identity"]:
         raise Refused("invalid paired gate")
     ids = {g["id"] for g in report["games"]}
     per_deck, extra = divmod(len(ids), len(panel.DECKS))
@@ -156,6 +200,8 @@ def _validate(root):
                 or any(sample.by_id[g["id"]]["won"] != g[key] for g in report["games"])):
             raise Refused("gate records do not match")
     if report["venue"] == "vanilla":
+        if any(g["class"] == "interface" for g in report["games"]):
+            raise Refused("unresolved vanilla interface deviation")
         full = records.read(root / EVALUATED).by_id
         if any(full.get(oid) != record for oid, record in sample.by_id.items()):
             raise Refused("vanilla gate games missing from the full run")
@@ -170,8 +216,11 @@ def _validate(root):
         if role == PURE_MODEL and frozen == agents[EVALUATED]:
             continue
         runs[role] = root / role
-        if not (root / "weights" / f"{role}.pt").stat().st_size:
-            raise Refused("missing weights")
+        import torch
+
+        model = torch.load(root / "weights" / f"{role}.pt", weights_only=True, map_location="cpu")["model"]
+        if agent.weights_sha256(model) != frozen["identity"]["weights_sha256"]:
+            raise Refused("checkpoint weights differ from the frozen agent")
         for name in ("invariance.json", "roundtrip.json"):
             check = h._read_json(root / "checks" / role / name)
             if (not check["passed"] or check["agent"] != frozen["identity"] or check["salt"] != h.check_salt(salt)

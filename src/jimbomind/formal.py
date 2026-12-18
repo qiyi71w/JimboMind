@@ -1,11 +1,12 @@
 """Single-writer, resumable formal evaluation. All state stays in the private batch directory."""
 import argparse
 import fcntl
-import math
+import json
 import secrets
 from pathlib import Path
 
-from . import agent, claims, harness, heldout as h, pairing, panel, records, review_bundle, vanilla, versions
+from . import agent, claims, harness, panel, records, review_bundle, vanilla, versions
+from . import heldout as h
 from .formal_worker import command, save
 from .heldout import EVALUATED, PURE_MODEL, Refused
 from .simenv import EvalSettings
@@ -70,27 +71,6 @@ def sample(p, count, trial):
     return selected
 
 
-def venue(seconds, sampled, total):
-    hours = seconds * total / sampled / 3600
-    if not math.isfinite(hours) or hours <= 0:
-        raise Refused("missing gate timing")
-    return {"vanilla_seconds": seconds, "estimated_machine_hours": hours,
-            "venue": "vanilla" if hours <= 24 else "simulator"}
-
-
-def paired_gate(sim, van, version, p, parallelism):
-    report = pairing.pair(sim, van, version)
-    del report["simulator_run"], report["vanilla_run"]
-    games = report["games"]
-    # Wall time includes inference, bridging and retries. Occupied slot seconds at full capacity exclude idle tails.
-    seconds = sum(r["wall_seconds"] for r in records.read(van).by_id.values()) / parallelism
-    material = [g["id"] for g in games if g["flip"] or any(
-        d["kind"] != "pack_variant" for d in g["rule_deviations"])]
-    report.update(panel={"name": p.name, "sha256": p.sha256}, passed=report["gate"]["passed"],
-                  parallelism=parallelism, material_deviations=material, **venue(seconds, len(games), len(p.openings)))
-    return report
-
-
 def check_inputs(rec, plan):
     agents = dict(rec["agents"])
     main = agents[EVALUATED]
@@ -104,7 +84,7 @@ def check_inputs(rec, plan):
         raise Refused("the pure model must disable all aids on the same network and action layer")
     commands, weights = {}, {}
     for role, frozen in agents.items():
-        if role == PURE_MODEL and pure == main:
+        if role == PURE_MODEL and pure["identity"] == main["identity"]:
             continue
         spec = plan["players"][role]
         cmd = command(spec["checkpoint"], spec.get("inference"), frozen["action_layer"]["reorder_mask"])
@@ -138,6 +118,53 @@ def phase_one(store, n, work, plan, version, identity, roles):
                                manual_confirmation=plan["manual_confirmation"], parity_identity=work / "identity.json")
     if not first["passed"]:
         raise Refused("phase 1 failed: " + str([i for i in first["items"] if not i["passed"]]))
+
+
+def retry_interfaces(work, plan, binding, identity):
+    """Only a diagnosed interface failure permits invalidating already played vanilla games."""
+    prior = h._read_json(work / "binding.json")
+    changed = prior != binding
+    if changed and (prior | {"original": binding["original"]}) != binding:
+        raise Refused("cannot change the gate or version on resume")
+    gate = work / "gate.json"
+    report = h._read_json(gate) if gate.exists() else None
+    bad = {}
+    if report and report["passed"] and report["venue"] == "vanilla":
+        bad[work / "gate-vanilla"] = {g["id"] for g in report["games"] if g["class"] == "interface"}
+        for path in (work / "vanilla").glob("*/records.jsonl"):
+            bad[path.parent] = {k for k, r in records.read(path.parent).by_id.items()
+                                if r["ending"] == records.INTERFACE}
+    if not any(bad.values()):
+        if changed:
+            raise Refused("cannot change the gate or version on resume")
+        return
+    if not plan.get("interface_fix"):
+        raise Refused("repair the vanilla interface and supply interface_fix evidence before retrying")
+    proof = {"fix": h.evidence(plan["interface_fix"]), "previous": prior}
+    if changed:
+        # A new bridge invalidates all vanilla samples, not the frozen simulator games.
+        save(work / "identity.json", identity)
+        _, proof["fixtures"] = h._check_fixtures(plan["fixtures_run"], work / "identity.json",
+                                                plan["manual_confirmation"])
+    archive = work / "repairs" / secrets.token_hex(8)
+    save(archive / "repair.json", proof)
+    if changed:
+        for name in ("gate-vanilla", "vanilla"):
+            if (work / name).exists():
+                (work / name).rename(archive / name)
+        save(work / "binding.json", binding)
+    else:
+        for path, ids in bad.items():
+            if not ids:
+                continue
+            records.drop_partial_tail(path)
+            data = records.read(path)
+            if data.malformed or data.duplicates:
+                raise Refused("cannot repair ambiguous records")
+            save(archive / path.name / "invalid.json", [r for k, r in data.by_id.items() if k in ids])
+            h._write(path / records.RECORDS, b"".join(json.dumps(r).encode() + b"\n"
+                                                    for k, r in data.by_id.items() if k not in ids))
+    gate.rename(archive / gate.name)
 
 
 def evaluate(store, n, plan):
@@ -196,8 +223,8 @@ def _run(store, n, plan, work, trial):
         if rec["state"] == h.COMMITTED:
             phase_one(store, n, work, plan, version, identity, commands)
             save(work / "binding.json", binding)
-        elif h._read_json(work / "binding.json") != binding:
-            raise Refused("cannot change the gate or version on resume")
+        else:
+            retry_interfaces(work, plan, binding, identity)
         h.consume(store, n, [h.evidence(path) for path in plan.get("fix_evidence", [])])
         p = panel.load_panel(manifest)
         selected = sample(p, count, trial)
@@ -224,9 +251,11 @@ def _run(store, n, plan, work, trial):
                     not h._record_matches(data.by_id[o.id], o.index, vars(o), run) for o in selected)):
                 raise Refused("incomplete or mismatched gate records")
         gate_path = work / "gate.json"
-        report = paired_gate(sim, van, version, p, min(len(selected), parallel))
+        report = review_bundle.paired_gate(sim, van, version, p, min(len(selected), parallel))
         save(gate_path, report)
         target = report["venue"]
+        if report["passed"] and target == "vanilla" and any(g["class"] == "interface" for g in report["games"]):
+            raise Refused("repair the vanilla interface and supply interface_fix evidence before retrying")
         second = h.preflight_phase2(store, n, gate=gate_path, venue=target, admission_run=plan.get("admission_run"),
                                     sim_wheel=plan["wheel"])
         if not second["passed"]:

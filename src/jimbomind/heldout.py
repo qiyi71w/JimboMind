@@ -345,6 +345,9 @@ def new_batch(store: Store, claims, dev_runs: dict, *, per_deck=PER_DECK, size_a
     if not claims or unknown or len(set(claims)) != len(claims):
         raise Refused(f"claims must be distinct, of {', '.join(CLAIMS)}; got {claims}")
     roles = {EVALUATED} | {CLAIMS[c] for c in claims} | ({PREVIOUS} if "better-than-previous" in claims else set())
+    # Measure the pure model on the same openings even when its claim has already had its one chance.
+    if PURE_MODEL in dev_runs:
+        roles.add(PURE_MODEL)
     if set(dev_runs) != roles:
         raise Refused(f"these claims need development runs of exactly: {', '.join(sorted(roles))}")
 

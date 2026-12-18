@@ -342,6 +342,7 @@ def _worker(w, run_dir, panel, openings, agent_cmd, settings, run_version, batch
 _STOP = (KeyboardInterrupt, SystemExit)
 
 
+BUDGET_TOLERANCE = 1e-6
 _UNITS, _OUTSIDE = budget.USAGE.index("units"), budget.USAGE.index("outside_seconds")
 
 
@@ -520,7 +521,7 @@ def _play(run_dir, run, panel, pending, agent, settings, run_version, batch, env
                     if p < 0:
                         break
                     picks.append(int(p))
-                if g.usage[_UNITS] > units + 1e-6:
+                if g.usage[_UNITS] > units + BUDGET_TOLERANCE:
                     finish(s, records.AGENT_FAULT, final_ante=g.judge.ante,
                            fault={"class": "agent", "kind": "budget_exceeded",
                                   "message": f"used {g.usage[_UNITS]:.6g} units of a {units:.6g}-unit budget"})
