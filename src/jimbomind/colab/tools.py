@@ -16,6 +16,7 @@ from pathlib import Path
 SSH_HOST = "root@colab-runtime"
 AUTH_ERROR = re.compile(r"HTTP 40[13]|Enter the authorization code")
 TOO_MANY = re.compile(r"HTTP 412|TooManyAssignments")
+REFUSED = re.compile(r"^\[colab\] (?:Allocation refused \(precondition failed\)\.|Backend rejected accelerator ')", re.M)
 SESSION_LINE = re.compile(r"^\[([^\]\s]+)\]", re.MULTILINE)
 BALANCE = re.compile(r"Current balance\D*([0-9.]+)")
 RATE = re.compile(r"Usage rate\D*([0-9.]+)")
@@ -64,7 +65,7 @@ class Colab:
                               timeout=timeout, env=env)
 
     def new(self, name: str, gpu: str | None, high_mem: bool = False) -> tuple[str, str]:
-        """One assignment request: ok, auth, too_many (the account holds as many runtimes as it may) or busy."""
+        """One request: ok, auth, too_many, refused, or busy (outcome unknown)."""
         args = ["new", "-s", name, *(["--gpu", gpu] if gpu else []), *(["--high-mem"] if high_mem else [])]
         try:
             done = self._run(*args, timeout=self.request_seconds)
@@ -77,6 +78,8 @@ class Colab:
             return "auth", out
         if TOO_MANY.search(out):
             return "too_many", out
+        if REFUSED.search(done.stderr):
+            return "refused", out
         return "busy", out
 
     def sessions(self) -> list | None:

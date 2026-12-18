@@ -76,11 +76,7 @@ def cmd_stop(a):
 
 
 def cmd_resume(a):
-    c = Controller(Config.load(a.config))
-    c.state["halted"] = None
-    c.state["losses"] = {"run": None, "count": 0}
-    c.save()
-    (c.dir / "stop-requested").unlink(missing_ok=True)
+    Controller(Config.load(a.config)).resume()
     print("resumed: start the controller again")
 
 

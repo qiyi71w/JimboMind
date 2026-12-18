@@ -36,12 +36,14 @@ class Ledger:
         self.path = self.dir / LEDGER
 
     @contextlib.contextmanager
-    def locked(self):
-        """The ledger, read under an exclusive lock and written back atomically when the block ends."""
+    def locked(self, *, write=True):
+        """Exclusive across controllers, including reservations that update controller state only."""
         with open(self.dir / "ledger.lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             data = json.loads(self.path.read_text()) if self.path.exists() else _empty()
             yield data
+            if not write:
+                return
             tmp = self.dir / f".{LEDGER}.tmp"
             tmp.write_text(json.dumps(data, indent=1) + "\n")
             os.replace(tmp, self.path)

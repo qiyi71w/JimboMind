@@ -20,7 +20,7 @@ import pytest
 from jimbomind import runfiles as rf
 from jimbomind.colab import control as C
 from jimbomind.colab import ledger as L
-from jimbomind.colab.tools import SSH_HOST, RemoteError, Usage
+from jimbomind.colab.tools import SSH_HOST, Colab, RemoteError, Usage
 
 FAKE_TRAINER = Path(__file__).parent / "agents" / "fake_trainer.py"
 
@@ -47,7 +47,7 @@ class FakeColab:
     def new(self, name, gpu, high_mem=False):
         self._tick()
         if not self.grant:
-            return "busy", ""
+            return "too_many", ""
         root = self.base / name / "jm"
         root.mkdir(parents=True)
         self.live[name] = (root, time.time())
@@ -497,7 +497,8 @@ def racing_controllers(tmp_path, own, other):
     config = {"name": "c", "account": "c", "colab": "colab-c", "identity": "key", "home": "home",
               "drive": "fake:", "settle_seconds": 0, "grab_hours": 0.0002, "lanes": 1, "grab_period_seconds": 0.05}
     (tmp_path / "c.json").write_text(json.dumps(config))
-    ctl, _, drive = make(tmp_path, colab=own, race=["c.json"], race_colabs={"c": other}, grab_hours=0.0002)
+    ctl, _, drive = make(tmp_path, colab=own, race=["c.json"], race_colabs={"c": other}, grab_hours=0.0002,
+                         caps={"segment-1": 1000, "other": 1000})
     return ctl, Ctl(C.Config(config, tmp_path), colab=other, drive=drive, sleep=ctl.sleep)
 
 
@@ -512,27 +513,34 @@ def test_two_queues_can_hold_different_accounts(tmp_path):
     sibling.release("done")
 
 
-def test_two_queues_granted_the_same_account_only_run_one_task(tmp_path):
-    ready = threading.Barrier(2, timeout=5)
+def test_two_queues_reserve_before_requesting_the_same_account(tmp_path):
+    requesting, proceed = threading.Event(), threading.Event()
 
     class Shared(FakeColab):
         def new(self, *args):
-            result = super().new(*args)
-            ready.wait()
-            return result
+            if not requesting.is_set():
+                requesting.set()
+                assert proceed.wait(5)
+            return super().new(*args)
 
     other = Shared(tmp_path / "shared")
-    queues = racing_controllers(tmp_path, FakeColab(tmp_path / "own", grant=False), other)
+    ctl, sibling = racing_controllers(tmp_path, FakeColab(tmp_path / "own", grant=False), other)
     with concurrent.futures.ThreadPoolExecutor() as pool:
-        grants = [pool.submit(ctl.grab, train_task(str(i), str(i))) for i, ctl in enumerate(queues)]
-        assert sorted(g.result() for g in grants) == [False, True]
-    winner, = (ctl for ctl in queues if ctl.state["session"])
-    assert list(other.live) == [winner.state["session"]["session"]]
-    winner.release("done")
-    rows = winner.ledger.read()["sessions"]
-    assert {s["session"] for s in rows} == set(other.assigned)
-    assert {s["tasks"][0]["task"] for s in rows} == {"0", "1"}
-    assert all(s["account"] == "c" and s["charge_method"] != "balance" for s in rows)
+        first = pool.submit(ctl.grab, train_task())
+        try:
+            assert requesting.wait(5)
+            assert not sibling.grab(train_task("u", "u"))
+            assert not other.assigned
+        finally:
+            proceed.set()
+        assert first.result()
+    assert list(other.live) == [ctl.state["session"]["session"]]
+    ctl.release("done")
+    assert sibling.grab(train_task("u", "u"))
+    sibling.release("done")
+    rows = ctl.ledger.read()["sessions"]
+    assert [s["tasks"][0]["task"] for s in rows] == ["t", "u"]
+    assert all(s["account"] == "c" and "charge" in s for s in rows)
 
 
 @pytest.mark.parametrize("failure", ["auth", "listing", "stop", None])
@@ -903,13 +911,175 @@ class SecondSetupFails(Ctl):
         return super().setup_env(task, envdir)
 
 
-@pytest.mark.parametrize("granted", [True, False])
-def test_restart_reconciles_a_timed_out_request_before_processing_the_queue(tmp_path, granted):
+def test_restart_after_a_definite_refusal_can_request_again(tmp_path):
+    ctl, account, drive = make(tmp_path)
+    ctl.state["grab"] = {"requests": {}, "task": train_task()}
+    ctl.save()
+    restarted = Ctl(ctl.cfg, colab=account, drive=drive, sleep=ctl.sleep)
+    assert restarted.run() == 0
+    assert restarted.grab(train_task())
+    restarted.release("done")
+    row, = restarted.ledger.read()["sessions"]
+    assert [row["session"]] == account.assigned
+
+
+@pytest.mark.parametrize("diagnostic", ["[colab] Allocation refused (precondition failed). This can mean too many "
+                                        "active sessions, or a temporary usage or capacity limit for the requested runtime.",
+                                        "[colab] Backend rejected accelerator 'L4'."])
+def test_explicit_refusal_retries_even_when_another_project_is_spending(tmp_path, diagnostic):
+    class Refused(Colab):
+        def _run(self, *args, **kwargs):
+            return subprocess.CompletedProcess(args, 1, "", diagnostic)
+
+    class Shared(FakeColab):
+        attempts = 0
+
+        def new(self, *args):
+            self.attempts += 1
+            if self.attempts == 1:
+                self.balance -= 0.1
+                return Refused("unused").new(*args)
+            return super().new(*args)
+
+        def sessions(self):
+            return ["other-project", *super().sessions()]
+
+    ctl, account, _ = make(tmp_path, colab=Shared(tmp_path / "own", others=1), grab_hours=0.001)
+    assert ctl.grab(train_task())
+    ctl.release("done")
+    row, = ctl.ledger.read()["sessions"]
+    assert account.attempts == 2 and [row["session"]] == account.assigned
+    assert row["charge_method"] == "rate" and "grab" not in ctl.state
+
+
+def test_service_unavailable_does_not_confirm_a_refusal():
+    class Unavailable(Colab):
+        def _run(self, *args, **kwargs):
+            return subprocess.CompletedProcess(args, 1, "", "[colab] Backend returned HTTP 503 while allocating L4.")
+
+    assert Unavailable("unused").new("request", "L4")[0] == "busy"
+
+
+def test_transient_listing_failure_still_allows_a_retry_within_the_deadline(tmp_path):
+    class Transient(FakeColab):
+        listing_failed = False
+
+        def new(self, *args):
+            if not self.listing_failed:
+                return "busy", "connection lost"
+            return super().new(*args)
+
+        def sessions(self):
+            if not self.listing_failed:
+                self.listing_failed = True
+                return None
+            return super().sessions()
+
+    ctl, account, _ = make(tmp_path, colab=Transient(tmp_path / "own"), grab_hours=0.001)
+    assert ctl.grab(train_task())
+    ctl.release("done")
+    row, = ctl.ledger.read()["sessions"]
+    assert [row["session"]] == account.assigned and not account.live
+
+
+@pytest.mark.parametrize("reply", ["timeout", "connection lost"])
+def test_pending_account_blocks_a_second_queue_until_restart_settles_it(tmp_path, reply):
     class LostReply(FakeColab):
         blind = True
 
         def new(self, *args):
-            if granted and not self.assigned:
+            if not self.blind:
+                return super().new(*args)
+            if not self.assigned:
+                super().new(*args)
+            return "busy", reply
+
+        def sessions(self):
+            return None if self.blind else super().sessions()
+
+        def stop(self, name):
+            self._tick()
+            super().stop(name)
+
+    other = LostReply(tmp_path / "shared")
+    ctl, sibling = racing_controllers(tmp_path, FakeColab(tmp_path / "own", grant=False), other)
+    restarted = Ctl(ctl.cfg, colab=ctl.colab, race_colabs={"c": other}, drive=ctl.drive, sleep=ctl.sleep)
+    ctl.submit(train_task())
+    assert ctl.run() == 1 and len(other.live) == 1
+    other.blind = False
+    restarted.resume()
+    second = train_task("u", "u", cap_pool="other")
+    assert not sibling.grab(second)
+    assert len(other.assigned) == 1
+    (ctl.dir / "stop-requested").touch()
+    assert restarted.run() == 1 and not other.live
+    assert sibling.grab(second)
+    sibling.release("done")
+    data = ctl.ledger.read()
+    a, b = data["sessions"]
+    assert [a["session"], b["session"]] == other.assigned
+    assert a["charge"] > 0 and a["ended_at"] <= b["assigned_at"]
+    assert L.spend(data, time.time(), {}, pool="segment-1") == pytest.approx(a["charge"])
+    assert L.spend(data, time.time(), {}, pool="other") == pytest.approx(b["charge"])
+    assert L.spend(data, time.time(), {}) == pytest.approx(100 - other.balance, abs=0.0002)
+
+
+def test_waiting_queue_checks_the_pool_again_at_handover(tmp_path):
+    other = FakeColab(tmp_path / "shared")
+    ctl, sibling = racing_controllers(tmp_path, FakeColab(tmp_path / "own", grant=False), other)
+    assert ctl.grab(train_task())
+    (ctl.cfg.home / "ledger/caps.json").write_text(json.dumps({"pools": {"segment-1": 50}}))
+    waiting = threading.Event()
+
+    def wait(seconds):
+        waiting.set()
+        time.sleep(min(0.01, seconds))
+
+    sibling.sleep = wait
+    sibling.submit(train_task("u", "u"))
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        run = pool.submit(sibling.run)
+        assert waiting.wait(5)
+        other.balance -= 50
+        ctl.release("done")
+        assert run.result() == 1
+    assert "pool segment-1 cap" in sibling.state["halted"]
+    assert len(other.assigned) == 1
+
+
+def test_recovery_excludes_a_settled_overlap_from_an_older_controller(tmp_path):
+    ctl, account, _ = make(tmp_path)
+    before = account.usage()
+    start = time.time() - 10
+    account.new("delayed", "L4")
+    account.balance -= 1.0
+    ctl.state["grab"] = {"task": train_task(), "requests": {"delayed": {
+        "account": "main", "requested_at": start, "before": vars(before)}}}
+    ctl.save()
+    with ctl.ledger.locked() as data:
+        data["sessions"].append({"session": "sibling", "account": "main", "charge": 1.0,
+                                 "assigned_at": start + 1, "ended_at": start + 9})
+    assert ctl.run() == 0 and not account.live
+    settled, recovered = ctl.ledger.read()["sessions"]
+    assert settled["charge"] == 1.0 and recovered["charge_method"] == "rate"
+    assert recovered["charge"] == pytest.approx((recovered["ended_at"] - start) * account.rate / 3600, abs=0.0001)
+
+
+def test_resume_cannot_overwrite_a_running_controllers_reservations(tmp_path):
+    ctl, _, _ = make(tmp_path)
+    with open(ctl.dir / "control.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(C.ControlError, match="running"):
+            ctl.resume()
+
+
+@pytest.mark.parametrize("outcome", ["live", "gone", "refused"])
+def test_restart_reconciles_a_timed_out_request_before_processing_the_queue(tmp_path, outcome):
+    class LostReply(FakeColab):
+        blind = True
+
+        def new(self, *args):
+            if outcome != "refused" and not self.assigned:
                 super().new(*args)
             return "busy", "timeout"
 
@@ -921,6 +1091,9 @@ def test_restart_reconciles_a_timed_out_request_before_processing_the_queue(tmp_
     ctl.submit(train_task())
     assert ctl.run() == 1
     account.blind = False
+    if outcome == "gone":
+        account.balance -= 1
+        account.stop(account.assigned[0])
     ctl.state["halted"] = None
     ctl.save()
     (ctl.dir / "stop-requested").touch()
@@ -928,13 +1101,19 @@ def test_restart_reconciles_a_timed_out_request_before_processing_the_queue(tmp_
     assert restarted.run() == 1
     assert not account.live
     rows = ctl.ledger.read()["sessions"]
-    if granted:
+    if outcome == "gone":
+        assert "cannot verify" in restarted.state["halted"]
+        pending = restarted.state["grab"]
+        assert list(pending["requests"]) == account.assigned and pending["task"]["cap_pool"] == "segment-1"
+        assert rows == []
+    elif outcome == "live":
         row, = rows
         assert row["session"] == account.assigned[0] and row["account"] == "main" and row["charge"] > 0
         task, = row["tasks"]
         assert (task["task"], task["run"], task["pool"]) == ("t", "r", "segment-1")
     else:
         assert rows == []
+        assert "grab" not in restarted.state
 
 
 def test_a_runtime_granted_while_colab_cannot_list_sessions_stays_on_record(tmp_path):
