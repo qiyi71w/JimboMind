@@ -166,6 +166,19 @@
 
 自然结束的局（通关、落败、卡死）可以只凭记录重放：用记录中的开局和评测设置新开一局，依次执行记录的动作，再由判定器判定。`jimbomind replay <run> --sim-wheel <wheel>` 逐局比较结局、胜负、终局底注、卡死标记和动作数。模拟器版本与记录不同时，命令拒绝重放。故障局不保证能重放出相同的终局。
 
+### 按盲注追溯失利
+
+`jimbomind stages RUN --sim-wheel WHEEL --records-sha256 DIGEST --out DIR` 从完整开发面板重放原动作。`DIGEST` 取冻结时登记的 `records.jsonl` 的 SHA-256。命令核对已安装的准入版本、开局、智能体身份、动作层（开启无效重排屏蔽）和评测设置。轨迹或终局不符时停止。它不调用网络，不能验证换过运行条件的智能体仍会选同一动作。实战对照另核对配置、权重、精度、动作层、版本、面板和运行条件。
+所有开局都须能自然重放，且败局能归入一次实际挑战。若在挑战外卡死，普通重放仍可核对终局，阶段诊断则停止，不把这次失败归给相邻盲注。
+
+每次研究使用独立的私有目录。`--workers N` 指定进程数；`--per-deck K` 可先给每副前 K 局测速（`prefix.json`），去掉该参数在同目录补齐剩余局。`timing` 只计本次新增局和决策，耗时含输入核对、重放和逐局归档。完整结果见 `report.json`：
+
+- `stages` 按牌组、底注和盲注列出到达、跳过和实际挑战次数，`bosses` 再按挑战时公开的 Boss 分组。自动开打也算挑战；跳盲不进挑战分母。`loss_share` 为当关失败数除以该副全部开局数，`failure_rate` 除以当关挑战数，无挑战时为 `null`。
+- `windows` 统计到达窗口的开局数。`early` 合并黑、星云、红、蓝牌第 1–3 底注，`middle` 覆盖全牌组第 5–6 底注，`late` 覆盖等离子牌第 6–8 底注。`union` 对三个窗口按开局去重。要算在这些窗口失利的开局数，从 `visits` 中筛出窗口内 `outcome` 为 `failed` 的记录，再按面板序号去重。
+- 降底注的优惠券可能让玩家再次挑战同一底注的盲注，甚至回到第 0 底注。按实际显示的底注逐次统计，重访不增加开局分母。
+- `means` 分当关失败、过关后仍输、最终通关，对比出牌和弃牌次数、进场时及回看窗口起点的现金、小丑和消耗牌数量。差异是追查线索，不能据终局认定选错的时点。
+- 用面板序号查 `N.json` 的 `visits`，按从零开始、左闭右开的 `[start, stop)` 取 `N.jsonl.gz` 中当关决策。每行保留决策前的[可见局面](visible-state.md)、合法动作编号、选牌规格 `picks`（最少、最多、首张候选位图）和原动作（含选牌顺序）。完整选牌顺序的合法性须用原绑定动作层核验。从 `ante_start`、`previous_start` 分别回看本底注和上一底注的商店、跳盲与构筑；`window_entry` 已有的差距沿更早的行追溯。局内历史只读此前各行，不能把结局或未来行交给智能体。
+
 ## 末手漏过关诊断
 
 `jimbomind last-hand RUN --sim-wheel WHEEL [--sim-commit SHA]` 离线检查一次运行的败局里有没有[末手漏过关](../GLOSSARY.md)，只用 CPU，不需要智能体和网络。每局按记录绑定的模拟器版本、动作层（含 `reorder_mask`）和评测设置，从开局重放记录的动作；已安装的模拟器（`--sim-wheel` 的 wheel 与 `--sim-commit` 给出的分叉提交，默认是当前钉定的提交）与运行的版本不同时，命令拒绝运行。所以检查旧版本跑出的运行，要先装上那次运行的 wheel。
@@ -235,6 +248,7 @@ jimbomind report RUN [--json]
 jimbomind paired RUN_A RUN_B [--json]
 jimbomind contrast [--json] -- WEIGHT:RUN WEIGHT:RUN ...
 jimbomind replay RUN --sim-wheel WHEEL [--ids ID ...] [--verbose]
+jimbomind stages RUN --sim-wheel WHEEL --records-sha256 DIGEST --out DIR [--workers N] [--per-deck K]
 jimbomind last-hand RUN --sim-wheel WHEEL [--sim-commit SHA] [--worlds 16] [--ids ID ...] [--out FILE] [--json]
 jimbomind panel [--out FILE]
 jimbomind init-checkpoint --out FILE [--seed N]
