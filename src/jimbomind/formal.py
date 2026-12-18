@@ -5,7 +5,7 @@ import json
 import secrets
 from pathlib import Path
 
-from . import agent, claims, harness, panel, records, review_bundle, vanilla, versions
+from . import agent, harness, panel, records, review_bundle, vanilla, versions
 from . import heldout as h
 from .formal_worker import command, save
 from .heldout import EVALUATED, PURE_MODEL, Refused
@@ -308,8 +308,7 @@ def _run(store, n, plan, work, trial):
     finally:
         envs.close()
     runs.setdefault(PURE_MODEL, runs[EVALUATED])
-    outcomes = review_bundle.outcomes(runs, agents, p, run_salt, version if target == "simulator" else original)
-    results = claims.decide(rec["claims"], outcomes)
+    results = review_bundle.full_results(runs, agents, p, run_salt, report[target + "_version"], rec["claims"])
     return review_bundle.build(store, n, report, results, runs, weights, plan, trial)
 
 

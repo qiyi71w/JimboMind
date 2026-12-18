@@ -9,6 +9,10 @@ from .formal_worker import save
 from .heldout import EVALUATED, PURE_MODEL, Refused
 from .simenv import EvalSettings
 
+_LEGACY_FORMAT = "formal-review-v1"
+_REVIEW_FORMAT = "formal-review-v2"
+_TIME_FIELDS = ("primitive_seconds", "outside_seconds", "wall_seconds")
+
 
 def reuse(sample, target):
     """Seed a new full run with the matching games. The harness binds the full selection on first launch."""
@@ -56,11 +60,31 @@ def valid_budget(record):
             and (record["fault"] or {}).get("kind") == "budget_exceeded")
 
 
-def outcomes(runs, agents, p, salt, version):
+def _add_timing(by_gpu, record, role, index):
+    compute = record["compute"]
+    times = compute.get("primitive_seconds"), compute.get("outside_seconds"), record.get("wall_seconds")
+    replays = record.get("replays")
+    gpu = record.get("gpu")
+    if (any(type(value) not in (int, float) or not 0 <= value < math.inf for value in times)
+            or type(replays) is not int or replays < 0 or (gpu is not None and (not isinstance(gpu, str) or not gpu))):
+        raise Refused(f"{role}: invalid timing or GPU for opening {index}")
+    device = gpu if gpu is not None else "unknown"
+    if device not in by_gpu:
+        by_gpu[device] = dict.fromkeys((*_TIME_FIELDS, "recorded_attempts", "replays_without_inference_timing"), 0)
+    bucket = by_gpu[device]
+    for key, value in zip(_TIME_FIELDS, times):
+        bucket[key] += value
+    bucket["recorded_attempts"] += 1
+    bucket["replays_without_inference_timing"] += replays
+
+
+def full_results(runs, agents, p, salt, version, requested_claims, *, include_timing=True):
+    """Recompute claim results and, for current reviews, timings from the bound full runs."""
     scores = {}
+    timing = {}
+    pure_alias = runs[PURE_MODEL] == runs[EVALUATED]
     for role, path in runs.items():
-        if role == PURE_MODEL and path == runs[EVALUATED]:
-            scores[role] = scores[EVALUATED]
+        if role == PURE_MODEL and pure_alias:
             continue
         run = h._read_json(path / "run.json")
         a = agents[role]
@@ -74,6 +98,7 @@ def outcomes(runs, agents, p, salt, version):
                 or data.duplicates or data.malformed or len(data.by_id) != len(p.openings)):
             raise Refused(f"{role}: incomplete or mismatched full run")
         scores[role] = {}
+        by_gpu = {}
         for o in p.openings:
             r = data.by_id.get(o.id)
             if (not r or not h._record_matches(r, o.index, vars(o), run) or r["opening"]["panel"] != p.name
@@ -83,7 +108,22 @@ def outcomes(runs, agents, p, salt, version):
                     or (simulator and (not r["gpu"] or r["gpu"] == "cpu"))):
                 raise Refused(f"{role}: invalid record or unresolved interface deviation for opening {o.index}")
             scores[role][o.id] = (o.deck, r["won"])
-    return scores
+            if include_timing:
+                _add_timing(by_gpu, r, role, o.index)
+        if include_timing:
+            for bucket in by_gpu.values():
+                for key in _TIME_FIELDS:
+                    bucket[key] = round(bucket[key], 6)
+                bucket["inference_seconds"] = round(bucket["primitive_seconds"] + bucket["outside_seconds"], 6)
+            timing[role] = {"by_gpu": by_gpu}
+    if pure_alias:
+        scores[PURE_MODEL] = scores[EVALUATED]
+        if include_timing:
+            timing[PURE_MODEL] = {"same_run_as": EVALUATED}
+    results = claims.decide(requested_claims, scores)
+    if include_timing:
+        results["timing"] = {"inference_coverage": "recorded_attempt", "by_role": timing}
+    return results
 
 
 def _history(store, n, results):
@@ -158,13 +198,13 @@ def build(store, n, report, results, runs, weights, plan, trial):
     for key, directory in sources.items():
         for name in ("run.json", records.RECORDS):
             h._write(root / key / name, (directory / name).read_bytes())
-    index = {"format": "formal-review-v1", "files": _hashes(root)}
-    _validate(root)
+    index = {"format": _REVIEW_FORMAT, "files": _hashes(root)}
+    _validate(root, _REVIEW_FORMAT)
     save(root / "index.json", index)
     return root
 
 
-def _validate(root):
+def _validate(root, review_format):
     context = h._read_json(root / "context.json")
     doc = h._read_json(root / "commitment.json")
     manifest = root / "openings.json"
@@ -237,9 +277,15 @@ def _validate(root):
                 raise Refused("invalid check")
     runs.setdefault(PURE_MODEL, runs[EVALUATED])
     version = report[report["venue"] + "_version"]
-    scores = outcomes(runs, agents, p, h.eval_salt(salt), version)
-    if claims.decide(doc["claims"], scores) != h._read_json(root / "results.json"):
-        raise Refused("scores or claims disagree with records")
+    include_timing = review_format == _REVIEW_FORMAT
+    expected = full_results(runs, agents, p, h.eval_salt(salt), version, doc["claims"], include_timing=include_timing)
+    actual = h._read_json(root / "results.json")
+    if include_timing:
+        # JSON equality also distinguishes boolean values from numeric totals and counts.
+        expected, actual = (json.dumps(value, sort_keys=True) for value in (expected, actual))
+    if expected != actual:
+        raise Refused("scores, claims or timing disagree with records" if include_timing else
+                      "scores or claims disagree with records")
     if (context["screened_candidates"] < 1 or context["evaluation_count"] != len(context["formal_evaluations"])
             or context["multiple_comparison_correction"] or h._read_json(root / "inventory.json") !=
             provenance.inventory(agents[EVALUATED]["action_layer"]["reorder_mask"])):
@@ -248,6 +294,6 @@ def _validate(root):
 
 def verify(root):
     index = json.loads((root / "index.json").read_text())
-    if index["format"] != "formal-review-v1" or index["files"] != _hashes(root):
+    if index["format"] not in (_LEGACY_FORMAT, _REVIEW_FORMAT) or index["files"] != _hashes(root):
         raise Refused("review bundle contents differ from the index")
-    _validate(root)
+    _validate(root, index["format"])

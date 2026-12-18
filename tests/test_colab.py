@@ -615,6 +615,94 @@ def test_a_grab_racing_another_account_runs_the_task_there_unless_that_account_h
     assert json.loads((ctl.cfg.home / "runs/r/results.json").read_text())["outcome"] == "done"
 
 
+@pytest.mark.parametrize("mask", [True, False])
+def test_eval_submission_checks_explicit_inference_mask_before_queueing(tmp_path, mask):
+    ctl, colab, _ = make(tmp_path)
+    cfg = {"budget": 1056, "aids": ["lookahead"], "reorder_mask": not mask}
+    ev = {"checkpoint": "sim.whl", "inference": cfg}
+    if mask:
+        ev["reorder_mask"] = True
+    task = dict(name="a", kind="eval", run="a", gpu="G4", bundle="bundle.tar.gz", wheel="sim.whl",
+                cap_pool="segment-1", eval=ev)
+    with pytest.raises(C.ControlError, match="reorder_mask"):
+        ctl.submit(task)
+    assert not ctl.queue() and not colab.assigned
+    cfg["reorder_mask"] = mask
+    assert json.loads(ctl.submit(task).read_text())["eval"] == ev
+
+
+class EvalCtl(Ctl):
+    def setup_env(self, task, envdir):
+        self.conn.run(f"mkdir -p {envdir}/.venv/bin; ln -sf {shlex.quote(sys.executable)} {envdir}/.venv/bin/python")
+        return super().setup_env(task, envdir)
+
+    def command(self, task, envdir):
+        # Only a restored first record lets the next run finish.
+        return ["bash", "-c", r"""
+mkdir -p "$1" && cd "$1" || exit 1
+echo '{"openings":{"count":2}}' > run.json
+if [ ! -f records.jsonl ]; then
+    echo '{"opening":{"id":1}}' > records.jsonl
+    exit 1
+fi
+if [ "$(wc -l < records.jsonl)" = 1 ]; then echo '{"opening":{"id":2}}' >> records.jsonl; fi
+""", "eval", f"{C.ROOT}/runs/{task['run']}"]
+
+
+def test_eval_resumes_raw_and_retires_it_only_after_archive_verification(tmp_path, monkeypatch):
+    zstd = pytest.importorskip("zstandard")
+    ctl, _, drive = make(tmp_path, cls=EvalCtl)
+    task = dict(name="a", kind="eval", run="a", gpu="G4", bundle="bundle.tar.gz", wheel="sim.whl",
+                cap_pool="segment-1", eval={"checkpoint": "sim.whl"})
+    ctl.submit(task)
+    mirror = ctl.run_dir(task) / "mirror"
+    raw = mirror / "records.jsonl"
+    packed = mirror / "records.jsonl.zst"
+    assert ctl.run() != 0
+    assert ctl.progress(task) == 1 and raw.exists() and not packed.exists()
+    with monkeypatch.context() as patch:
+        patch.setattr(C, "EVAL_PACK_SCRIPT", C.EVAL_PACK_SCRIPT + "echo damaged > records.jsonl.zst")
+        ctl.resume()
+        assert ctl.run() != 0 and ctl.queue()
+        assert raw.exists() and raw.name in drive.files("runs/a")
+    drive.corrupt.add(packed.name)
+    ctl.resume()
+    assert ctl.run() != 0 and ctl.queue()
+    assert raw.exists() and raw.name in drive.files("runs/a")
+    expected = raw.read_bytes()
+    assert list(map(json.loads, expected.splitlines())) == [{"opening": {"id": i}} for i in (1, 2)]
+    drive.corrupt.clear()
+    ctl.resume()
+    assert ctl.run() == 0 and not ctl.queue()
+    for root in (mirror, drive.base / "runs/a"):
+        assert not (root / raw.name).exists()
+        assert zstd.ZstdDecompressor().decompress((root / packed.name).read_bytes()) == expected
+    assert ctl.progress(task) == 2
+    assert ctl.results(task)["records"] == {"count": 2, "duplicates": 0, "malformed": 0, "expected": 2,
+                                            "packed_sha256": rf.sha256_file(packed)}
+    ctl.submit({**task, "name": "again"})
+    saved = ctl.results(task)["records"]
+
+    def failed_setup(task, envdir):
+        raise RemoteError("setup interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ctl, "setup_env", failed_setup)
+        assert ctl.run() != 0 and ctl.queue()
+        assert ctl.progress(task) == 2 and ctl.results(task)["records"] == saved
+        assert json.loads((drive.base / "reports/a/results.json").read_text())["records"] == saved
+    # Same opening IDs, still valid zstd, but not the bytes we verified.
+    verified = packed.read_bytes()
+    packed.write_bytes(zstd.ZstdCompressor().compress(expected.replace(b'{"opening"', b'{"altered":true,"opening"')))
+    ctl.resume()
+    assert ctl.run() != 0 and ctl.queue()
+    assert (drive.base / "runs/a" / packed.name).read_bytes() == verified
+    assert ctl.results(task)["records"] == saved
+    packed.write_bytes(verified)
+    ctl.resume()
+    assert ctl.run() == 0 and ctl.progress(task) == 2
+
+
 def test_an_evaluation_task_runs_the_aided_agent_masked_salted_in_workers_and_refuses_a_bad_configuration(tmp_path):
     packages = {"bundle.tar.gz": {}, "sim.whl": {}, "n1.pt": {}}
     ev = {"checkpoint": "n1.pt", "reorder_mask": True, "salt": "ab" * 16, "workers": 12,

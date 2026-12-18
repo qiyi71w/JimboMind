@@ -10,7 +10,7 @@ from collections import Counter
 from pathlib import Path
 
 from . import records, stats
-from .harness import RUN_FILE
+from .harness import PER_DECISION, RUN_FILE
 from .panel import DECKS
 from .simenv import EvalSettings
 
@@ -64,7 +64,8 @@ def build_report(run_dir) -> dict:
         "max_actions": max((r["n_actions"] for r in rs), default=None),
         "gpu": sorted({r["gpu"] for r in rs if r["gpu"]}),
         # Runs from before the counting primitives (record-v1) recorded no use of them.
-        "compute": _compute(rs) if run["record_format"] == records.RECORD_FORMAT else None,
+        "compute": _compute(rs, run.get("agent_calls") == PER_DECISION)
+        if run["record_format"] == records.RECORD_FORMAT else None,
         "reorder_mask_check": mask_check_summary(rs) if run["action_layer"]["reorder_mask"] else None,
         "agent": run["agent"], "run_version": run["run_version"], "action_layer": run["action_layer"],
         "eval_settings": run["eval_settings"], "judge": run["judge"],
@@ -93,22 +94,51 @@ def mask_check_summary(rs) -> dict:
             "games_checks_stopped_count": sum(bool(c["broken"]) for _, c in cs)}
 
 
-def _all_attempts(c):
-    """(decisions, decisions over the outside-primitive limit, longest time outside) of a game over all its attempts,
-    those lost to environment faults included. Records written before lost attempts' timing was kept have only their
-    decisions; their timing is the recorded attempt's."""
-    a = c["all_attempts"]
-    return (a["decisions"], a.get("decisions_over_outside_limit", c["decisions_over_outside_limit"]),
-            a.get("max_outside_seconds", c["max_outside_seconds"]))
+def _legacy_reply_counts(record, per_decision):
+    """Convert legacy action counts to (all replies, timed replies) before combining games."""
+    c = record["compute"]
+    actions = c["decisions"]
+    total = c["all_attempts"]["decisions"]
+    if per_decision and (record.get("fault") or {}).get("kind") == "agent_failure":
+        # Legacy calls were charged only after all slots replied. An interrupted round could
+        # discard replies already received in other slots, leaving no count or timing for them.
+        return None, actions
+    if (record.get("fault") or {}).get("kind") == "budget_exceeded":
+        # The writer timed the rejected reply, then stopped before counting it in either field.
+        return total + 1, actions + 1
+    if record["ending"] != records.ENV_FAULT or total == actions:
+        return total, actions
+
+    # A failed step's reply is already in total, but only successful steps appear in actions.
+    # If the failure preceded a reply, all extra decisions belong to discarded attempts.
+    if c["first_forwards"] > actions or c["decisions_over_outside_limit"] > actions:
+        return total, actions + 1
+    if not actions:
+        usage = (c["primitive_seconds"], c["outside_seconds"], c["max_outside_seconds"], c["refused_calls"])
+        return total, int(any(usage) or any(c["budgeted"].values()))
+    return total, None  # The recorded timing could all belong to the successful steps.
 
 
-def _compute(rs) -> dict:
-    """The computation of a run's games: units used against the budget, refused primitive calls, and the decisions
-    whose wall time outside the primitives was over the limit (on the machine and GPU the run names), counted over
-    every attempt."""
+def _outside_timing(record, per_decision):
+    """Total decisions, timed decisions, over-limit decisions, and longest time outside the primitives."""
+    c = record["compute"]
+    attempts = c["all_attempts"]
+    if "decisions_over_outside_limit" in attempts and "max_outside_seconds" in attempts:
+        total = timed = attempts["decisions"]
+        timing = attempts
+    else:
+        total, timed = _legacy_reply_counts(record, per_decision)
+        timing = c
+    return total, timed, timing["decisions_over_outside_limit"], timing["max_outside_seconds"]
+
+
+def _compute(rs, per_decision) -> dict:
+    """Budget use, refused primitive calls, and outside-primitive wall time, with its coverage across attempts."""
     cs = [r["compute"] for r in rs]
     units = [c["budgeted"]["units"] for c in cs]
-    every = [_all_attempts(c) for c in cs]
+    timing = [_outside_timing(r, per_decision) for r in rs]
+    total = None if any(t[0] is None for t in timing) else sum(t[0] for t in timing)
+    timed = None if any(t[1] is None for t in timing) else sum(t[1] for t in timing)
     return {
         "budget": cs[0]["budget"] if cs else None,
         "decisions": sum(c["decisions"] for c in cs),
@@ -120,10 +150,11 @@ def _compute(rs) -> dict:
         "simulator_calls": sum(c["budgeted"]["simulator_calls"] for c in cs),
         "refused_calls": sum(c["refused_calls"] for c in cs),
         "outside_limit_seconds": cs[0]["outside_limit_seconds"] if cs else None,
-        "decisions_all_attempts": sum(e[0] for e in every),
-        "decisions_over_outside_limit": sum(e[1] for e in every),
-        "games_over_outside_limit": sum(e[1] > 0 for e in every),
-        "max_outside_seconds": max((e[2] for e in every), default=None),
+        "decisions_all_attempts": total,
+        "decisions_with_outside_timing": timed,
+        "decisions_over_outside_limit": sum(t[2] for t in timing),
+        "games_over_outside_limit": sum(t[2] > 0 for t in timing),
+        "max_outside_seconds": max((t[3] for t in timing), default=None) if timed != 0 or not total else None,
     }
 
 
@@ -193,13 +224,24 @@ def render(rep: dict) -> str:
                  f"env faults {len(rep['env_faults'])}  softlocks {rep['softlocks']}  "
                  f"replayed {rep['replayed_games']}")
     c = rep["compute"]
-    if c and c["decisions"]:
+    if c and c["decisions_all_attempts"] != 0:
         lines.append(f"budget {c['budget']} units/game  used per game: mean {c['mean_units']:.4g}, max "
                      f"{c['max_units']:.4g}  refused calls {c['refused_calls']}")
-        lines.append(f"decisions over the {1000 * c['outside_limit_seconds']:.0f} ms outside-primitive limit: "
-                     f"{c['decisions_over_outside_limit']} of {c['decisions_all_attempts']} (in "
-                     f"{c['games_over_outside_limit']} games, every attempt; max {1000 * c['max_outside_seconds']:.1f} "
-                     "ms)")
+        total, timed = c["decisions_all_attempts"], c["decisions_with_outside_timing"]
+        label = f"decisions over the {1000 * c['outside_limit_seconds']:.0f} ms outside-primitive limit: "
+        if total is None:
+            lines.append(f"{label}{c['decisions_over_outside_limit']} recorded (total decisions and timing coverage "
+                         "unknown after interrupted per-decision calls)")
+        elif timed is None:
+            lines.append(f"{label}{c['decisions_over_outside_limit']} recorded (timing coverage unknown for "
+                         f"{total} decisions; max {1000 * c['max_outside_seconds']:.1f} ms)")
+        elif not timed:
+            lines.append(f"{label}timing unavailable for all {total} decisions")
+        else:
+            denominator, scope = (str(timed), "every attempt") if timed == total else (
+                f"{timed} timed decisions", f"{total - timed} decisions from prior attempts lack timing")
+            lines.append(f"{label}{c['decisions_over_outside_limit']} of {denominator} (in "
+                         f"{c['games_over_outside_limit']} games, {scope}; max {1000 * c['max_outside_seconds']:.1f} ms)")
     m = rep.get("reorder_mask_check")
     if m:
         lines.append(render_mask_check(m))

@@ -63,3 +63,9 @@ python -m jimbomind.formal_worker simulate --request simulation.json --manifest 
 只有完整分母才能判定。主成绩与纯模型分别以 95% 下界严格高于 35.3% 为准；50% 要求下界至少 50%；与上一版比较要求同批配对差下界严格为正。区间只表示开局抽样误差。
 
 `evaluation/review/` 内含承诺、盐和清单、权重、身份、检查结果、配对和逐局记录、清单与历史。`results.json` 给出分牌组和总体区间、声明判定与措辞。用 `python -m jimbomind.formal verify DIR` 核对文件摘要、身份和记录并重算结果。`index.json` 的摘要须另行保存核对；同目录索引只检查完整性，不证明来源。复核成功后正式结果按声明分别登记。揭示和降为开发面板仍按[留出批流程](heldout.md)操作。复核包在批准前保持私有，公开任何材料前单独审阅路径、披露范围与许可。
+
+新复核包（`formal-review-v2`）的 `results.json` 另列 `timing`。`by_role` 下各独立运行按逐局记录的设备型号分组。模拟器整批评测必须记录 GPU；原版场地还允许 `cpu`，未标明设备时归入 `unknown`。角色共用同一运行时只用 `same_run_as` 指向实际运行的角色，不重复累计。
+
+每组的 `inference_seconds` 是记录留存的单次尝试中，计时原语内的 `primitive_seconds` 与原语外的 `outside_seconds` 之和。`recorded_attempts` 包括以故障记负的尝试；`replays_without_inference_timing` 另计此前因环境故障而重放、没有保存推理总秒数的尝试。不估算缺失的时间，也不计独立的把关样本或已被替换的记录；沿用到正式整批的原版把关局只计一次。`wall_seconds` 单列逐局墙钟的和，含推理、环境和已记入墙钟的重放，并非纯环境耗时或机器实际用时。
+
+复核会用逐局记录重算这些汇总。已有 `formal-review-v1` 复核包仍按原格式验证。

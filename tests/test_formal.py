@@ -1,6 +1,11 @@
+import hashlib
+import json
+
 import pytest
 
-from jimbomind import formal, heldout, panel, records, review_bundle
+from conftest import make_deck_panel
+from jimbomind import agent, formal, harness, heldout, panel, records, review_bundle, visible
+from jimbomind.simenv import EvalSettings
 
 
 def test_gate_uses_committed_indices_and_only_rehearses_at_two():
@@ -94,3 +99,133 @@ def test_replacement_requires_same_game_and_new_smoke_before_invalidation(tmp_pa
             formal.retry_interfaces(tmp_path, plan, {"original": {"vanilla": game, "bridge": "new"}}, {})
         assert (tmp_path / "gate.json").exists()
         assert heldout._read_json(tmp_path / "binding.json") == prior
+
+
+def _timed_run(path, p, frozen, salt, version, timings):
+    settings = EvalSettings(action_limit=frozen["action_limit"])
+    bindings = {"agent": frozen["identity"], "eval_settings": settings.eval_settings(),
+                "action_layer": frozen["action_layer"], "run_version": version,
+                "visible_state": visible.FORMAT, "judge": harness.JUDGE_VERSION}
+    formal.save(path / "run.json", {**bindings, "salt": salt, "panel": {"name": p.name, "sha256": p.sha256},
+                                   "agent_calls": harness.PER_DECISION, "openings": {"count": len(p.openings)}})
+    for i, o in enumerate(p.openings):
+        gpu, primitive, outside, wall, replays = timings[i % len(timings)]
+        r = {**bindings, "record_format": records.RECORD_FORMAT, "gpu": gpu, "replays": replays,
+             "opening": {"id": o.id, "panel": p.name, "deck": o.deck, "seed": o.seed, "index": o.index},
+             "agent_seed": harness.agent_seed(bytes.fromhex(salt), o.index), "won": False,
+             "ending": records.AGENT_FAULT, "fault": {"kind": "illegal_action"}, "final_ante": 1,
+             "actions": [], "n_actions": 0, "wall_seconds": wall,
+             "compute": {"budget": frozen["identity"]["budget"], "budgeted": {"units": 0},
+                         "primitive_seconds": primitive, "outside_seconds": outside}}
+        if "vanilla" in version:
+            r["vanilla"] = {"input_digests": [], "rule_deviations": [], "interface_deviation": None,
+                            "engine_seconds": 0.1, "legal_seconds": 0, "bridge_seconds": 0,
+                            "commands": 0, "decisions": 0, "decision_categories": {}}
+        records.append(path, r)
+
+
+def test_formal_results_group_recorded_attempts_by_role_and_device(tmp_path):
+    p = make_deck_panel(2)
+    salt, version = "1f" * 32, {"vanilla": "test"}
+    settings = EvalSettings()
+    agents = {role: {"identity": {"budget": budget}, "action_limit": settings.action_limit,
+                     "action_layer": settings.action_layer()}
+              for role, budget in (("evaluated", 1), ("pure_model", 0))}
+    runs = {role: tmp_path / role for role in agents}
+    _timed_run(runs["evaluated"], p, agents["evaluated"], salt, version,
+               [("GPU A", 0.125, 0.25, 5, 2), ("GPU B", 0.5, 0, 1, 0)])
+    _timed_run(runs["pure_model"], p, agents["pure_model"], salt, version,
+               [("GPU A", 0, 0.125, 2, 0), (None, 0, 0, 0, 0)])
+
+    result = review_bundle.full_results(runs, agents, p, salt, version, ["reach-50"])
+    timing = result["timing"]
+    assert timing["inference_coverage"] == "recorded_attempt"
+    evaluated = timing["by_role"]["evaluated"]["by_gpu"]
+    assert evaluated == {
+        "GPU A": {"primitive_seconds": 1.875, "outside_seconds": 3.75, "inference_seconds": 5.625,
+                  "wall_seconds": 75, "recorded_attempts": 15, "replays_without_inference_timing": 30},
+        "GPU B": {"primitive_seconds": 7.5, "outside_seconds": 0, "inference_seconds": 7.5,
+                  "wall_seconds": 15, "recorded_attempts": 15, "replays_without_inference_timing": 0},
+    }
+    pure = timing["by_role"]["pure_model"]["by_gpu"]
+    assert pure["GPU A"]["inference_seconds"] == 1.875
+    assert pure["unknown"]["inference_seconds"] == 0
+    assert pure["unknown"]["recorded_attempts"] == 15
+    assert result["scores"]["evaluated"]["overall"]["value"] == 0
+
+    path = runs["evaluated"] / records.RECORDS
+    rows = path.read_text().splitlines()
+    row = json.loads(rows[0])
+    del row["compute"]["outside_seconds"]
+    rows[0] = json.dumps(row)
+    path.write_text("\n".join(rows) + "\n")
+    with pytest.raises(heldout.Refused, match="invalid timing"):
+        review_bundle.full_results(runs, agents, p, salt, version, ["reach-50"])
+
+
+def test_verify_current_timing_and_legacy_review(tmp_path):
+    pytest.importorskip("antezero_sim")
+    torch = pytest.importorskip("torch")
+    model = {"test": torch.tensor([0.0])}
+    identity = {"weights_sha256": agent.weights_sha256(model), "budget": 0}
+    checkpoint = tmp_path / "model.pt"
+    torch.save({"model": model}, checkpoint)
+    store = formal.Rehearsal(tmp_path / "trial")
+    check_salt = store.create(identity, False)
+    batch = store.batch_dir(0)
+    work = batch / "evaluation"
+    rec = store.load(0)
+    p = panel.load_panel(store.manifest_path(0))
+    salt = heldout.eval_salt(store.salt(0))
+    sim_version = {"simulator": "test", "commit": "0" * 40}
+    van_version = {"vanilla": "test", "simulator": sim_version}
+    sim, van, full = work / "gate-simulator", work / "gate-vanilla", work / "vanilla" / "evaluated"
+    frozen = rec["agents"]["evaluated"]
+    _timed_run(sim, p, frozen, salt, sim_version, [("GPU A", 0.25, 0.5, 1, 0)])
+    _timed_run(van, p, frozen, salt, van_version, [("cpu", 0.125, 0.25, 5, 1)])
+    full.mkdir(parents=True)
+    review_bundle.reuse(van, full)
+    (full / "run.json").write_bytes((van / "run.json").read_bytes())
+    report = review_bundle.paired_gate(sim, van, sim_version, p, 1)
+    gate = work / "gate.json"
+    formal.save(gate, report)
+    for n, items in ((1, []), (2, [{"item": "gate", "passed": True, "evidence": [heldout.evidence(gate)]}])):
+        proof = batch / "preflight" / f"phase{n}.json"
+        formal.save(proof, {"phase": n, "passed": True, "venue": "vanilla", "items": items})
+        rec["preflight"][str(n)].append({"file": proof.name, "sha256": heldout.evidence(proof)["sha256"]})
+    store.save(rec)
+    formal.save(work / "binding.json", {"version": sim_version, "original": van_version,
+                                       "sample_per_deck": 2, "parallel": 1,
+                                       "weights": {"evaluated": heldout.evidence(checkpoint)["sha256"]}})
+    for name in ("invariance.json", "roundtrip.json"):
+        formal.save(work / "checks" / "evaluated" / name,
+                    {"passed": True, "agent": identity, "salt": check_salt, "action_layer": frozen["action_layer"],
+                     "run_version": sim_version, "differences": 0, "device": "GPU A"})
+
+    runs = {"evaluated": full, "pure_model": full}
+    result = review_bundle.full_results(runs, rec["agents"], p, salt, van_version, rec["claims"])
+    root = review_bundle.build(store, 0, report, result, runs, {"evaluated": checkpoint}, {"candidates": 1}, True)
+    review_bundle.verify(root)
+    timing = result["timing"]["by_role"]
+    assert timing["pure_model"] == {"same_run_as": "evaluated"}
+    cpu = timing["evaluated"]["by_gpu"]["cpu"]
+    assert (cpu["recorded_attempts"], cpu["inference_seconds"], cpu["wall_seconds"]) == (30, 11.25, 150)
+
+    results_file, index_file = root / "results.json", root / "index.json"
+    index = json.loads(index_file.read_text())
+
+    def reindex(format):
+        formal.save(results_file, result)
+        index["files"]["results.json"] = hashlib.sha256(results_file.read_bytes()).hexdigest()
+        formal.save(index_file, {**index, "format": format})
+
+    cpu["inference_seconds"] = 11.5
+    reindex("formal-review-v2")
+    with pytest.raises(heldout.Refused, match="timing disagree"):
+        review_bundle.verify(root)
+    del result["timing"]
+    reindex("formal-review-v2")
+    with pytest.raises(heldout.Refused, match="timing disagree"):
+        review_bundle.verify(root)
+    reindex("formal-review-v1")
+    review_bundle.verify(root)

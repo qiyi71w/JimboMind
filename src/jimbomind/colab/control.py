@@ -139,6 +139,34 @@ if command -v nvidia-smi >/dev/null; then
 fi
 """
 
+EVAL_PACK_SCRIPT = r"""
+set -eu
+cd "$1"
+"$2" -c 'from pathlib import Path; from jimbomind.train import pack_records; print(pack_records(Path.cwd()))'
+"""
+
+EVAL_READBACK_SCRIPT = r"""
+set -eu
+cd "$1"
+"$2" - <<'PY'
+from hashlib import sha256
+from pathlib import Path
+import zstandard
+
+packed = Path("records.jsonl.zst").read_bytes()
+print(sha256(zstandard.ZstdDecompressor().decompress(packed, allow_extra_data=False)).hexdigest())
+print(sha256(packed).hexdigest())
+PY
+"""
+
+EVAL_UNPACK_SCRIPT = r"""
+set -eu
+cd "$1"
+"$2" -c 'import zstandard, sys; zstandard.ZstdDecompressor().copy_stream(sys.stdin.buffer, sys.stdout.buffer)' \
+  < records.jsonl.zst > records.jsonl.tmp
+mv records.jsonl.tmp records.jsonl
+"""
+
 # What the Drive copy of a run leaves out: the resume pointer and its link (the kept copy under ckpts/ is the same
 # checkpoint), a stop request, and an evaluation's raw records until they are packed.
 DRIVE_EXCLUDES = ("/ckpt.pt", "/last.pt", "/STOP", "/evals/*/records.jsonl")
@@ -230,9 +258,15 @@ def check_task(task: dict, packages: dict) -> dict:
         e = task.get("eval") or {}
         if e.get("checkpoint") not in packages:
             bad("eval needs a checkpoint from the archive")
+        mask = e.get("reorder_mask", False)
+        if not isinstance(mask, bool):
+            bad("eval reorder_mask must be a boolean")
         if "inference" in e:
             try:
-                inference.normalize({**e["inference"], "reorder_mask": bool(e.get("reorder_mask"))})
+                cfg = e["inference"]
+                if not isinstance(cfg, dict) or cfg.get("reorder_mask", mask) is not mask:
+                    bad("eval inference must be an object with reorder_mask omitted or matching the task")
+                inference.normalize({**cfg, "reorder_mask": mask})
             except (inference.ConfigError, TypeError) as err:
                 bad(f"eval inference: {err}")
         if "salt" in e and not (isinstance(e["salt"], str) and re.fullmatch(r"(?:[0-9a-f]{2})+", e["salt"])):
@@ -917,6 +951,8 @@ class Controller:
         if task["kind"] == "train":
             entries = rf.read_jsonl(m / rf.CHECKPOINTS)
             return max((int(e["update"]) for e in entries), default=0)
+        if not (m / records.RECORDS).exists() and (m / "records.jsonl.zst").exists():
+            return self.results(task)["records"]["count"]
         return len(rf.read_jsonl(m / "records.jsonl"))
 
     def mirror_starts(self, task) -> list:
@@ -975,7 +1011,7 @@ class Controller:
                 c.send(local, remote)
                 c.script(CHECK_SCRIPT, remote, sha)
         t_setup = self.clock()
-        envdir = f"{ROOT}/env/{pk[task['bundle']]['sha256'][:16]}"
+        envdir = self.env_dir(task)
         versions = self.setup_env(task, envdir)
         if versions.get("cuda_available") != "True" and task.get("gpu"):
             raise ControlError(f"torch sees no GPU on {s['session']}: {versions}")
@@ -998,6 +1034,9 @@ class Controller:
                    send_seconds=round(t_setup - t_send, 1), setup_seconds=round(t_restore - t_setup, 1),
                    restore_seconds=round(launched - t_restore, 1), versions=versions)
         return token
+
+    def env_dir(self, task) -> str:
+        return f"{ROOT}/env/{self.packages()[task['bundle']]['sha256'][:16]}"
 
     def setup_env(self, task, envdir) -> dict:
         """Unpacks the bundle and installs the environment (once per bundle on a runtime); the versions it has."""
@@ -1048,6 +1087,14 @@ class Controller:
         if any(mirror.iterdir()):
             self.conn.run(f"mkdir -p {remote}")
             self.conn.rsync(f"{mirror}/", self.conn.remote(f"{remote}/"))
+            if (task["kind"] == "eval" and not (mirror / records.RECORDS).exists()
+                    and (mirror / "records.jsonl.zst").exists()):
+                # A controller can restart between saving the final result and retiring the queue entry.
+                digest = self.results(task)["records"]["packed_sha256"]
+                if rf.sha256_file(mirror / "records.jsonl.zst") != digest:
+                    raise ControlError("evaluation archive differs from the verified result")
+                self.conn.script(CHECK_SCRIPT, f"{remote}/records.jsonl.zst", digest)
+                self.conn.script(EVAL_UNPACK_SCRIPT, remote, f"{self.env_dir(task)}/.venv/bin/python")
             saved = [e for e in rf.latest_by_update(rf.read_jsonl(mirror / rf.CHECKPOINTS)).values()
                      if (mirror / e["file"]).exists()]
             if saved:   # the trainer resumes from ckpt.pt: the newest checkpoint mirrored
@@ -1343,6 +1390,29 @@ class Controller:
 
     # ---- the end of a task ------------------------------------------------------------------------------------------
 
+    def archive_eval(self, task, mirror: Path) -> str:
+        """Verify both copies against the runtime's checked archive before retiring either raw file."""
+        remote = f"{ROOT}/runs/{task['run']}"
+        packed = mirror / "records.jsonl.zst"
+        dest = self.drive_run(task)
+        try:
+            python = f"{self.env_dir(task)}/.venv/bin/python"
+            original = self.conn.script(EVAL_PACK_SCRIPT, remote, python, timeout=3600).strip()
+            hashes = self.conn.script(EVAL_READBACK_SCRIPT, remote, python, timeout=3600).splitlines()
+            self.conn.rsync("--checksum", self.conn.remote(f"{remote}/{packed.name}"), str(packed))
+            digest = rf.sha256_file(packed)
+            if original != rf.sha256_file(mirror / records.RECORDS) or hashes != [original, digest]:
+                raise ControlError("evaluation records differ between runtime and mirror")
+            self.upload(task)
+            sums = self.drive.sha256(dest)
+            if sums.get(packed.name) != digest:
+                raise ControlError("evaluation archive not verified on Drive")
+            if records.RECORDS in sums:
+                self.drive.delete(f"{dest}/{records.RECORDS}")
+            return digest
+        except RemoteError as e:
+            raise ControlError(f"could not archive evaluation records: {e}") from e
+
     def finish_task(self, task, ended="done") -> None:
         rd = self.run_dir(task)
         res = self.results(task)
@@ -1359,12 +1429,22 @@ class Controller:
                 r["end_steps"] = int(list(entries.values())[-1]["steps"]) if entries else 0
             if task.get("probe"):
                 res["probe"] = probe_summary(m, int(task["probe"].get("warmup", 20)))
+        elif ended != "done" and not (m / records.RECORDS).exists() and (m / "records.jsonl.zst").exists():
+            # Setup failed before the first sync. The mirror still holds the last verified archive.
+            if rf.sha256_file(m / "records.jsonl.zst") != res["records"]["packed_sha256"]:
+                raise ControlError("evaluation archive differs from the verified result")
         else:
             recs = records.read(m)
             run = _load_json(m / "run.json", {})
             res["records"] = {"count": len(recs.by_id), "duplicates": recs.duplicates, "malformed": recs.malformed,
                               "expected": (run.get("openings") or {}).get("count")}
+            if ended == "done":
+                if not recs.by_id or len(recs.by_id) != res["records"]["expected"]:
+                    raise ControlError("cannot archive incomplete evaluation records")
+                res["records"]["packed_sha256"] = self.archive_eval(task, m)
         self.save_results(task, res)
+        if task["kind"] == "eval" and ended == "done":
+            (m / records.RECORDS).unlink()
         now = self.clock()
         res["lineage"] = L.lineage(self.ledger.read(), task["run"], now, self.cfg.rate_guess)
         self.save_results(task, res)
