@@ -147,9 +147,10 @@ def cmd_bundle(a):
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         for data in (_git("archive", "--prefix=jimbomind/", commit, cwd=repo),
-                     _git("archive", versions.FORK_COMMIT, "agent", cwd=fork)):
+                     _git("archive", versions.FORK_COMMIT, "agent", "LICENSE", cwd=fork)):
             with tarfile.open(fileobj=io.BytesIO(data)) as t:
                 t.extractall(tmp, filter="data")
+        (tmp / "LICENSE").rename(tmp / "agent" / "LICENSE")
         (tmp / "BUNDLE.json").write_text(json.dumps({"jimbomind_commit": commit, "fork": versions.FORK_REPO,
                                                      "fork_commit": versions.FORK_COMMIT}, indent=1) + "\n")
         with tarfile.open(out, "w:gz") as t:

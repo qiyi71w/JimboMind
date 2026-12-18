@@ -362,6 +362,7 @@ class Controller:
                 log(f"halted: {self.state['halted']} (resume first)")
                 return 1
             try:
+                self._release_extras()
                 return self._loop()
             except ControlError as e:
                 if self.state["session"]:
@@ -471,9 +472,13 @@ class Controller:
         s = s or self.state["session"]
         return self.colabs[s.get("account", self.cfg.account)] if s else self.colab
 
-    def account_busy(self, account: str) -> bool:
+    def account_busy(self, account: str, data=None) -> bool:
         """C9: another controller holds a runtime on `account`. A session recorded without its account (a state from
         before sessions named theirs) counts as on every account."""
+        if data is None:
+            data = self.ledger.read()
+        if any(s.get("account") == account and "ended_at" not in s for s in data["sessions"]):
+            return True
         for p in (self.cfg.home / "controllers").glob("*/state.json"):
             s = _load_json(p, {}).get("session") if p.parent != self.dir else None
             if s and s.get("account", account) == account:
@@ -496,10 +501,22 @@ class Controller:
         one is granted; any other runtime this grab got is stopped. An account's lanes wait while another controller
         holds a runtime on it (C9). The session is entered in the ledger on the account that granted it, with that
         account's usage sampled just before its request."""
+        started = self.clock()
+        while True:
+            result = self._race(task, started)
+            if result is not None:
+                return result
+            # A different controller claimed the account during our requests. Keep the original deadline.
+            if self.clock() - started >= self.cfg.grab_hours * 3600 or (self.dir / "stop-requested").exists():
+                return False
+            if reason := self.cap_reached(task):
+                raise ControlError(f"{task['name']}: cap: {reason}")
+
+    def _race(self, task, started):
         gpu, high_mem = task.get("gpu"), bool(task.get("high_mem"))
         base = f"jimbomind-{self.cfg.name}-{secrets.token_hex(3)}"
-        won, finished, lock = [], threading.Event(), threading.Lock()
-        failures, auth = [], []
+        grants, finished, lock = {}, threading.Event(), threading.Lock()
+        failures, errors = [], []
         period = self.cfg.grab_period_seconds
 
         def lane(account, n):
@@ -517,19 +534,18 @@ class Controller:
                     result, out = colab.new(name, gpu, high_mem)
                     with lock:
                         if result == "ok":
-                            won.append((name, before, self.clock(), account))
+                            grants[account, name] = (before, self.clock())
                             finished.set()
                             return
                         failures.append(result)
                         if result == "auth":
-                            auth.append(out.strip()[-300:])
+                            errors.append(AuthError(f"Colab authorisation failed: {out.strip()[-300:]}"))
                             finished.set()
                             return
                 rest = period - (time.monotonic() - began)
                 if finished.wait(max(0.0, rest + random.uniform(0, period / 5))):
                     return
 
-        started = self.clock()
         accounts = list(self.colabs)
         log(f"grabbing a {gpu or 'CPU'} runtime ({base})"
             + (f" on {', '.join(accounts)}" if len(accounts) > 1 else ""))
@@ -541,50 +557,82 @@ class Controller:
             if self.clock() - started > self.cfg.grab_hours * 3600 or (self.dir / "stop-requested").exists():
                 finished.set()
             self.sleep(1)
-        if auth:
-            raise AuthError(f"Colab authorisation failed: {auth[0]}")
-        listed = {}
+        # Even a timed-out request can have succeeded. Reconcile listings with every explicit grant before
+        # propagating errors from another lane or account.
+        live = set()
         for a in accounts:
-            for _ in range(5):
-                listed[a] = self.colabs[a].sessions()
-                if listed[a] is not None:
-                    break
-                self.sleep(10)
-        unlisted = any(v is None for v in listed.values())
-        if unlisted and not won:
-            raise ControlError(f"cannot list sessions after grabbing ({base}); check Colab for runtimes still billed")
-        ours = [(a, n) for a in accounts
-                for n in (listed[a] if listed[a] is not None else [w[0] for w in won if w[3] == a])
-                if n.startswith(f"{base}-")]
-        first = (won[0][3], won[0][0]) if won else None
-        keep = first if first in ours else (ours[0] if ours else None)
-        for a, n in ours:
-            if (a, n) != keep:
-                self.colabs[a].stop(n)
-        if keep is None:
-            return False
-        account, name = keep
-        before = won[0][1] if first == keep else None   # None: no usage sample before the request
-        assigned = won[0][2] if won else self.clock()
-        s = {"session": name, "account": account, "gpu": gpu, "assigned_at": assigned,
-             "grab_seconds": round(assigned - started, 1), "grab_failures": len(failures), "prepared": [],
-             "task_start": {}}
-        self.state["session"] = s
-        self.save()
-        with self.ledger.locked() as data:   # charged to the task from the assignment, setup included
-            data["sessions"].append({"session": name, "account": account, "controller": self.cfg.name,
-                                     "gpu": gpu, "assigned_at": assigned,
-                                     "before": {k: getattr(before, k, None) for k in ("balance", "rate",
-                                                                                       "assignments")},
-                                     "tasks": [{"task": task["name"], "run": task["run"], "start": assigned,
-                                                "pool": task.get("cap_pool")}]})
+            try:
+                for _ in range(5):
+                    listed = self.colabs[a].sessions()
+                    if listed is not None:
+                        for name in listed:
+                            if name.startswith(f"{base}-"):
+                                live.add((a, name))
+                                grants.setdefault((a, name), (None, self.clock()))
+                        break
+                    self.sleep(10)
+                else:
+                    errors.append(ControlError(f"cannot list sessions after grabbing ({base}); check Colab"))
+                    live.update(key for key in grants if key[0] == a)
+            except (ControlError, OSError) as e:
+                errors.append(ControlError(f"cannot list sessions after grabbing ({base}): {e}"))
+        keep = self._register_grants(grants, live, task)
+        if keep:
+            account, name = keep
+            assigned = grants[keep][1]
+            self.state["session"] = {"session": name, "account": account, "gpu": gpu, "assigned_at": assigned,
+                                     "grab_seconds": round(assigned - started, 1), "grab_failures": len(failures),
+                                     "prepared": [], "task_start": {}}
+            self.save()
+            self.sample_usage()
+        self._release_extras()
+        if errors:
+            raise errors[0]
+        if not keep:
+            return None if live else False
         log(f"holding {name}" + (f" on {account}" if len(accounts) > 1 else "")
             + f" after {assigned - started:.0f} s, {len(failures)} refusals")
-        self.sample_usage()
-        if unlisted:
-            raise ControlError(f"cannot list sessions after grabbing ({base}): holding {name}; other requests of "
-                               f"this grab may still be billed, check Colab")
         return True
+
+    def _register_grants(self, grants, live, task):
+        """Claim at most one free account and charge every grant under the same cross-controller lock."""
+        keep = None
+        with self.ledger.locked() as data:
+            for (account, name), (before, assigned) in grants.items():
+                if keep is None and (account, name) in live and not self.account_busy(account, data):
+                    keep = account, name
+                # Overlapping grants share the account balance. Neither can claim the entire drop.
+                overlap = False
+                for other in data["sessions"]:
+                    if other.get("account") == account and "ended_at" not in other:
+                        other["others_seen"] = True
+                        overlap = True
+                data["sessions"].append({
+                    "session": name, "account": account, "controller": self.cfg.name, "gpu": task.get("gpu"),
+                    "assigned_at": assigned, "others_seen": overlap,
+                    "before": {k: getattr(before, k, None) for k in ("balance", "rate", "assignments")},
+                    "tasks": [{"task": task["name"], "run": task["run"], "start": assigned, "pool": task.get("cap_pool")}],
+                })
+        return keep
+
+    def _release_extras(self):
+        """Unsettled grants other than the held session remain recoverable from the ledger across restarts."""
+        held = (self.state["session"] or {}).get("session")
+        errors = []
+        for s in self.ledger.read()["sessions"]:
+            if s.get("controller") != self.cfg.name or "ended_at" in s or s["session"] == held:
+                continue
+            if s.get("account", self.cfg.account) not in self.colabs:
+                errors.append(ControlError(f"restore the account configuration to stop {s['session']}"))
+                continue
+            try:
+                self.sample_usage(s)
+                self._stop(s)
+                self._settle(s, "extra grant")
+            except ControlError as e:
+                errors.append(e)
+        if errors:
+            raise ControlError("; ".join(map(str, errors)))
 
     def new_connection(self, session: str) -> Connection:
         return Connection(self.wrappers[(self.state["session"] or {}).get("account", self.cfg.account)],
@@ -616,6 +664,10 @@ class Controller:
         if self.conn:
             self.conn.close()
             self.conn = None
+        self._stop(s)
+        self.session_gone(reason)
+
+    def _stop(self, s):
         for _ in range(5):
             self.colab_of(s).stop(s["session"])
             listed = self.colab_of(s).sessions()
@@ -624,10 +676,16 @@ class Controller:
             self.sleep(10)
         else:
             raise ControlError(f"{s['session']} did not stop: stop it in Colab, then resume")
-        self.session_gone(reason)
 
     def session_gone(self, reason: str) -> None:
-        s = self.state["session"]
+        self._settle(self.state["session"], reason)
+        if self.conn:
+            self.conn.close()
+            self.conn = None
+        self.state["session"] = None
+        self.save()
+
+    def _settle(self, s, reason):
         ended = self.clock()
         self.sleep(self.cfg.settle_seconds)   # let the account's balance and rate settle
         u = self.colab_of(s).usage()
@@ -642,11 +700,6 @@ class Controller:
                 log(f"released {s['session']} ({reason}): {e['charge']} CU by {e['charge_method']}")
             except KeyError:
                 pass
-        if self.conn:
-            self.conn.close()
-            self.conn = None
-        self.state["session"] = None
-        self.save()
         self.refresh_lineage(runs)
 
     def refresh_lineage(self, runs) -> None:

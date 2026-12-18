@@ -1,6 +1,7 @@
 """The Colab controller against stand-ins: runtimes are local directories (the controller's own scripts and rsync run
 on them), the account's usage is simulated, Drive is a local directory, and the training driver is
 tests/agents/fake_trainer.py. Plus the run-directory rules and the CU accounting they rely on."""
+import concurrent.futures
 import fcntl
 import fnmatch
 import json
@@ -10,6 +11,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -489,6 +491,101 @@ def test_a_source_must_name_another_run_and_an_update(tmp_path):
     for bad in ({"run": "older"}, {"run": "r", "update": 8}, {"checkpoint": "ckpts/ckpt_u08000.pt"}):
         with pytest.raises(C.ControlError, match="source"):
             ctl.submit(train_task(source=bad))
+
+
+def racing_controllers(tmp_path, own, other):
+    config = {"name": "c", "account": "c", "colab": "colab-c", "identity": "key", "home": "home",
+              "drive": "fake:", "settle_seconds": 0, "grab_hours": 0.0002, "lanes": 1, "grab_period_seconds": 0.05}
+    (tmp_path / "c.json").write_text(json.dumps(config))
+    ctl, _, drive = make(tmp_path, colab=own, race=["c.json"], race_colabs={"c": other}, grab_hours=0.0002)
+    return ctl, Ctl(C.Config(config, tmp_path), colab=other, drive=drive, sleep=ctl.sleep)
+
+
+def test_two_queues_can_hold_different_accounts(tmp_path):
+    own, other = FakeColab(tmp_path / "own"), FakeColab(tmp_path / "other")
+    ctl, sibling = racing_controllers(tmp_path, own, other)
+    assert sibling.grab(train_task("u", "u"))
+    assert ctl.grab(train_task())
+    assert len(own.live) == len(other.live) == 1
+    assert len(other.assigned) == 1
+    ctl.release("done")
+    sibling.release("done")
+
+
+def test_two_queues_granted_the_same_account_only_run_one_task(tmp_path):
+    ready = threading.Barrier(2, timeout=5)
+
+    class Shared(FakeColab):
+        def new(self, *args):
+            result = super().new(*args)
+            ready.wait()
+            return result
+
+    other = Shared(tmp_path / "shared")
+    queues = racing_controllers(tmp_path, FakeColab(tmp_path / "own", grant=False), other)
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        grants = [pool.submit(ctl.grab, train_task(str(i), str(i))) for i, ctl in enumerate(queues)]
+        assert sorted(g.result() for g in grants) == [False, True]
+    winner, = (ctl for ctl in queues if ctl.state["session"])
+    assert list(other.live) == [winner.state["session"]["session"]]
+    winner.release("done")
+    rows = winner.ledger.read()["sessions"]
+    assert {s["session"] for s in rows} == set(other.assigned)
+    assert {s["tasks"][0]["task"] for s in rows} == {"0", "1"}
+    assert all(s["account"] == "c" and s["charge_method"] != "balance" for s in rows)
+
+
+@pytest.mark.parametrize("failure", ["auth", "listing", "stop", None])
+def test_every_grant_is_charged_even_when_the_race_fails(tmp_path, failure):
+    ready = threading.Barrier(2, timeout=5)
+
+    class Racing(FakeColab):
+        def new(self, *args):
+            ready.wait()
+            if self is other and failure == "auth":
+                return "auth", "denied"
+            return super().new(*args)
+
+        def sessions(self):
+            if self is other and failure == "listing":
+                raise C.AuthError("denied")
+            return super().sessions()
+
+        def stop(self, name):
+            if failure != "stop":
+                super().stop(name)
+
+    own, other = Racing(tmp_path / "own"), Racing(tmp_path / "other")
+    ctl, sibling = racing_controllers(tmp_path, own, other)
+    if failure:
+        ctl.submit(train_task())
+        assert ctl.run() == 1 and ctl.state["halted"]
+    else:
+        assert ctl.grab(train_task())
+        assert len(own.live) + len(other.live) == 1
+        ctl.release("done")
+    rows = ctl.ledger.read()["sessions"]
+    assert {(s["session"], s["account"]) for s in rows} == (
+        {(n, "main") for n in own.assigned} | {(n, "c") for n in other.assigned})
+    assert all(s["tasks"][0]["pool"] == "segment-1" for s in rows)
+    if failure == "listing":
+        assert "denied" in ctl.state["halted"]
+        pending, = (s for s in rows if "ended_at" not in s)
+        assert pending["account"] == "c"
+    if failure == "auth":
+        assert "denied" in ctl.state["halted"] and not own.live and not other.live
+    if failure == "stop":
+        assert len(own.live) + len(other.live) == 2 and all("ended_at" not in s for s in rows)
+        assert not sibling.grab(train_task("u", "u"))
+        failure = None
+        ctl.state["halted"] = None
+        ctl.save()
+        (ctl.dir / "stop-requested").touch()
+        restarted = Ctl(ctl.cfg, colab=own, race_colabs={"c": other}, drive=ctl.drive, sleep=ctl.sleep)
+        assert restarted.run() == 1
+        assert not own.live and not other.live
+    if failure != "listing":
+        assert all("charge" in s for s in ctl.ledger.read()["sessions"])
 
 
 def test_a_grab_racing_another_account_runs_the_task_there_unless_that_account_holds_a_runtime(tmp_path):
