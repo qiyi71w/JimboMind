@@ -11,6 +11,8 @@ from pathlib import Path
 
 FORK_REPO = "https://github.com/qiyi71w/antezero"
 FORK_COMMIT = "87d4e9eba272127c11b2db6f1b9263d88450d36d"
+# The archived build admitted for formal simulator scores. Local builds remain usable for development and replay.
+ADMITTED_WHEEL_SHA256 = "2dc687337d85317d5e9e5560d8149608b9cd828988bae65de55a7dcb9aca001c"
 PACKAGE = "antezero_sim"
 
 

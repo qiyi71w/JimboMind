@@ -403,10 +403,11 @@ def installed_sim(tmp_path, monkeypatch):
     digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
     keys = {"source": versions.FORK_REPO, "commit": versions.FORK_COMMIT, "wheel_sha256": digest}
     version = {"simulator": "antezero", "fork": True, **keys}
+    monkeypatch.setattr(versions, "ADMITTED_WHEEL_SHA256", digest)
     return wheel, installed, version
 
 
-def test_phase_two_binds_admission_and_gate_to_the_running_simulator(env, tmp_path, installed_sim):
+def test_phase_two_binds_admission_and_gate_to_the_running_simulator(env, tmp_path, installed_sim, monkeypatch):
     wheel, installed, version = installed_sim
     keys = {k: version[k] for k in ("source", "commit", "wheel_sha256")}
     n = env.new()
@@ -444,6 +445,9 @@ def test_phase_two_binds_admission_and_gate_to_the_running_simulator(env, tmp_pa
         heldout.record_result(env.store, n, "above-best-public", True, [{"what": "report"}])
     installed.write_bytes(b"wheel bytes")
     assert phase2(**keys)["passed"]
+    # A different wheel can carry the default commit label in every report, including the parity tool's.
+    monkeypatch.setattr(versions, "ADMITTED_WHEEL_SHA256", "0" * 64)
+    assert "not the admitted build" in phase2(**keys)["items"][-1]["detail"]
 
 
 @pytest.mark.parametrize("check", ["invariance", "roundtrip"])

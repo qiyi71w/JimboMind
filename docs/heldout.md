@@ -122,7 +122,7 @@ stateDiagram-v2
 
 把关结果文件须是一个 JSON 对象，至少含 `passed`（布尔）、`panel`（`{"name", "sha256"}`）、`agent`（冻结智能体身份）和 `material_deviations`（未解决的实质偏差列表）。第二阶段同时记下场地（`--venue simulator|vanilla`）。
 
-模拟器场地的把关结果还须含完整的 `simulator_version`。`--sim-wheel` 须是已安装的 wheel；第一阶段通过时所用的不变性和解码往返证据文件须保留原样，以便核对其 `run_version`。
+模拟器场地的把关结果还须含完整的 `simulator_version`。`--sim-wheel` 须是已安装且[获准用于正式成绩的归档构建](install.md#更新)；第一阶段通过时所用的不变性和解码往返证据文件须保留原样，以便核对其 `run_version`。
 
 ## 一次机会登记
 

@@ -362,7 +362,10 @@ class Controller:
                 log(f"halted: {self.state['halted']} (resume first)")
                 return 1
             try:
-                self._release_extras()
+                try:
+                    self._recover_grab()
+                finally:
+                    self._release_extras()
                 return self._loop()
             except ControlError as e:
                 if self.state["session"]:
@@ -518,6 +521,9 @@ class Controller:
         grants, finished, lock = {}, threading.Event(), threading.Lock()
         failures, errors = [], []
         period = self.cfg.grab_period_seconds
+        pending = {}
+        self.state["grab"] = {"requests": pending,
+                              "task": {k: task.get(k) for k in ("name", "run", "gpu", "cap_pool")}}
 
         def lane(account, n):
             colab = self.colabs[account]
@@ -531,12 +537,27 @@ class Controller:
                     attempt += 1
                     before = colab.usage()
                     name = f"{base}-{tag}{n}-{attempt}"
-                    result, out = colab.new(name, gpu, high_mem)
+                    # Persist before calling out: a timeout or controller restart can lose a successful reply.
+                    with lock:
+                        pending[name] = {
+                            "account": account, "requested_at": self.clock(),
+                            "before": {k: getattr(before, k, None) for k in ("balance", "rate", "assignments")},
+                        }
+                        self.save()
+                    try:
+                        result, out = colab.new(name, gpu, high_mem)
+                    except (ControlError, OSError) as e:
+                        with lock:
+                            errors.append(ControlError(f"cannot request {name}: {e}"))
+                            finished.set()
+                        return
                     with lock:
                         if result == "ok":
-                            grants[account, name] = (before, self.clock())
+                            grants[account, name] = (pending[name]["before"], self.clock())
                             finished.set()
                             return
+                        if out != "timeout":
+                            del pending[name]
                         failures.append(result)
                         if result == "auth":
                             errors.append(AuthError(f"Colab authorisation failed: {out.strip()[-300:]}"))
@@ -560,15 +581,21 @@ class Controller:
         # Even a timed-out request can have succeeded. Reconcile listings with every explicit grant before
         # propagating errors from another lane or account.
         live = set()
+        checked = set()
         for a in accounts:
             try:
                 for _ in range(5):
                     listed = self.colabs[a].sessions()
                     if listed is not None:
+                        checked.add(a)
                         for name in listed:
                             if name.startswith(f"{base}-"):
                                 live.add((a, name))
-                                grants.setdefault((a, name), (None, self.clock()))
+                                request = pending.get(name)
+                                if request:
+                                    grants.setdefault((a, name), (request["before"], request["requested_at"]))
+                                else:
+                                    grants.setdefault((a, name), (None, self.clock()))
                         break
                     self.sleep(10)
                 else:
@@ -577,6 +604,7 @@ class Controller:
             except (ControlError, OSError) as e:
                 errors.append(ControlError(f"cannot list sessions after grabbing ({base}): {e}"))
         keep = self._register_grants(grants, live, task)
+        self._finish_requests(checked, grants)
         if keep:
             account, name = keep
             assigned = grants[keep][1]
@@ -594,11 +622,48 @@ class Controller:
             + f" after {assigned - started:.0f} s, {len(failures)} refusals")
         return True
 
+    def _finish_requests(self, checked, grants):
+        # A recorded grant is now owned by the ledger; keep only requests whose outcome is still unknown.
+        grab = self.state["grab"]
+        grab["requests"] = {name: r for name, r in grab["requests"].items()
+                            if r["account"] not in checked and (r["account"], name) not in grants}
+        if not grab["requests"]:
+            del self.state["grab"]
+        self.save()
+
+    def _recover_grab(self):
+        grab = self.state.get("grab")
+        if not grab:
+            return
+        requests = grab["requests"]
+        errors = []
+        for account in {r["account"] for r in requests.values()}:
+            if account not in self.colabs:
+                errors.append(f"restore the account configuration to check {account}")
+                continue
+            try:
+                listed = self.colabs[account].sessions()
+            except (ControlError, OSError) as e:
+                errors.append(f"cannot reconcile pending requests on {account}: {e}")
+                continue
+            if listed is None:
+                errors.append(f"cannot reconcile pending requests on {account}")
+                continue
+            grants = {(account, name): (requests[name]["before"], requests[name]["requested_at"])
+                      for name in listed if name in requests and requests[name]["account"] == account}
+            self._register_grants(grants, set(), grab["task"])
+            self._finish_requests({account}, grants)
+        if errors:
+            raise ControlError("; ".join(errors))
+
     def _register_grants(self, grants, live, task):
         """Claim at most one free account and charge every grant under the same cross-controller lock."""
         keep = None
         with self.ledger.locked() as data:
             for (account, name), (before, assigned) in grants.items():
+                # Recovery may follow a crash between the ledger commit and clearing the pending requests.
+                if any(s["session"] == name for s in data["sessions"]):
+                    continue
                 if keep is None and (account, name) in live and not self.account_busy(account, data):
                     keep = account, name
                 # Overlapping grants share the account balance. Neither can claim the entire drop.
@@ -610,7 +675,7 @@ class Controller:
                 data["sessions"].append({
                     "session": name, "account": account, "controller": self.cfg.name, "gpu": task.get("gpu"),
                     "assigned_at": assigned, "others_seen": overlap,
-                    "before": {k: getattr(before, k, None) for k in ("balance", "rate", "assignments")},
+                    "before": before or dict.fromkeys(("balance", "rate", "assignments")),
                     "tasks": [{"task": task["name"], "run": task["run"], "start": assigned, "pool": task.get("cap_pool")}],
                 })
         return keep

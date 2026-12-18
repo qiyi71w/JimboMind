@@ -903,6 +903,40 @@ class SecondSetupFails(Ctl):
         return super().setup_env(task, envdir)
 
 
+@pytest.mark.parametrize("granted", [True, False])
+def test_restart_reconciles_a_timed_out_request_before_processing_the_queue(tmp_path, granted):
+    class LostReply(FakeColab):
+        blind = True
+
+        def new(self, *args):
+            if granted and not self.assigned:
+                super().new(*args)
+            return "busy", "timeout"
+
+        def sessions(self):
+            return None if self.blind else super().sessions()
+
+    account = LostReply(tmp_path / "own")
+    ctl, _, drive = make(tmp_path, colab=account, grab_hours=0.00005)
+    ctl.submit(train_task())
+    assert ctl.run() == 1
+    account.blind = False
+    ctl.state["halted"] = None
+    ctl.save()
+    (ctl.dir / "stop-requested").touch()
+    restarted = Ctl(ctl.cfg, colab=account, drive=drive, sleep=ctl.sleep)
+    assert restarted.run() == 1
+    assert not account.live
+    rows = ctl.ledger.read()["sessions"]
+    if granted:
+        row, = rows
+        assert row["session"] == account.assigned[0] and row["account"] == "main" and row["charge"] > 0
+        task, = row["tasks"]
+        assert (task["task"], task["run"], task["pool"]) == ("t", "r", "segment-1")
+    else:
+        assert rows == []
+
+
 def test_a_runtime_granted_while_colab_cannot_list_sessions_stays_on_record(tmp_path):
     colab = BlindColab(tmp_path / "runtimes")
     ctl, _, _ = make(tmp_path, colab=colab)

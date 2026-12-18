@@ -84,4 +84,5 @@ venv-client\Scripts\python.exe parity\client\replay.py --run <运行目录> --ga
 ## 更新
 
 - 模拟器换版本（换提交或重新构建 wheel）：构建新 wheel，用 `uv pip install --reinstall` 装进环境，之后的评测用新的 `--sim-wheel`。运行目录绑定模拟器版本，换版本后要用新的运行目录，旧目录不能续跑；记录只能在它们自己的模拟器版本上重放。换提交时，`parity/Cargo.toml` 的 `rev` 与 `parity/src/main.rs` 的 `FORK_COMMIT` 一起改成新提交，重新构建 `jimbomind-parity`，再跑一遍准入对拍。
+- 正式模拟器场地只接受已准入的归档 wheel。核对构建来源并完成准入对拍后，在 `src/jimbomind/versions.py` 一起钉定分叉提交 `FORK_COMMIT` 和该归档文件的 `ADMITTED_WHEEL_SHA256`。同一提交的本地重建可用于开发，但哈希不同时不能替代正式构建。
 - JimboMind 自身：拉取新代码后重新执行最后一条安装命令。

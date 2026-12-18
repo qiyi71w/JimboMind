@@ -756,6 +756,8 @@ def _check_deviations(store, rec, venue, gate, admission_run, sim_wheel):
         version = versions.simulator_version(sim_wheel)
     except (BadZipFile, ImportError, RuntimeError) as e:
         raise _Unmet(f"cannot verify the installed simulator: {e}") from e
+    _need(version["wheel_sha256"] == versions.ADMITTED_WHEEL_SHA256,
+          f"the installed wheel is not the admitted build of {versions.FORK_COMMIT}")
     _need(gate.get("simulator_version") == version, "the gate was not played on the batch's simulator")
     report_path, meta_path = (Path(admission_run) / name for name in ("report.json", "meta.json"))
     rep, meta = _read_json(report_path), _read_json(meta_path)
