@@ -1,7 +1,7 @@
 """The decision of a vanilla gate: a frozen agent's games on the vanilla game paired, opening by opening, with its games
 on the simulator (`jimbomind.pairing`).
 
-- Unfinished comparisons (games an interface deviation stopped, and divergences nobody can attribute) are listed
+- Unfinished comparisons (interface deviations, unattributed divergences and exhausted environment retries) are listed
   apart. When they are more than 5% of the sampled games, the gate does not pass; exactly 5% passes.
 - Win/loss flips are counted over the completed comparisons (neither unfinished nor ended by an environment fault on
   either side). With no flip among N of them, the simulator's bias on the win rate is bounded by the flip rate's 95%
@@ -37,8 +37,8 @@ def decide(games) -> dict:
     n = len(games)
     if n == 0:
         raise ValueError("a gate needs at least one game")
-    unfinished = [g["id"] for g in games if g["unfinished"]]
-    environment = [g["id"] for g in games if g["environment"] and not g["unfinished"]]
+    unfinished = [g["id"] for g in games if g["unfinished"] or g["environment"]]
+    environment = [g["id"] for g in games if g["environment"]]
     compared = [g for g in games if not g["unfinished"] and not g["environment"]]
     flips = [g["id"] for g in compared if g["sim_won"] != g["vanilla_won"]]
     share = len(unfinished) / n

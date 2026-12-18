@@ -1,0 +1,196 @@
+"""Private, self-contained evidence. Publish only after independent review and approval."""
+import json
+from pathlib import Path
+
+from . import claims, gate, heldout as h, panel, provenance, records, versions
+from .formal_worker import save
+from .heldout import EVALUATED, PURE_MODEL, Refused
+from .simenv import EvalSettings
+
+
+def reuse(sample, target):
+    """Seed a new full run with the matching games. The harness binds the full selection on first launch."""
+    if not (target / records.RECORDS).exists():
+        h._write(target / records.RECORDS, (sample / records.RECORDS).read_bytes())
+    else:
+        full = records.read(target).by_id
+        if any(full.get(k) != v for k, v in records.read(sample).by_id.items()):
+            raise Refused("the resumed vanilla run differs from its paired sample")
+
+
+def unpack(out):
+    import zstandard
+
+    raw = zstandard.ZstdDecompressor().decompress((out / "records.jsonl.zst").read_bytes())
+    h._write(out / records.RECORDS, raw)
+
+
+def outcomes(runs, agents, p, salt, version):
+    scores = {}
+    for role, path in runs.items():
+        if role == PURE_MODEL and path == runs[EVALUATED]:
+            scores[role] = scores[EVALUATED]
+            continue
+        run = h._read_json(path / "run.json")
+        a = agents[role]
+        data = records.read(path)
+        settings = EvalSettings(action_limit=a["action_limit"])
+        simulator = "vanilla" not in version
+        if (run["panel"] != {"name": p.name, "sha256": p.sha256} or run["salt"] != salt
+                or run["agent"] != a["identity"] or run["action_layer"] != a["action_layer"]
+                or run["eval_settings"] != settings.eval_settings() or run["run_version"] != version
+                or (simulator and run.get("platform") != "colab") or run.get("inject")
+                or data.duplicates or data.malformed or len(data.by_id) != len(p.openings)):
+            raise Refused(f"{role}: incomplete or mismatched full run")
+        scores[role] = {}
+        for o in p.openings:
+            r = data.by_id.get(o.id)
+            if (not r or not h._record_matches(r, o.index, vars(o), run) or r["opening"]["panel"] != p.name
+                    or r["run_version"] != version or type(r["won"]) is not bool or r["ending"] == records.INTERFACE
+                    or r["compute"]["budget"] != a["identity"]["budget"]
+                    or r["compute"]["budgeted"]["units"] > r["compute"]["budget"] + 1e-9
+                    or (simulator and (not r["gpu"] or r["gpu"] == "cpu"))):
+                raise Refused(f"{role}: invalid record or unresolved interface deviation for opening {o.index}")
+            scores[role][o.id] = (o.deck, r["won"])
+    return scores
+
+
+def _history(store, n, results):
+    history = {}
+    for entry in store.register()["keys"].values():
+        for attempt in entry["attempts"]:
+            number = attempt["batch"]
+            name = entry["claim"]
+            status = attempt["status"]
+            if number == n:
+                status = h.PASSED if results["claims"][name]["passed"] else h.NOT_PASSED
+            history.setdefault(str(number), {})[name] = {"agent": entry["agent_sha256"], "status": status}
+    return history
+
+
+def _hashes(root):
+    return {p.relative_to(root).as_posix(): versions.sha256_file(p) for p in sorted(root.rglob("*"))
+            if p.is_file() and p != root / "index.json"}
+
+
+def build(store, n, report, results, runs, weights, plan, trial):
+    batch = store.batch_dir(n)
+    work = batch / "evaluation"
+    root = work / "review"
+    rec = store.load(n)
+    save(root / "results.json", results)
+    h._write(root / "gate.json", (work / "gate.json").read_bytes())
+    save(root / "commitment.json", h._read_json(store.commitment_path(n)))
+    h._write(root / "openings.json", store.manifest_path(n).read_bytes())
+    agents = {r: {key: a[key] for key in ("identity", "action_limit", "action_layer")} for r, a in rec["agents"].items()}
+    save(root / "agents.json", agents)
+    save(root / "inventory.json", provenance.inventory(agents[EVALUATED]["action_layer"]["reorder_mask"]))
+    history = {} if trial else _history(store, n, results)
+    save(root / "context.json", {"rehearsal": trial, "salt": store.salt(n).hex(), "publication": rec["publication"],
+                                  "screened_candidates": plan["candidates"], "formal_evaluations": history,
+                                  "evaluation_count": len(history), "multiple_comparison_correction": False,
+                                  "privileged_training_signal": plan.get("privileged_training_signal", False),
+                                  "own_gains": plan.get("own_gains", [])})
+    for phase in (1, 2):
+        info = rec["preflight"][str(phase)][-1]
+        path = batch / "preflight" / info["file"]
+        if versions.sha256_file(path) != info["sha256"]:
+            raise Refused("changed preflight evidence")
+        doc = h._read_json(path)
+        for item in doc["items"]:
+            for ev in item["evidence"]:
+                ev["path"] = Path(ev["path"]).name
+                if item["item"] in ("invariance", "decode_roundtrip", "gate") and not any(
+                        versions.sha256_file(p) == ev["sha256"] for p in work.rglob(ev["path"]) if root not in p.parents):
+                    raise Refused("changed check or gate evidence")
+        save(root / f"phase{phase}.json", doc)
+    for role, path in weights.items():
+        h._write(root / "weights" / f"{role}.pt", path.read_bytes())
+        for check in ("invariance.json", "roundtrip.json"):
+            h._write(root / "checks" / role / check, (work / "checks" / role / check).read_bytes())
+    sources = {"gate-vanilla": work / "gate-vanilla", "gate-simulator": work / "gate-simulator"}
+    sources.update({role: runs[role] for role in weights})
+    for key, directory in sources.items():
+        for name in ("run.json", records.RECORDS):
+            h._write(root / key / name, (directory / name).read_bytes())
+    index = {"format": "formal-review-v1", "files": _hashes(root)}
+    _validate(root)
+    save(root / "index.json", index)
+    return root
+
+
+def _validate(root):
+    context = h._read_json(root / "context.json")
+    doc = h._read_json(root / "commitment.json")
+    manifest = root / "openings.json"
+    salt = bytes.fromhex(context["salt"])
+    p = panel.load_panel(manifest)
+    agents = h._read_json(root / "agents.json")
+    trial = context["rehearsal"]
+    if trial:
+        if (doc["format"] != "rehearsal-v1" or doc["salt_sha256"] != h._sha256(salt)
+                or doc["manifest_sha256"] != p.sha256 or p.openings != tuple(panel.load_panel().subset(2))):
+            raise Refused("invalid rehearsal")
+    elif not h.verify(doc, salt.hex(), manifest.read_bytes())["passed"]:
+        raise Refused("invalid commitment")
+    for phase in (1, 2):
+        check = h._read_json(root / f"phase{phase}.json")
+        if check["phase"] != phase or not check["passed"] or not all(i["passed"] for i in check["items"]):
+            raise Refused("failed preflight")
+    report = h._read_json(root / "gate.json")
+    if (not report["passed"] or report["gate"] != gate.decide(report["games"]) or not report["gate"]["passed"]
+            or report["agent"] != agents[EVALUATED]["identity"] or report["panel"]["sha256"] != p.sha256):
+        raise Refused("invalid paired gate")
+    ids = {g["id"] for g in report["games"]}
+    per_deck, extra = divmod(len(ids), len(panel.DECKS))
+    if (extra or (per_deck != 2 if trial else not 20 <= per_deck <= 40)
+            or ids != {o.id for o in p.subset(per_deck)} or len(ids) != len(report["games"])):
+        raise Refused("wrong gate sample")
+    for side in ("simulator", "vanilla"):
+        path = root / f"gate-{side}"
+        sample = records.read(path)
+        run = h._read_json(path / "run.json")
+        key = "sim_won" if side == "simulator" else "vanilla_won"
+        if (sample.duplicates or sample.malformed or sample.by_id.keys() != ids or run["agent"] != report["agent"]
+                or run["salt"] != h.eval_salt(salt) or run["run_version"] != report[side + "_version"]
+                or any(sample.by_id[g["id"]]["won"] != g[key] for g in report["games"])):
+            raise Refused("gate records do not match")
+    if report["venue"] == "vanilla":
+        full = records.read(root / EVALUATED).by_id
+        if any(full.get(oid) != record for oid, record in sample.by_id.items()):
+            raise Refused("vanilla gate games missing from the full run")
+    elif report["material_deviations"]:
+        raise Refused("material simulator deviation")
+    runs = {}
+    for role, frozen in agents.items():
+        if (h.agent_sha256(frozen["identity"]) != doc["agents"][role]
+                or frozen["action_layer"] != doc["action_layers"][role]
+                or frozen["action_limit"] != doc["action_limits"][role]):
+            raise Refused("agent or settings mismatch")
+        if role == PURE_MODEL and frozen == agents[EVALUATED]:
+            continue
+        runs[role] = root / role
+        if not (root / "weights" / f"{role}.pt").stat().st_size:
+            raise Refused("missing weights")
+        for name in ("invariance.json", "roundtrip.json"):
+            check = h._read_json(root / "checks" / role / name)
+            if (not check["passed"] or check["agent"] != frozen["identity"] or check["salt"] != h.check_salt(salt)
+                    or check["action_layer"] != frozen["action_layer"] or check["run_version"] != report["simulator_version"]
+                    or check["differences"] != 0 or not check["device"]):
+                raise Refused("invalid check")
+    runs.setdefault(PURE_MODEL, runs[EVALUATED])
+    version = report[report["venue"] + "_version"]
+    scores = outcomes(runs, agents, p, h.eval_salt(salt), version)
+    if claims.decide(doc["claims"], scores) != h._read_json(root / "results.json"):
+        raise Refused("scores or claims disagree with records")
+    if (context["screened_candidates"] < 1 or context["evaluation_count"] != len(context["formal_evaluations"])
+            or context["multiple_comparison_correction"] or h._read_json(root / "inventory.json") !=
+            provenance.inventory(agents[EVALUATED]["action_layer"]["reorder_mask"])):
+        raise Refused("invalid context or inventory")
+
+
+def verify(root):
+    index = json.loads((root / "index.json").read_text())
+    if index["format"] != "formal-review-v1" or index["files"] != _hashes(root):
+        raise Refused("review bundle contents differ from the index")
+    _validate(root)

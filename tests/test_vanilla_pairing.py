@@ -139,10 +139,11 @@ def test_an_opening_that_runs_out_of_environment_replays_pairs_as_an_environment
     rep = pairing.pair(sim, van, SIM_VERSION)
     cls = {g["id"].split("/")[1]: g for g in rep["games"]}
     assert (cls["BBBBBBBB"]["class"], cls["BBBBBBBB"]["reason"]) == ("environment", "vanilla")
-    assert cls["BBBBBBBB"]["flip"] is None and not cls["BBBBBBBB"]["unfinished"]
+    assert cls["BBBBBBBB"]["flip"] is None and cls["BBBBBBBB"]["unfinished"]
     assert cls["AAAAAAAA"]["class"] == "none" and cls["CCCCCCCC"]["class"] == "interface"
     g = rep["gate"]
-    assert g["environment_faults"] == ["b_red/BBBBBBBB"] and g["unfinished"] == ["b_red/CCCCCCCC"]
+    assert g["environment_faults"] == ["b_red/BBBBBBBB"]
+    assert g["unfinished"] == ["b_red/BBBBBBBB", "b_red/CCCCCCCC"]
     assert g["simulator_bias"]["compared"] == 1
     assert "environment faults: ['b_red/BBBBBBBB']" in pairing.render(rep)
 
@@ -222,11 +223,14 @@ def test_an_agent_that_draws_random_numbers_pairs_only_with_a_run_of_the_same_sa
     run(sim, p, SIM_VERSION, SimEnv)
     run(van, p, VANILLA_VERSION, mirror({}))
     sim_run, van_run = pairing._run(sim), pairing._run(van)
-    aided = {**sim_run["agent"], "inference": {"policy": "pure_model_plus_aids"}}
+    aided = {**sim_run["agent"], "inference": {"policy": "pure_model_plus_aids", "aids": ["lookahead"]}}
     pure = {**sim_run["agent"], "inference": {"policy": PURE_MODEL}}
     other_salt = {**van_run, "salt": "22" * 16}
     # An aided agent's per-game seeds come from the salt and the opening: only the same salt pairs.
-    pairing.check_runs({**sim_run, "agent": aided}, {**van_run, "agent": aided}, SIM_VERSION)
+    with pytest.raises(ValueError, match="search wheel"):
+        pairing.check_runs({**sim_run, "agent": aided}, {**van_run, "agent": aided, "search_version": {}}, SIM_VERSION)
+    pairing.check_runs({**sim_run, "agent": aided}, {**van_run, "agent": aided, "search_version": SIM_VERSION},
+                       SIM_VERSION)
     with pytest.raises(ValueError, match="same salt"):
         pairing.check_runs({**sim_run, "agent": aided}, {**other_salt, "agent": aided}, SIM_VERSION)
     # The pure model draws no random numbers: any salts pair.
@@ -262,8 +266,11 @@ def test_vanilla_launches_the_agent_eval_launches_for_the_same_inference_config(
     monkeypatch.setattr(vanilla, "VanillaEnvs", Bridges)
     monkeypatch.setattr(vanilla, "run_version", lambda identity: VANILLA_VERSION)
     common = ["--checkpoint", "c.pt", "--per-deck", "1", "--inference", str(cfg)]
+    vanilla_args = ["vanilla", "--bridge", "b.exe", "--lua51", "l", "--scripts", "s", "--out", str(tmp_path / "van")]
+    with pytest.raises(SystemExit, match="--sim-wheel"):
+        cli.main([*vanilla_args, *common])
     for argv in (["eval", "--sim-wheel", "w.whl", "--out", str(tmp_path / "sim")],
-                 ["vanilla", "--bridge", "b.exe", "--lua51", "l", "--scripts", "s", "--out", str(tmp_path / "van")]):
+                 [*vanilla_args, "--sim-wheel", "w.whl"]):
         with pytest.raises(Launched):
             cli.main([*argv, *common])
     sim_cmd, van_cmd = launched

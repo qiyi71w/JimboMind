@@ -200,8 +200,12 @@ class Store:
     """The private store: `batches/<NNN>/` (batch.json, salt, openings.json, commitment.json, reveal.json,
     preflight/), `register.json` (the one-chance register) and `agents.json` (frozen agents and action limits)."""
 
+    batch_format = BATCH_FORMAT
+
     def __init__(self, root):
         self.root = Path(root).resolve()
+        if self.batch_format == BATCH_FORMAT and (self.root / "trial" / "batch.json").exists():
+            raise Refused("a rehearsal directory cannot be a production store")
         inside = next((q for q in (self.root, *self.root.parents) if (q / ".git").exists()), None)
         if inside is not None:
             raise Refused(f"the store {self.root} is inside the Git work tree {inside}; held-out openings stay in a "
@@ -218,7 +222,10 @@ class Store:
         p = self.batch_dir(n) / "batch.json"
         if not p.is_file():
             raise Refused(f"no batch {n} in {self.root}")
-        return json.loads(p.read_text())
+        rec = json.loads(p.read_text())
+        if rec["format"] != self.batch_format or rec["batch"] != n:
+            raise Refused("wrong batch format or number")
+        return rec
 
     def save(self, rec):
         _write(self.batch_dir(rec["batch"]) / "batch.json", _json_bytes(rec))
@@ -310,10 +317,17 @@ def read_dev_run(run_dir):
         raise Refused(f"{run_dir} is not a standard reading (the game's own softlocks, the development action limit)")
     if run.get("agent") is None:
         raise Refused(f"{run_dir} has no agent identity")
+    layer = run.get("action_layer", {})
+    if layer not in [EvalSettings(reorder_mask=m).action_layer() for m in (False, True)]:
+        raise Refused(f"{run_dir} has no supported action layer")
+    if not run["agent"].get("code", {}).get("jimbomind_sha256"):
+        raise Refused("the development reading predates implementation fingerprints; rerun it before committing")
     recs = records.read(run_dir).by_id
     missing = {o.id for o in dev.openings} - recs.keys()
     if missing:
         raise Refused(f"{run_dir} has no record for {len(missing)} of the {len(dev.openings)} panel openings")
+    if any(r.get("agent") != run["agent"] or r.get("action_layer") != layer for r in recs.values()):
+        raise Refused("development records disagree with their agent or action layer")
     return (run["agent"], max(r["n_actions"] for r in recs.values()),
             sum(bool(r["action_limit_exceeded"]) for r in recs.values()))
 
@@ -345,6 +359,7 @@ def new_batch(store: Store, claims, dev_runs: dict, *, per_deck=PER_DECK, size_a
                  "dev_games_over_limit": over, "dev_run": evidence(dev_runs[role]), "frozen_at": now}
             frozen["agents"][h] = f
         agents[role] = {"sha256": h, "identity": identity, "action_limit": f["action_limit"],
+                        "action_layer": _read_json(Path(dev_runs[role]) / "run.json")["action_layer"],
                         "dev_run": evidence(dev_runs[role])}
     if PREVIOUS in agents:
         if agents[PREVIOUS]["sha256"] == agents[EVALUATED]["sha256"]:
@@ -390,6 +405,7 @@ def commitment_doc(rec) -> dict:
             "per_deck": rec["per_deck"], "openings": rec["per_deck"] * len(panel.DECKS), "claims": rec["claims"],
             "salt_sha256": rec["salt_sha256"], "manifest_sha256": rec["manifest_sha256"],
             "agents": {r: a["sha256"] for r, a in sorted(rec["agents"].items())},
+            "action_layers": {r: a["action_layer"] for r, a in sorted(rec["agents"].items())},
             "action_limits": {r: a["action_limit"] for r, a in sorted(rec["agents"].items())}}
 
 
@@ -637,8 +653,9 @@ def _check_per_agent(rec, paths, what, problems, salt):
     for role, a in sorted(rec["agents"].items()):
         mine = [(p, d) for p, d in docs if agent_sha256(d["agent"]) == a["sha256"]]
         _need(mine, f"{role}: no {what} result for agent {a['sha256'][:12]}")
-        found = [(p, problems(d, a["identity"]) + ([] if d.get("salt") == salt else
-                                                     ["not run for this batch (salt is not its check salt)"]))
+        found = [(p, problems(d, a["identity"])
+                  + ([] if d.get("salt") == salt else ["not run for this batch (salt is not its check salt)"])
+                  + ([] if d.get("action_layer") == a["action_layer"] else ["wrong action layer"]))
                  for p, d in mine]
         good = [p for p, probs in found if not probs]
         _need(good, f"{role}: " + "; ".join(f"{p}: {', '.join(probs)}" for p, probs in found))
@@ -848,6 +865,7 @@ def _record_matches(rec, index, opening, run) -> bool:
     o = rec.get("opening") or {}
     return ((o.get("deck"), o.get("seed"), o.get("index")) == (opening["deck"], opening["seed"], index)
             and rec.get("agent") == run["agent"] and rec.get("eval_settings") == run["eval_settings"]
+            and rec.get("action_layer") == run["action_layer"]
             and rec.get("agent_seed") == agent_seed(bytes.fromhex(run["salt"]), index))
 
 
@@ -885,6 +903,8 @@ def verify(commitment, salt_hex, manifest: bytes, runs=()) -> dict:
         role = roles.get(agent_sha256(run["agent"])) if run.get("agent") else None
         check(f"{run_dir}: agent", role is not None, f"a committed agent ({role})")
         if role:
+            check(f"{run_dir}: action layer", run["action_layer"] == commitment["action_layers"][role],
+                  "the committed action layer")
             check(f"{run_dir}: action limit", run["eval_settings"]["action_limit"] == commitment["action_limits"][role],
                   f"the frozen {commitment['action_limits'][role]}")
     return {"passed": all(c["passed"] for c in checks), "checks": checks}

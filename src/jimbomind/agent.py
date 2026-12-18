@@ -21,7 +21,7 @@ aids of all the decisions in a request advance together, their forwards batched 
 import argparse
 import hashlib
 import json
-from importlib import metadata
+from pathlib import Path
 
 import numpy as np
 
@@ -43,17 +43,22 @@ def weights_sha256(state_dict) -> str:
     return h.hexdigest()
 
 
-def antezero_agent_source():
-    """Where the installed antezero-agent package came from (its PEP 610 direct_url), or None."""
-    try:
-        raw = metadata.distribution("antezero-agent").read_text("direct_url.json")
-    except metadata.PackageNotFoundError:
-        return None
-    if not raw:
-        return None
-    d = json.loads(raw)
-    vcs = d.get("vcs_info", {})
-    return {"url": d.get("url"), "commit": vcs.get("commit_id"), "subdirectory": d.get("subdirectory")}
+def implementation():
+    """Bind the policy and its dependencies by content, not the machine-specific installation URL."""
+    import antezero_agent
+
+    def digest(files):
+        h = hashlib.sha256()
+        for name, path in files:
+            h.update(name.encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
+        return h.hexdigest()
+
+    root = Path(__file__).parent
+    external = Path(antezero_agent.__file__).parent
+    modules = ("agent", "budget", "inference", "protocol", "search", "skeleton", "visible")
+    return {"jimbomind_sha256": digest((m, root / f"{m}.py") for m in modules),
+            "antezero_agent_sha256": digest((p.relative_to(external).as_posix(), p)
+                                            for p in sorted(external.rglob("*.py")))}
 
 
 class GreedyPolicy:
@@ -86,7 +91,7 @@ class GreedyPolicy:
                               "tf32": self.dev.type == "cuda", "aids": []},
                 "budget": 0,
                 "conversion_factor": budget.CONVERSION,
-                "code": {"antezero_agent": antezero_agent_source()},
+                "code": implementation(),
             },
             "device": torch.cuda.get_device_name(self.dev) if self.dev.type == "cuda" else "cpu",
         }

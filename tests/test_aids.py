@@ -145,6 +145,38 @@ def test_joker_order_solver_moves_added_mult_before_multiplied_mult(points):
         assert scores[1] > scores[0]
 
 
+def test_perturbation_after_spending_with_remembered_jokers(points):
+    def play(perturb):
+        policy = FakeAided({"budget": 200, "aids": ["lookahead"],
+                            "allocation": {"kind": "equal", "expected_decisions": 2}})
+        policy.begin(0, 7)
+        meter = budget.Meter(200)
+        env, rows, _ = _hand_game(points, (DUO, JOKER))
+
+        def act():
+            prims = budget.Primitives([0], {0: meter})
+            return policy.act(np.zeros(1, np.uint32), *(r[None] for r in rows), [env.visible()], prims)[0]
+
+        act()
+        left = meter.remaining
+        assert 0 < left < 200
+        dump = json.loads(env.game().state_json())
+        for card in dump["jokers"]:
+            card["facing"] = "back"
+        turned = antezero_sim.Game("REAL", dump["back"], dump["stake"])
+        turned.load_state(json.dumps(dump))
+        env.reset_game(turned, rows)
+        if perturb:
+            env.resample_hidden("RESAMPLE", rows)
+        state = visible.decode(env.visible())
+        assert len(policy.games[0].history.face_down_jokers(state)) == 2
+        row = act()
+        assert meter.remaining < left
+        return row.tolist(), meter.remaining
+
+    assert play(False) == play(True)
+
+
 def test_every_draw_of_a_world_is_charged_those_made_again_included(points, monkeypatch):
     # An eternal Joker and a Jolly Joker turned face down (The Amber Acorn): a draw that moves the eternal one to the
     # slot the player can sell changes what the game allows and is made again.

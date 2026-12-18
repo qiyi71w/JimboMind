@@ -1,0 +1,58 @@
+# 正式评测与演练
+
+本机负责两阶段检查、消费登记、配对、场地选择、判定和复核材料。Colab 负责隐藏信息不变性检验、解码往返检验，以及选中模拟器场地时的整批推理。两边安装[同一份代码与 wheel](install.md)，用同一检查点、CUDA 和推理配置。本机另需 Windows 原版桥和[终局夹具证据](heldout.md)。Colab 使用带 `train` 依赖的运行环境。只在已分配、队列空闲的 GPU 上运行一个任务，按[运行器约定](colab.md)记账。命令不申请、释放机器或对外发布。
+
+## 两种起点
+
+- **演练**：本机 `python -m jimbomind.formal rehearse TRIAL --checkpoint MODEL.pt [--reorder-mask]`。TRIAL 必须是新的私有目录。命令输出一次性检查盐。取开发面板每副前两局，使用纯模型、开发动作上限与模拟发布记录。模拟批与正式存放目录格式不同；演练结果只证明流程，不能授权正式评测。
+- **正式**：先独立确认开发面板触发条件和历史资格，再按[留出批](heldout.md)生成、承诺、经批准发布并登记。用 `heldout status` 给出的 `check_salt`。纯模型已是主成绩时，同一角色的两条声明在 `heldout new` 里给相同的开发运行。带辅助时要同时冻结同一网络关闭全部辅助的纯模型，登记相应声明；比较上一版时同时冻结上一版。
+
+## 第一阶段
+
+在 Colab 上对每个不同的冻结智能体运行（有辅助时追加 `--inference CONFIG`；使用屏蔽时追加 `--reorder-mask`）：
+
+```bash
+python -m jimbomind.formal_worker checks --checkpoint MODEL.pt --sim-wheel WHEEL --salt CHECK_SALT --out CHECKS
+```
+
+检验从开发面板每副取 20 点，每点重抽 4 次。将 `CHECKS/` 的两份结果传回本机私有目录。保留查验盐、设备型号和版本，不传游戏文件。创建私有 `plan.json`，路径按命令的工作目录解析：
+
+```json
+{
+  "wheel": "sim.whl", "bridge": "jimbomind-parity.exe",
+  "lua51": "<Windows DLL path>", "scripts": "<Windows scripts directory>",
+  "fixtures_run": "fixtures-run", "manual_confirmation": "manual.json",
+  "admission_run": "admission-run", "parallel": 8, "candidates": 1,
+  "players": {"evaluated": {"checkpoint": "MODEL.pt", "checks": "CHECKS"}},
+  "own_gains": [], "privileged_training_signal": false
+}
+```
+
+`candidates` 填筛选过的候选总数；自研增益与外部起点分列。每个角色给单个检查点文件；带辅助的角色另给 `inference` 文件。不同的纯模型和上一版分别用 `pure_model` 和 `previous`。作废后新批重测用 `fix_evidence` 列出修复证据文件。
+
+```bash
+python -m jimbomind.formal run plan.json --rehearsal TRIAL
+# 正式改为：
+python -m jimbomind.formal run plan.json --store STORE --batch N
+```
+
+同一存放目录只安排一个写入者。第一阶段通过后即登记消耗，随后才把开局交给评测。中断后在原目录原参数续跑。工作目录为批次的 `evaluation/`（演练在 `TRIAL/trial/`）。
+
+## 把关与第二阶段
+
+取已承诺随机流每副前 `per_deck` 局（正式默认 40，允许 20–40），保留原序号。两侧在本机逐决策推理。未完成超过 5% 时作废。按原版逐局墙钟总和（含推理和重放）除以同时运行的槽数估算满载机时，按样本量外推全批。≤24 小时就在原版测，沿用已打过的原版记录；否则在模拟器测，须匹配已准入 wheel 且没有未解决的实质偏差。翻转和未解释的规则偏差按实质偏差处理。整批出现接口偏差时先修复再继续，不作为有效胜负登记。
+
+选中模拟器且第二阶段通过后，本机命令以 2 退出。仅将 `evaluation/simulation.json`、`openings.json` 和所需的私有输入带到 Colab。每个请求角色依次执行，带辅助时追加同一配置：
+
+```bash
+python -m jimbomind.formal_worker simulate --request simulation.json --manifest openings.json \
+  --role evaluated --checkpoint MODEL.pt --sim-wheel WHEEL --out RUN
+```
+
+中断时保留原始记录并续跑。完成后传回 `run.json`、已读回校验的 `records.jsonl.zst` 到本机 `evaluation/simulator/<角色>/`，重跑本机 `run`。其他失败不放行整批，查阅 `preflight/` 和 `evaluation/gate.json`。
+
+## 判定与复核
+
+只有完整分母才能判定。主成绩与纯模型分别以 95% 下界严格高于 35.3% 为准；50% 要求下界至少 50%；与上一版比较要求同批配对差下界严格为正。区间只表示开局抽样误差。
+
+`evaluation/review/` 内含承诺、盐和清单、权重、身份、检查结果、配对和逐局记录、清单与历史。`results.json` 给出分牌组和总体区间、声明判定与措辞。用 `python -m jimbomind.formal verify DIR` 核对文件摘要、身份和记录并重算结果。`index.json` 的摘要须另行保存核对；同目录索引只检查完整性，不证明来源。复核成功后正式结果按声明分别登记。揭示和降为开发面板仍按[留出批流程](heldout.md)操作。复核包在批准前保持私有，公开任何材料前单独审阅路径、披露范围与许可。

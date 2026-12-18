@@ -20,8 +20,7 @@ each opening the pairing reports:
   - `unattributed`: the inputs were the same but the agent chose differently (the agent is not deterministic);
   - `none`: the same trajectory and outcome.
 
-  `interface` and `unattributed` games are unfinished comparisons, listed apart; the gate decision (`jimbomind.gate`)
-  counts them.
+  `interface`, `environment` and `unattributed` games count as unfinished comparisons.
 
 The report also counts the vanilla decision points by kind (blind selection, hand play, shop, pack, rounds under a
 boss that turned cards face down) and the vanilla engine's time per game, without inference.
@@ -40,7 +39,7 @@ from .invariance import CATEGORIES
 from .simenv import EvalSettings, SimEnv
 from .vanilla import input_digest
 
-UNFINISHED_CLASSES = ("interface", "unattributed")
+UNFINISHED_CLASSES = ("interface", "unattributed", "environment")
 
 
 def _run(run_dir) -> dict:
@@ -67,6 +66,8 @@ def check_runs(sim_run: dict, van_run: dict, simulator_version: dict):
         # An agent other than the pure model draws random numbers seeded from the salt and the opening.
         problems.append("the agent draws random numbers seeded from the evaluation salt: the runs must have the "
                         "same salt (--salt)")
+    if sim_run["agent"].get("inference", {}).get("aids") and van_run.get("search_version") != simulator_version:
+        problems.append("the vanilla agent's search wheel does not match the simulator")
     if sim_run.get("agent_calls") != PER_DECISION or van_run.get("agent_calls") != PER_DECISION:
         problems.append("both runs must give the agent one decision per message (--per-decision)")
     for k in ("eval_settings", "action_layer", "visible_state", "judge", "panel"):
@@ -151,7 +152,7 @@ def _game(sim, van) -> dict:
         "sim": {"ending": sim["ending"], "final_ante": sim["final_ante"], "actions": sim["n_actions"]},
         "vanilla": {"ending": van["ending"], "final_ante": van["final_ante"], "actions": van["n_actions"],
                     "fault": van["fault"], "replays": van["replays"]},
-        "flip": None if cls in UNFINISHED_CLASSES or cls == "environment" else sim["won"] != van["won"],
+        "flip": None if cls in UNFINISHED_CLASSES else sim["won"] != van["won"],
         "first_divergence": div,
         "rule_deviations": v["rule_deviations"],
         "interface_deviation": v["interface_deviation"],

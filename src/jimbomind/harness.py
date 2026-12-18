@@ -242,7 +242,7 @@ def _check_agent(run_dir, run, hello):
 
 def evaluate(run_dir, panel, openings, agent_cmd, settings: EvalSettings, run_version, *, per_deck=None, salt=None,
              batch=256, env_factory=SimEnv, hello_timeout=600.0, act_timeout=300.0, log=None, per_decision=False,
-             binding_extra=None, workers=1):
+             binding_extra=None, workers=1, expected_agent=None):
     """Plays every opening of `openings` (from `panel`) without a record in `run_dir`, appending a record per game.
     The agent is started, and its identity checked against the run's, even when nothing is left to play. Returns the
     number of games recorded.
@@ -267,7 +267,10 @@ def evaluate(run_dir, panel, openings, agent_cmd, settings: EvalSettings, run_ve
     pending = deque(Game(o) for o in play_order(salt_b, openings) if o.id not in done)
     agent = AgentProcess(agent_cmd, hello_timeout, act_timeout)
     try:
-        _check_agent(run_dir, run, agent.start())
+        hello = agent.start()
+        if expected_agent is not None and hello["agent"] != expected_agent:
+            raise SystemExit("the running agent differs from the frozen agent")
+        _check_agent(run_dir, run, hello)
         if not pending:
             log(f"{run_dir}: all {len(openings)} openings have a record")
             return 0

@@ -74,11 +74,18 @@ def cmd_vanilla(a):
     agent_cmd = _agent_command(a, settings)
     inject = {k: v for k, v in (("wrong_action", a.inject_wrong_action), ("wrong_state", a.inject_wrong_state))
               if v is not None}
+    binding = {"inject": inject} if inject else {}
+    if a.inference:
+        from . import versions
+
+        if not a.sim_wheel:
+            raise SystemExit("vanilla --inference requires --sim-wheel")
+        binding["search_version"] = versions.simulator_version(a.sim_wheel)
     envs = vanilla.VanillaEnvs(vanilla.BridgeConfig(Path(a.bridge), a.lua51, a.scripts, inject))
     try:
         harness.evaluate(a.out, p, openings, agent_cmd, settings,
                          vanilla.run_version(envs.identity()), per_deck=a.per_deck, salt=a.salt, batch=a.workers,
-                         env_factory=envs, per_decision=True, binding_extra={"inject": inject} if inject else None)
+                         env_factory=envs, per_decision=True, binding_extra=binding)
     finally:
         envs.close()
     rep = report.build_report(a.out)
@@ -389,6 +396,7 @@ def main(argv=None):
 
     v = sub.add_parser("vanilla", help="play a panel's openings on the vanilla game (Windows, via the bridge)")
     v.add_argument("--checkpoint", required=True, help="AnteZero 4475dad checkpoint (ckpt.pt, model.pt or run dir)")
+    v.add_argument("--sim-wheel", help="installed search wheel (required for --inference)")
     v.add_argument("--bridge", required=True, help="jimbomind-parity.exe (built for Windows), as a WSL path")
     v.add_argument("--lua51", required=True, help="the frozen game copy's lua51.dll, as a Windows path")
     v.add_argument("--scripts", required=True, help="the game's extracted scripts, as a Windows path")

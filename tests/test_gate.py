@@ -40,6 +40,13 @@ def test_more_than_5_percent_unfinished_does_not_pass(n, unfinished, passed):
     assert len(d["unfinished"]) == unfinished
 
 
+@pytest.mark.parametrize("faults, passed", [(1, True), (2, False), (20, False)])
+def test_exhausted_environment_replays_count_as_unfinished(faults, passed):
+    result = gate.decide(games(20, environment=faults))
+    assert result["passed"] is passed
+    assert result["unfinished"] == result["environment_faults"]
+
+
 def test_no_flips_bounds_the_bias_by_3_over_the_compared_games():
     d = gate.decide(games(30))
     assert d["simulator_bias"]["flips"] == 0

@@ -12,6 +12,7 @@ from jimbomind.heldout import Refused
 from jimbomind.simenv import EvalSettings
 
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "init.defaultBranch=main"]
+LAYER = EvalSettings(reorder_mask=True).action_layer()
 # The client report of a fixtures run on the modded client: complete, with the pinned mods.
 CLIENT = {"lovely": "Lovely 0.9.0", "az_info": {"smods_version": "1.0.0~BETA-1503a"}, "balatrobot_python": "1.5.2",
           "mods": {"smods": heldout.MOD_PINS["smods_tree"], "balatrobot": heldout.MOD_PINS["balatrobot_tree"]}}
@@ -55,6 +56,7 @@ def manual_record(run, **change):
 
 def identity(name, units=0):
     return {"kind": name, "weights_sha256": hashlib.sha256(name.encode()).hexdigest(),
+            "code": {"jimbomind_sha256": "f" * 64},
             "inference": {"aids": [name]}, "budget": units, "conversion_factor": budget.CONVERSION}
 
 
@@ -63,10 +65,12 @@ def dev_run(path, ident, longest=40):
     dev = panel.load_panel()
     path.mkdir(parents=True)
     (path / "run.json").write_text(json.dumps({"panel": {"name": dev.name, "sha256": dev.sha256},
+                                               "action_layer": LAYER,
                                                "eval_settings": EvalSettings().eval_settings(), "agent": ident}))
     with open(path / "records.jsonl", "w") as f:
         for i, o in enumerate(dev.openings):
             f.write(json.dumps({"opening": {"id": o.id}, "n_actions": longest if i == 7 else 10,
+                                "action_layer": LAYER, "agent": ident,
                                 "action_limit_exceeded": False}) + "\n")
     return path
 
@@ -79,11 +83,13 @@ def sim_run(path, manifest, salt_hex, ident, action_limit, ids=None, tamper=None
     settings = {**EvalSettings().eval_settings(), "action_limit": action_limit}
     (path / "run.json").write_text(json.dumps({
         "panel": {"name": m["panel"], "sha256": hashlib.sha256(manifest.read_bytes()).hexdigest()},
+        "action_layer": LAYER,
         "salt": salt_hex, "agent": ident, "eval_settings": settings}))
     with open(path / "records.jsonl", "w") as f:
         for k, oid in enumerate(ids or [o["id"] for o in m["openings"][:30]]):
             i, o = index.get(oid, (len(index), dict(zip(("deck", "seed"), oid.split("/")))))
             rec = {"opening": {"id": oid, "deck": o["deck"], "seed": o["seed"], "panel": m["panel"], "index": i},
+                   "action_layer": LAYER,
                    "agent": ident, "eval_settings": dict(settings), "agent_seed": agent_seed(bytes.fromhex(salt_hex), i)}
             if tamper and k == 0:
                 tamper(rec)
@@ -140,11 +146,11 @@ class Env:
             inputs["invariance"].append(self.write(f"inv-{n}-{role}.json", {
                 "format": "invariance-v1", "passed": True, "differences": 0, "uncovered_categories": [],
                 "points": 300, "perturbations": 1200, "visible_state": visible.FORMAT, "budget": ident["budget"],
-                "agent": ident, "salt": salt}))
+                "agent": ident, "salt": salt, "action_layer": LAYER}))
             inputs["roundtrip"].append(self.write(f"rt-{n}-{role}.json", {
                 "format": "roundtrip-v1", "passed": True, "differences": 0, "uncovered_categories": [],
                 "points": 300, "visible_state": visible.FORMAT, "decoder": skeleton.FORMAT, "agent": ident,
-                "salt": salt}))
+                "salt": salt, "action_layer": LAYER}))
         self.runs += 1
         inputs["fixtures_run"] = fixtures_run(self.tmp / f"fixtures-{self.runs}")
         inputs["parity_identity"] = self.write("parity-version.txt", json.dumps(TOOL) + "\nthe vanilla game loads\n")
@@ -196,7 +202,8 @@ def _sample(tmp_path, per_deck=2):
     rec = {"batch": 1, "panel": "heldout-v1-001", "per_deck": per_deck, "claims": ["above-best-public"],
            "salt_sha256": hashlib.sha256(SAMPLE_SALT).hexdigest(),
            "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
-           "agents": {"evaluated": {"sha256": heldout.agent_sha256(identity("A1")), "action_limit": 120}}}
+           "agents": {"evaluated": {"sha256": heldout.agent_sha256(identity("A1")), "action_limit": 120,
+                                    "action_layer": LAYER}}}
     return heldout.commitment_doc(rec), manifest
 
 
@@ -235,13 +242,14 @@ def test_a_run_on_other_openings_salt_agent_or_action_limit_does_not_check(tmp_p
 
     def failed(name, **kw):
         args = {"salt_hex": salt, "ident": identity("A1"), "action_limit": 120, **kw}
-        run = sim_run(tmp_path / name, manifest, args["salt_hex"], args["ident"], args["action_limit"], args.get("ids"))
+        run = sim_run(tmp_path / name, manifest, **args)
         return _failed(heldout.verify(commitment, SAMPLE_SALT.hex(), data, [run]))
 
     assert failed("foreign", ids=["b_red/MH7A4N8U", "b_red/AAAAAAAA"]) == ["openings"]
     assert failed("salt", salt_hex="00" * 16) == ["evaluation salt"]
     assert failed("agent", ident=identity("A0")) == ["agent"]
     assert failed("limit", action_limit=3000) == ["action limit"]
+    assert failed("layer", tamper=lambda r: r.update(action_layer=EvalSettings().action_layer())) == ["records"]
     other = tmp_path / "other.json"
     other.write_bytes(heldout.manifest_bytes(heldout.build_manifest(1, bytes(32), 2)))
     run = sim_run(tmp_path / "other-run", other, salt, identity("A1"), 120)
@@ -313,6 +321,8 @@ def _roundtrip(env, n, without=(), **change):
     ("invariance", lambda env, n: {"invariance": []}),
     ("invariance", lambda env, n: _invariance(env, n, passed=False, differences=2)),
     ("invariance", lambda env, n: _invariance(env, n, points=150, perturbations=600)),
+    ("invariance", lambda env, n: _invariance(env, n, action_layer=EvalSettings().action_layer())),
+    ("decode_roundtrip", lambda env, n: _roundtrip(env, n, action_layer=EvalSettings().action_layer())),
     ("invariance", lambda env, n: _invariance(env, n, agent=identity("A0", 64))),
     ("invariance", lambda env, n: _invariance(env, n, budget=0)),
     ("decode_roundtrip", lambda env, n: {"roundtrip": [env.write("rt-bad.json", {
