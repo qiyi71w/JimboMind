@@ -169,7 +169,7 @@ def test_perturbation_after_spending_with_remembered_jokers(points):
         if perturb:
             env.resample_hidden("RESAMPLE", rows)
         state = visible.decode(env.visible())
-        assert len(policy.games[0].history.face_down_jokers(state)) == 2
+        assert state["jokers"] == [{"facing": "back"}, {"facing": "back"}]
         row = act()
         assert meter.remaining < left
         return row.tolist(), meter.remaining
