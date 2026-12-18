@@ -15,8 +15,7 @@ aids (`jimbomind.search`) within the configuration's per-game budget. At each ga
 the pure model's forward first; then, in the decision's block of the counting primitives, the agent records the
 visible state in the History, the allocation gives the decision its allowance, and the aids spend it through the
 primitives; a decision whose game has no budget left, or whose aid a primitive refuses, keeps the greedy action. The
-aids of all the decisions in a request advance together, their forwards batched into one per round
-(`search.serve`).
+aids in a request advance together (`search.serve`). Each round's logical batch can span several CUDA forwards.
 """
 import argparse
 import hashlib
@@ -29,6 +28,12 @@ from . import budget, inference, protocol, search, skeleton, visible
 
 # The C4 inference policy of the pure model, the one agent that draws no random numbers.
 PURE_MODEL = "pure_model_greedy"
+
+# CUDA kernels can round differently with either the batch size or the longest packed sequence. Group by
+# the policy's own token count; keep full evaluation batches for common states and bound memory for long ones.
+_TOKEN_BLOCK = 48
+_BATCH = 256
+_LONG_BATCH = 16
 
 
 def weights_sha256(state_dict) -> str:
@@ -82,6 +87,8 @@ class GreedyPolicy:
         groups, _ = antezero_sim.balatro_obs_layout()
         self.model, mc = models.load(checkpoint, groups, self.dev)
         self.model.eval()
+        if self.dev.type == "cuda":
+            self.model.len_round = _TOKEN_BLOCK
         self._identity = {
             "agent": {
                 "kind": "antezero-4475dad-greedy",
@@ -115,6 +122,40 @@ class GreedyPolicy:
         """A forward of the shared network over decisions' rows, as AnteZero's greedy `Policy.act`: (action rows int32
         [n, 1 + MAX_PICKS]: the most likely legal action, or `actions[k]` where it is not -1, with its most likely
         cards pick by pick; log-probabilities float32 [n, actions] of the legal actions; values float32 [n])."""
+        if self.dev.type != "cuda":
+            return self._forward(obs, sel, mask, specs, hctx, actions)
+
+        # The model counts only observation groups, not selection features. Its len_round pads to the next
+        # block (capped at n_slots); no longer neighbour can change a row's attention shape within a group.
+        lengths = self.model.row_lens(self.torch.from_numpy(obs)).numpy()
+        groups = (lengths - 1) // _TOKEN_BLOCK
+        if len(obs) == _BATCH and not groups.any():
+            return self._forward(obs, sel, mask, specs, hctx, actions)
+
+        inputs = (obs, sel, mask, specs, hctx)
+        if actions is not None:
+            inputs += (np.asarray(actions),)
+        result = None
+        for group in np.unique(groups):
+            width = _LONG_BATCH if group else _BATCH
+            indices = np.flatnonzero(groups == group)
+            for start in range(0, len(indices), width):
+                take = indices[start:start + width]
+                # Empty lanes carry no game data. Each actual sample runs once, including forced picks.
+                batch = []
+                for x in inputs:
+                    block = np.empty((width, *x.shape[1:]), dtype=x.dtype)
+                    np.take(x, take, axis=0, out=block[:len(take)], mode="clip")
+                    block[len(take):] = 0
+                    batch.append(block)
+                outputs = self._forward(*batch)
+                if result is None:
+                    result = tuple(np.empty((len(obs), *y.shape[1:]), dtype=y.dtype) for y in outputs)
+                for dest, y in zip(result, outputs):
+                    dest[take] = y[:len(take)]
+        return result
+
+    def _forward(self, obs, sel, mask, specs, hctx, actions=None):
         torch, dev, model = self.torch, self.dev, self.model
         with torch.inference_mode():
             x = torch.cat([torch.from_numpy(obs), torch.from_numpy(sel)], 1).to(dev)

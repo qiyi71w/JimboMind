@@ -27,11 +27,9 @@ budget cannot pay a call, the primitive refuses it and the decision keeps the gr
 (`budget.with_fallback`).
 
 Both aids are generators that yield their shared-network forwards as requests (`Forward`) instead of running them:
-the aids of all the decisions in one request advance together, and `serve` runs what they ask in one round as one
-forward over all their samples, each charged to its own game. The work of a decision and the order of its calls are
-the same as one at a time; what the batch changes is only the floating-point rounding of each forward, which can
-depend on the other samples beside it (as the pure model's first forward of a request already does). With one
-decision per request (`--per-decision`), every forward holds that decision's samples alone.
+the aids advance together and `serve` collects one logical batch per round, charging each sample to its own game.
+With `--per-decision`, each batch contains only that decision's samples. The CUDA policy groups samples by token
+count and pads each group to stable shapes; other backends may round differently with different batch sizes.
 """
 import itertools
 import math

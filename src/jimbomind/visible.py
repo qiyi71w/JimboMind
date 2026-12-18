@@ -18,9 +18,9 @@ field against the glossary's "player-visible information".
 """
 import json
 
-FORMAT = "visible-v1"
+FORMAT = "visible-v2"
 
-# Top-level dump fields kept as they are.
+# Top-level dump fields shared with the decoder. The blind warning is normalized in project().
 GAME_FIELDS = (
     # the run: deck, stake and their rules
     "back", "stake", "win_ante", "modifiers", "starting_params", "starting_deck_size",
@@ -123,6 +123,9 @@ def available(legal_codes) -> list:
 def project(dump: dict, legal_codes) -> dict:
     """The visible state of the game `dump` (a parsed state dump) whose legal action codes are `legal_codes`."""
     v = {"format": FORMAT, **_pick(dump, GAME_FIELDS)}
+    # At a decision this is a stale highlight warning, reset before the next play. Keep the decoder's boolean
+    # without changing the engine's flag, which matters during scoring (Matador).
+    v["blind"] = dict(v["blind"], triggered=False)
     v["hand"] = [dict(FACE_DOWN, highlighted=c.get("highlighted", False)) if _face_down(c) else _card(c, in_hand=True)
                  for c in dump["hand"]]
     v["discard"] = _canonical(_card(c) for c in dump["discard"] if not _unseen_discard(c))

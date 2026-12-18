@@ -5,6 +5,8 @@ source snapshot. Run-specific hashes (such as the installed wheel or model)
 are recorded separately. A material can be reusable without being regenerable.
 """
 
+from . import visible
+
 _FORK = "87d4e9eba272127c11b2db6f1b9263d88450d36d"
 _UPSTREAM = "4475dadcdebca50653143f1a6d8185f82c69ddc3"
 _REPO = "https://github.com/qiyi71w/antezero"
@@ -111,7 +113,7 @@ def inventory(reorder_mask: bool) -> dict:
         },
         "observation_features": {
             "sources": [_OBS_SOURCE, "sim/src/balatro/ids.rs", "sim/src/balatro/hand_eval.rs"],
-            "visible_state": {"format": "visible-v1", "fields": "docs/visible-state.md"},
+            "visible_state": {"format": visible.FORMAT, "fields": "docs/visible-state.md"},
             "obs_hide_face_down": True,
             "obs_width": 8282,
             "groups": {

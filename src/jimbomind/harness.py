@@ -247,9 +247,8 @@ def evaluate(run_dir, panel, openings, agent_cmd, settings: EvalSettings, run_ve
     The agent is started, and its identity checked against the run's, even when nothing is left to play. Returns the
     number of games recorded.
 
-    With `per_decision`, every message to the agent holds one decision, so its network sees the same batch of one
-    whichever games run beside it: two runs of the same agent on the same openings then decide alike wherever their
-    inputs are alike (pairing a vanilla run with a simulator run needs this). `binding_extra` adds fields the run
+    With `per_decision`, every message holds one decision, independent of the other games in flight. Pairing
+    requires this message boundary even when the agent internally pads CUDA batches. `binding_extra` adds fields the run
     binds, which a resume must match.
 
     With `workers` > 1 the games left are shared out among that many worker processes, each with its own agent

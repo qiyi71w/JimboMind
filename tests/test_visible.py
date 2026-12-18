@@ -30,6 +30,20 @@ def driven_states(want_face_down=3, want_shop=3, max_games=200):
     pytest.fail(f"the driver's games reached too few states: {counts}")
 
 
+def test_blind_warning_is_transient_but_blind_effects_are_visible():
+    _, dump = driven_states(want_face_down=0, want_shop=0)[0]
+    blind = dump["blind"]
+    blind["triggered"] = False
+    assert visible.project(dump, [])["blind"]["triggered"] is False
+    baseline = visible.encode(visible.project(dump, []))
+    blind["triggered"] = True
+    assert visible.project(dump, [])["blind"]["triggered"] is False
+    assert visible.encode(visible.project(dump, [])) == baseline
+    assert blind["triggered"] is True
+    blind["disabled"] = not blind["disabled"]
+    assert visible.encode(visible.project(dump, [])) != baseline
+
+
 def test_the_visible_state_keeps_out_what_the_player_cannot_see():
     states = driven_states()
     face_down_seen = vouchers_hidden = vouchers_shown = 0

@@ -197,6 +197,16 @@ def test_pairing_refuses_runs_that_do_not_pair(tmp_path):
         pairing.pair(sim, sim, SIM_VERSION)
 
 
+def test_two_archived_runs_must_also_match_the_replay_projection(tmp_path):
+    p = make_panel(["AAAAAAAA"])
+    sim, van = tmp_path / "sim", tmp_path / "van"
+    run(sim, p, SIM_VERSION, SimEnv)
+    run(van, p, VANILLA_VERSION, mirror({}))
+    with pytest.raises(ValueError, match="cannot replay projection visible-v1"):
+        pairing.check_runs(dict(pairing._run(sim), visible_state="visible-v1"),
+                           dict(pairing._run(van), visible_state="visible-v1"), SIM_VERSION)
+
+
 def test_pairing_refuses_a_simulator_run_of_another_simulator_than_the_installed_one(tmp_path, monkeypatch):
     version = {**SIM_VERSION, "wheel_sha256": "a" * 64}
     p = make_panel(["AAAAAAAA"])

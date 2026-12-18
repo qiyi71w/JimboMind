@@ -73,6 +73,9 @@ def check_runs(sim_run: dict, van_run: dict, simulator_version: dict):
     for k in ("eval_settings", "action_layer", "visible_state", "judge", "panel"):
         if sim_run[k] != van_run[k]:
             problems.append(f"the runs differ in {k}")
+    # The simulator side is re-encoded here, while vanilla's digests were frozen at play time.
+    if sim_run["visible_state"] != visible.FORMAT:
+        problems.append(f"cannot replay projection {sim_run['visible_state']} with {visible.FORMAT}")
     if problems:
         raise ValueError("; ".join(problems))
 

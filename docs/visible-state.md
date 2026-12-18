@@ -1,6 +1,6 @@
 # 可见局面
 
-评测框架在每个决策把可见局面连同网络观测和合法动作交给智能体。[术语表](../GLOSSARY.md)把可见局面定义为由玩家可见信息组成的结构化局面记录。本文是模拟器侧投影 `visible-v1`（`jimbomind.visible`）的字段白名单，并逐项对照术语表中的「玩家可见信息」：玩家在当前决策前能从界面、规则和本局已公开的历史中获知或推导的信息，包括原版界面给出的操作可用状态；未揭示的牌序、未来商店、本局种子和内部随机状态不在此列。
+评测框架在每个决策把可见局面连同网络观测和合法动作交给智能体。[术语表](../GLOSSARY.md)把可见局面定义为由玩家可见信息组成的结构化局面记录。本文是模拟器侧投影 `visible-v2`（`jimbomind.visible`）的字段白名单，并逐项对照术语表中的「玩家可见信息」：玩家在当前决策前能从界面、规则和本局已公开的历史中获知或推导的信息，包括原版界面给出的操作可用状态；未揭示的牌序、未来商店、本局种子和内部随机状态不在此列。
 
 投影的输入是模拟器的局面导出（`Game.state_json()`，格式与原版的 `az_state` 相同）和底层引擎的合法动作。框架从封装层取一份局面副本（分叉的 `BalatroCoreEnv.game()`）生成投影，输出只含下表列出的字段。智能体收到的是紧凑、按键名排序的 JSON（`visible.encode`），不变性检验也逐字节比较这份 JSON。白名单以外的导出字段一律不输出。
 
@@ -10,12 +10,12 @@
 
 | 字段 | 内容 | 依据 |
 | --- | --- | --- |
-| `format` | 投影版本 `visible-v1` | — |
+| `format` | 投影版本 `visible-v2` | — |
 | `back`、`stake`、`win_ante`、`modifiers`、`starting_params`、`starting_deck_size` | 牌组、赌注及其规则参数 | 规则 |
 | `state` | 当前画面（选盲注、出牌、商店、各类卡包等） | 界面 |
 | `ante`、`round`、`dollars`、`interest_cap`、`interest_amount`、`bankrupt_at`、`rental_rate`、`perishable_rounds`、`ecto_minus`、`probabilities` | 底注、回合、金钱及利息、透支上限、租赁与易腐规则、外质减手牌、概率倍数 | 界面、规则 |
 | `skips`、`hands_played`、`unused_discards` | 本局跳过盲注数、出牌数、未用弃牌数 | 历史 |
-| `blind` | 当前盲注：名称、目标分数、倍率、奖金、Boss 效果状态（禁用、已出牌型、限定牌型、手数与弃牌数修正） | 界面 |
+| `blind` | 当前盲注：名称、目标分数、倍率、奖金、Boss 效果状态（禁用、已出牌型、限定牌型、手数与弃牌数修正）。决策间的选牌警告在下一次出牌前重置，可见局面中 `blind.triggered` 固定为 `false`，不影响结算时的盲注触发和标签状态。 | 界面 |
 | `blind_states`、`blind_choices`、`blind_tags`、`boss_rerolled`、`blind_selected`、`blind_on_deck`、`facing_blind`、`last_blind_boss` | 本底注三个盲注的状态、本底注的 Boss、跳过奖励标签、是否重掷过 Boss | 界面 |
 | `bosses_used` | 本局出现过的各 Boss 次数 | 历史 |
 | `chips`、`hands_left`、`discards_left`、`hands_played_round`、`discards_used`、`round_dollars`、`rr_hands`、`rr_discards`、`temp_handsize`、`round_bonus`、`most_played` | 本回合得分、剩余手数与弃牌数、回合结算金额、每回合基础手数与弃牌数、临时手牌上限、下回合加成、最常打出的牌型 | 界面、历史 |
@@ -65,7 +65,7 @@
 
 ## 搜索用骨架局面（解码器）
 
-智能体做搜索时，把一个决策解码成只含可见内容的骨架局面，用自己的随机数补齐隐藏部分，再在封装层上推演（`jimbomind.skeleton`）。解码器在智能体进程里运行，只读智能体本来就收到的输入和它自己的对局历史，从不复制环境的局面。可见局面 `visible-v1` 本身不变。
+智能体做搜索时，把一个决策解码成只含可见内容的骨架局面，用自己的随机数补齐隐藏部分，再在封装层上推演（`jimbomind.skeleton`）。解码器在智能体进程里运行，只读智能体本来就收到的输入和它自己的对局历史，从不复制环境的局面。
 
 - `skeleton.decode(state, obs, rng=..., face_down_jokers=..., sold=...)`：由可见局面和这个决策的网络观测写出骨架的局面导出（`Game.state_json()` 的形状）；`skeleton.skeleton(...)` 把它读进 `antezero_sim.Game`。`rng` 是智能体的随机数，在可见证据定不下来时抽取面朝下的槽位里是哪张小丑（见下表）。
 - `skeleton.fill(game, state["available"], rng)`：用智能体的随机数抽出种子，经 `Game.resample_hidden` 重抽骨架的隐藏部分，返回补齐后的副本。改变了可见局面 `available`（当前允许的操作）的抽法丢弃重抽，与不变性检验相同；例如面朝下的永恒小丑只能落在不能出售的槽位。`skeleton.draw` 是其中的一次抽取（不合要求时返回 `None`），推理辅助逐次调用它，每次抽取计一次模拟器调用。
