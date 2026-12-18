@@ -1,11 +1,70 @@
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 
 from conftest import make_deck_panel
 from jimbomind import agent, formal, harness, heldout, panel, records, review_bundle, visible
 from jimbomind.simenv import EvalSettings
+
+
+def test_previous_uses_its_own_reviewed_bundle_and_must_match_the_frozen_identity(tmp_path, monkeypatch):
+    root = tmp_path / "old version"
+    jm = root / "jimbomind/src/jimbomind"
+    az = root / "agent/src/antezero_agent"
+    jm.mkdir(parents=True)
+    az.mkdir(parents=True)
+    (jm / "__init__.py").touch()
+    for name in ("skeleton.py", "visible.py"):
+        (jm / name).write_bytes(Path(formal.__file__).with_name(name).read_bytes())
+    (az / "__init__.py").write_text('VERSION = "old"')
+    (jm / "agent.py").write_text("""
+import json, struct, sys
+from antezero_agent import VERSION
+identity = {"code": VERSION, "inference": json.loads(sys.argv[sys.argv.index("--inference") + 1])}
+data = b'H' + json.dumps({"agent": identity}).encode()
+sys.stdout.buffer.write(struct.pack('<I', len(data)) + data)
+sys.stdout.buffer.flush()
+sys.stdin.buffer.read(1)
+""")
+    checkpoint = tmp_path / "model.pt"
+    checkpoint.touch()
+    config = tmp_path / "config.json"
+    config.write_text('{"budget": 1}')
+    layer = {"reorder_mask": True}
+    current = {"code": "new", "budget": 0, "inference": {"policy": agent.PURE_MODEL, "aids": []},
+               "weights_sha256": "weights", "model_config": {}}
+    old = {"code": "old", "inference": {"budget": 1, "reorder_mask": True}}
+    rec = {"agents": {"evaluated": {"identity": current, "action_layer": layer},
+                      "previous": {"identity": old, "action_layer": layer}}}
+    previous = {"checkpoint": checkpoint, "inference": config, "agent_bundle": root}
+    plan = {"players": {"evaluated": {"checkpoint": checkpoint}, "previous": previous}}
+    identify = formal.identify
+    default = formal.command(checkpoint, None, True)
+    monkeypatch.setattr(formal, "identify", lambda cmd: current if cmd == default else identify(cmd))
+    _, commands, _ = formal.check_inputs(rec, plan)
+    assert identify(commands["previous"]) == old
+    decoder = jm / "skeleton.py"
+    original = decoder.read_bytes()
+    decoder.write_bytes(original + b"\ndef fill(*args): raise ValueError('different decoder')\n")
+    with pytest.raises(heldout.Refused, match="roundtrip implementation"):
+        formal.check_inputs(rec, plan)
+    decoder.write_bytes(original)
+    for number in ("NaN", "1e309", "Infinity"):
+        config.write_text('{"lookahead": {"value": ' + number + '}}')
+        with pytest.raises(ValueError, match="JSON"):
+            formal.command(checkpoint, config, True, agent_bundle=root)
+    config.write_text('{"budget": 1}')
+    (az / "__init__.py").write_text('VERSION = "another"')
+    with pytest.raises(heldout.Refused, match="previous"):
+        formal.check_inputs(rec, plan)
+    config.write_text('{"reorder_mask": false}')
+    with pytest.raises(heldout.Refused, match="action layer"):
+        formal.check_inputs(rec, plan)
+    previous["agent_bundle"] = tmp_path / "absent"
+    with pytest.raises(heldout.Refused, match="missing agent bundle"):
+        formal.check_inputs(rec, plan)
 
 
 def test_gate_uses_committed_indices_and_only_rehearses_at_two():

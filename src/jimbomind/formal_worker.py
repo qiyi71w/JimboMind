@@ -7,10 +7,41 @@ from . import harness, heldout, inference, invariance, panel, roundtrip, version
 from .simenv import EvalSettings
 
 
-def command(checkpoint, config, mask):
+# Run the reviewed archive only in the agent process. Keep the current interpreter, simulator
+# and harness; do not change the coordinator's imports or take executable paths from a job.
+_BUNDLED_AGENT = """
+import runpy, sys
+sys.path[:0] = sys.argv[1:3]
+del sys.argv[1:3]
+runpy.run_module('jimbomind.agent', run_name='__main__')
+"""
+
+
+def command(checkpoint, config, mask, *, agent_bundle=None):
     cmd = harness.agent_command(checkpoint, device="cuda", autocast="none")
+    if agent_bundle is not None:
+        root = Path(agent_bundle).resolve()
+        jm, az = root / "jimbomind/src", root / "agent/src"
+        for source in (jm / "jimbomind/__init__.py", jm / "jimbomind/agent.py", az / "antezero_agent/__init__.py"):
+            if not source.is_file():
+                raise heldout.Refused(f"missing agent bundle source: {source}")
+        # Roundtrip runs in this worker, not in the agent. A shared format name does not
+        # establish that the decoder and its visible-state input are the ones being tested.
+        for name in ("skeleton.py", "visible.py"):
+            archived = jm / "jimbomind" / name
+            if not archived.is_file() or archived.read_bytes() != Path(__file__).with_name(name).read_bytes():
+                raise heldout.Refused(f"agent bundle differs from the roundtrip implementation: {name}")
+        cmd = [cmd[0], "-c", _BUNDLED_AGENT, str(jm), str(az), *cmd[3:]]
     if config:
-        cmd += ["--inference", json.dumps(inference.load(config, reorder_mask=mask), sort_keys=True)]
+        if agent_bundle is None:
+            cfg = inference.load(config, reorder_mask=mask)
+        else:
+            # The archived policy, not the current one, fills in version-specific defaults.
+            cfg = json.loads(Path(config).read_text())
+            if not isinstance(cfg, dict) or cfg.get("reorder_mask", mask) is not mask:
+                raise heldout.Refused("agent bundle inference configuration must match the action layer")
+            cfg["reorder_mask"] = mask
+        cmd += ["--inference", json.dumps(cfg, sort_keys=True, allow_nan=False)]
     return cmd
 
 
@@ -58,6 +89,7 @@ def main(argv=None):
     full.add_argument("--workers", type=int, default=1)
     for p in (first, full):
         p.add_argument("--checkpoint", required=True)
+        p.add_argument("--agent-bundle", type=Path, help="unpacked, reviewed code bundle for this agent only")
         p.add_argument("--inference")
         p.add_argument("--sim-wheel", required=True)
         p.add_argument("--out", type=Path, required=True)
@@ -66,11 +98,12 @@ def main(argv=None):
         raise SystemExit("run this worker in the allocated Colab GPU runtime")
     version = versions.simulator_version(args.sim_wheel)
     if args.operation == "checks":
-        cmd = command(args.checkpoint, args.inference, args.reorder_mask)
+        cmd = command(args.checkpoint, args.inference, args.reorder_mask, agent_bundle=args.agent_bundle)
         checks(args.out, cmd, EvalSettings(reorder_mask=args.reorder_mask), version, args.salt)
     else:
         agent = json.loads(args.request.read_text())["agents"][args.role]
-        cmd = command(args.checkpoint, args.inference, agent["action_layer"]["reorder_mask"])
+        cmd = command(args.checkpoint, args.inference, agent["action_layer"]["reorder_mask"],
+                      agent_bundle=args.agent_bundle)
         simulate(args.out, cmd, version, args.request, args.manifest, args.role, args.workers)
 
 

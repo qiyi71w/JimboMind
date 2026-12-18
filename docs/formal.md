@@ -33,6 +33,12 @@ python -m jimbomind.formal_worker checks --checkpoint MODEL.pt --sim-wheel WHEEL
 
 `candidates` 填筛选过的候选总数；自研增益与外部起点分列。每个角色给单个检查点文件；带辅助的角色另给 `inference` 文件。不同的纯模型和上一版分别用 `pure_model` 和 `previous`。作废后新批重测用 `fix_evidence` 列出修复证据文件。
 
+比较上一版时，`players.previous` 的检查点、推理配置和检查结果都要对应冻结的上一版。若实现不同，在该角色下加 `"agent_bundle": "PREVIOUS_DIR"`，指向已解包的[代码归档](colab.md)根目录（含 `jimbomind/src/` 和 `agent/src/`）。在 Colab 对该角色执行 `checks` 和 `simulate` 时都加 `--agent-bundle PREVIOUS_DIR`，使用同一归档在运行时上的路径。省略时沿用当前安装的实现。
+
+归档是可执行代码，只用自行审查过并按保存的摘要核对过的副本；本机计划和工作者参数由操作者提供。旧实现须兼容当前环境、智能体协议和正式推理设置。往返检验在框架内执行，归档的 `skeleton.py`、`visible.py` 必须和框架逐字节相同，否则拒绝使用。归档路径不写入整批请求。
+
+`checks` 记录实际运行的智能体身份，由本机在第一阶段核对。运行计划的输入检查和整批推理启动时均核对完整冻结身份，包括两部分代码指纹；不匹配时停止，不能替换冻结身份。
+
 ```bash
 python -m jimbomind.formal run plan.json --rehearsal TRIAL
 # 正式改为：

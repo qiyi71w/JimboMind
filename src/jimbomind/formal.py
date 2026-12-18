@@ -87,9 +87,10 @@ def check_inputs(rec, plan):
         if role == PURE_MODEL and pure["identity"] == main["identity"]:
             continue
         spec = plan["players"][role]
-        cmd = command(spec["checkpoint"], spec.get("inference"), frozen["action_layer"]["reorder_mask"])
+        cmd = command(spec["checkpoint"], spec.get("inference"), frozen["action_layer"]["reorder_mask"],
+                      agent_bundle=spec.get("agent_bundle"))
         if identify(cmd) != frozen["identity"]:
-            raise Refused(f"{role}: checkpoint or configuration differs from the frozen agent")
+            raise Refused(f"{role}: checkpoint, configuration or implementation differs from the frozen agent")
         commands[role] = cmd
         weights[role] = Path(spec["checkpoint"])
         if not weights[role].is_file():
