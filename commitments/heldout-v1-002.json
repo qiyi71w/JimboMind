@@ -1,0 +1,32 @@
+{
+ "format": "heldout-commitment-v1",
+ "batch": 2,
+ "panel": "heldout-v1-002",
+ "generator": "heldout-v1",
+ "per_deck": 1000,
+ "openings": 15000,
+ "claims": [
+  "above-best-public",
+  "pure-model-above-best-public"
+ ],
+ "salt_sha256": "ffd8b5645f430accd783bf1307163f65de35aa5e8c157de29132ed8e667e5e57",
+ "manifest_sha256": "d102d7b2fae2c049020e11a383bf9bde527ee3d99f7d8772189080cc0ff89582",
+ "agents": {
+  "evaluated": "4795c1224f65692f67efebc14dc524013d0db05843ee357e7cf540b126d6d94b",
+  "pure_model": "4795c1224f65692f67efebc14dc524013d0db05843ee357e7cf540b126d6d94b"
+ },
+ "action_layers": {
+  "evaluated": {
+   "env": "antezero_sim.BalatroCoreEnv",
+   "reorder_mask": true
+  },
+  "pure_model": {
+   "env": "antezero_sim.BalatroCoreEnv",
+   "reorder_mask": true
+  }
+ },
+ "action_limits": {
+  "evaluated": 1998,
+  "pure_model": 1998
+ }
+}
