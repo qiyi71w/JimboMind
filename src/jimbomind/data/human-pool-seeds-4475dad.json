@@ -1,0 +1,40 @@
+{
+ "description": "Seeds of the 30 recorded human games in AnteZero's human start pool, taken from the recording file names (<date>-<time>_<SEED>_<deck>_s8.bal). They are excluded from the reserved bucket for every deck.",
+ "source": {
+  "repository": "https://github.com/namecallfilter/antezero",
+  "commit": "4475dadcdebca50653143f1a6d8185f82c69ddc3",
+  "path": "agent/pools/human_gold_v2_ante6/recordings/"
+ },
+ "seeds": [
+  "12NWNJA5",
+  "15GKQR1I",
+  "1IXAJYE4",
+  "2R84F2DD",
+  "345YLRUM",
+  "373HJGJA",
+  "44QVNVPW",
+  "4GRZVA6F",
+  "6XNKE58Z",
+  "76ZUVT14",
+  "7KPL9CFB",
+  "7SUQDNRI",
+  "7UW97HDQ",
+  "8KXCIX3Y",
+  "DXLHNSI3",
+  "E3B4H6S1",
+  "EU2SNI3C",
+  "H7CVWK57",
+  "LM9Q46NT",
+  "LVQFS6DM",
+  "M5F4IQR8",
+  "MTHDN1G3",
+  "QR7TCZZM",
+  "R3P85X3R",
+  "R6CR1G4L",
+  "S68TU61G",
+  "U8154MX5",
+  "VTL4WC65",
+  "YX8FT2P3",
+  "Z3DHUW2J"
+ ]
+}
