@@ -8,7 +8,8 @@ from jimbomind.panel import load_panel
 from jimbomind.simenv import EvalSettings, SimEnv
 
 
-def test_cuda_decision_is_independent_of_batch_size_and_longer_neighbours(tmp_path):
+@pytest.mark.parametrize("autocast", ["auto", "none", "bf16"])
+def test_cuda_decision_is_independent_of_batch_size_and_longer_neighbours(tmp_path, autocast):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
@@ -20,8 +21,18 @@ def test_cuda_decision_is_independent_of_batch_size_and_longer_neighbours(tmp_pa
     path = tmp_path / "model.pt"
     torch.save({"model": net.state_dict(), "config": {"d_model": 256, "layers": 1, "heads": 8, "deck_emb": False}}, path)
     old_tf32 = torch.backends.cuda.matmul.allow_tf32
+    old_cudnn = torch.backends.cudnn.allow_tf32
     try:
-        policy = GreedyPolicy(path, device="cuda")
+        # A process may start with TF32 enabled even when no autocast was requested.
+        bf16 = autocast == "bf16"
+        torch.backends.cuda.matmul.allow_tf32 = not bf16
+        torch.backends.cudnn.allow_tf32 = not bf16
+        policy = GreedyPolicy(path, device="cuda", autocast=autocast)
+        inference = policy.identity()["agent"]["inference"]
+        assert inference["autocast"] == ("bf16" if bf16 else "none")
+        assert inference["tf32"] is bf16
+        assert torch.backends.cuda.matmul.allow_tf32 is bf16
+        assert torch.backends.cudnn.allow_tf32 is bf16
         rows = _rows(SimEnv.dims())
         opening = load_panel().openings[0]
         SimEnv(EvalSettings()).reset(opening.deck, opening.seed, rows)
@@ -54,3 +65,4 @@ def test_cuda_decision_is_independent_of_batch_size_and_longer_neighbours(tmp_pa
             np.testing.assert_array_equal(result[-1], one[0])
     finally:
         torch.backends.cuda.matmul.allow_tf32 = old_tf32
+        torch.backends.cudnn.allow_tf32 = old_cudnn

@@ -726,10 +726,13 @@ def test_the_softlocks_on_reading_follows_the_routine_one_at_the_target_only():
     assert rf.Schedule.from_spec({"target_updates": 8, "eval": {"every": 4}}).evals_due(8) == [None]
 
 
-def test_the_softlocks_on_reading_plays_its_own_directory_with_softlocks_disabled(tmp_path):
+@pytest.mark.parametrize("device, precision", [("cuda", "bf16"), ("cpu", "none")])
+def test_training_readings_share_precision_but_isolate_softlocks_and_outputs(tmp_path, device, precision):
     from jimbomind import train
-    routine = train.eval_command(tmp_path, {}, 8, tmp_path / "sim.whl")
-    on = train.eval_command(tmp_path, {}, 8, tmp_path / "sim.whl", rf.SOFTLOCKS_ON)
+    routine = train.eval_command(tmp_path, {}, 8, tmp_path / "sim.whl", device_type=device)
+    on = train.eval_command(tmp_path, {}, 8, tmp_path / "sim.whl", rf.SOFTLOCKS_ON, device_type=device)
+    for cmd in (routine, on):
+        assert cmd[cmd.index("--autocast") + 1] == precision
     assert "--disable-softlocks" not in routine and "--disable-softlocks" in on
     assert on[on.index("--out") + 1] == str(tmp_path / "evals/u00008-softlocks-on")
     assert routine[routine.index("--out") + 1] == str(tmp_path / "evals/u00008")
@@ -784,7 +787,7 @@ def test_a_stop_during_the_in_session_evaluation_ends_it(tmp_path, monkeypatch):
                         lambda *a, **k: [sys.executable, "-c", "import time; time.sleep(60)"])
     t0 = time.time()
     assert train.run_eval(tmp_path, {}, 4, tmp_path / "sim.whl", log=lambda *a, **k: None,
-                          should_stop=lambda: True) is None
+                          should_stop=lambda: True, device_type="cpu") is None
     assert time.time() - t0 < 10
 
 

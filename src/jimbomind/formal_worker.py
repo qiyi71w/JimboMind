@@ -8,7 +8,7 @@ from .simenv import EvalSettings
 
 
 def command(checkpoint, config, mask):
-    cmd = harness.agent_command(checkpoint, device="cuda")
+    cmd = harness.agent_command(checkpoint, device="cuda", autocast="none")
     if config:
         cmd += ["--inference", json.dumps(inference.load(config, reorder_mask=mask), sort_keys=True)]
     return cmd

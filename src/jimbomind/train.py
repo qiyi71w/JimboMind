@@ -137,12 +137,14 @@ def early_stop_due(run_dir: Path, sched: rf.Schedule, update: int) -> dict | Non
 
 
 def eval_command(run_dir: Path, spec: dict, update: int, wheel: Path, variant: str | None = None,
-                 reorder_mask: bool = False) -> list:
+                 reorder_mask: bool = False, *, device_type: str) -> list:
     ev = spec.get("eval") or {}
     weights = rf.average_name(update) if variant == rf.AVERAGE else rf.kept_name(update)
+    # These readings drive early stopping; keep their historical precision across resumes.
+    autocast = "bf16" if device_type == "cuda" else "none"
     cmd = [sys.executable, "-m", "jimbomind.cli", "eval", "--checkpoint", str(run_dir / weights),
            "--sim-wheel", str(wheel), "--out", str(run_dir / rf.eval_name(update, variant)),
-           "--batch", str(int(ev.get("batch", 256)))]
+           "--batch", str(int(ev.get("batch", 256))), "--autocast", autocast]
     if ev.get("per_deck"):
         cmd += ["--per-deck", str(int(ev["per_deck"]))]
     if reorder_mask:
@@ -188,7 +190,7 @@ def average_checkpoints(run_dir: Path, updates, target: int) -> dict:
 
 
 def run_eval(run_dir: Path, spec: dict, update: int, wheel: Path, variant: str | None = None, log=print,
-             should_stop=lambda: False, reorder_mask: bool = False, weights: dict | None = None):
+             should_stop=lambda: False, reorder_mask: bool = False, weights: dict | None = None, *, device_type: str):
     """Plays the development panel (or its per-deck prefix) with the kept checkpoint of `update` (or, for the
     `AVERAGE` variant, the averaged network `weights` describes): `jimbomind eval` in a subprocess, which resumes a
     directory left unfinished. Packs the records and appends the reading to evals.jsonl. None when `should_stop`
@@ -197,7 +199,8 @@ def run_eval(run_dir: Path, spec: dict, update: int, wheel: Path, variant: str |
     out = run_dir / name
     log(f"development-panel evaluation of update {update}{f' ({variant})' if variant else ''}: {out}", flush=True)
     t0 = time.time()
-    proc = subprocess.Popen(eval_command(run_dir, spec, update, wheel, variant, reorder_mask), start_new_session=True)
+    cmd = eval_command(run_dir, spec, update, wheel, variant, reorder_mask, device_type=device_type)
+    proc = subprocess.Popen(cmd, start_new_session=True)
     while proc.poll() is None:
         if should_stop():
             log(f"stopping the evaluation of update {update}", flush=True)
@@ -339,7 +342,7 @@ def main(argv=None):
     def evaluate(u, variant):
         weights = average_checkpoints(run_dir, sched.average, u) if variant == rf.AVERAGE else None
         return run_eval(run_dir, spec, u, wheel, variant, should_stop=run.should_stop,
-                        reorder_mask=bool(cfg.reorder_mask), weights=weights)
+                        reorder_mask=bool(cfg.reorder_mask), weights=weights, device_type=dev.type)
 
     plan = Curriculum(cfg, env, state.update, saved)
     plan.start()

@@ -5,8 +5,8 @@
 
 It reads visible states, observations and legal actions on stdin and answers actions on stdout (`jimbomind.protocol`).
 The pure model, like AnteZero's own greedy evaluation, takes the most likely legal action and, pick by pick, the most
-likely cards, under bfloat16 autocast on CUDA. Its one forward per decision goes through the shared-network
-primitive, where each decision's first sample is free: its budget is 0. It draws no random numbers, so the per-game
+likely cards. Evaluation defaults to FP32; CUDA also supports explicit BF16 autocast. The shared-network
+primitive counts one free forward per decision: its budget is 0. It draws no random numbers, so the per-game
 agent seeds go unused.
 
 With `--inference` (a configuration as JSON text, `jimbomind.inference`) the agent is the pure model plus inference
@@ -78,12 +78,14 @@ class GreedyPolicy:
         self.torch, self.hand_select = torch, hand_select
         self.dev = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device)
         if autocast == "auto":
-            autocast = "bf16" if self.dev.type == "cuda" else "none"
+            autocast = "none"
         if autocast == "bf16" and self.dev.type != "cuda":
             raise SystemExit("bf16 autocast needs a CUDA device")
         self.amp = autocast == "bf16"
         if self.dev.type == "cuda":
-            torch.backends.cuda.matmul.allow_tf32 = True
+            # Disabling autocast alone still permits reduced-precision float32 matrix products.
+            torch.backends.cuda.matmul.allow_tf32 = self.amp
+            torch.backends.cudnn.allow_tf32 = self.amp
         groups, _ = antezero_sim.balatro_obs_layout()
         self.model, mc = models.load(checkpoint, groups, self.dev)
         self.model.eval()
@@ -95,7 +97,7 @@ class GreedyPolicy:
                 "weights_sha256": weights_sha256(self.model.state_dict()),
                 "model_config": {k: list(v) if isinstance(v, tuple) else v for k, v in mc.items()},
                 "inference": {"policy": PURE_MODEL, "autocast": autocast,
-                              "tf32": self.dev.type == "cuda", "aids": []},
+                              "tf32": self.amp, "aids": []},
                 "budget": 0,
                 "conversion_factor": budget.CONVERSION,
                 "code": implementation(),
