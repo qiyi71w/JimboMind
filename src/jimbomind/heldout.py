@@ -28,8 +28,9 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
+from zipfile import BadZipFile
 
-from . import budget, judge, panel, records, skeleton, visible
+from . import budget, judge, panel, records, skeleton, versions, visible
 from .harness import agent_seed
 from .invariance import RESULT_FORMAT as INVARIANCE_FORMAT
 from .roundtrip import RESULT_FORMAT as ROUNDTRIP_FORMAT
@@ -718,8 +719,7 @@ def _check_phase1(rec):
     return f"passed ({rec['preflight']['1'][-1]['file']})", []
 
 
-def _check_gate(rec, gate):
-    doc = _read_json(gate)
+def _check_gate(rec, gate, doc):
     _need(doc["panel"] == {"name": rec["panel"], "sha256": rec["manifest_sha256"]},
           "the gate was not played on this batch's openings")
     _need(agent_sha256(doc["agent"]) == rec["agents"][EVALUATED]["sha256"],
@@ -728,35 +728,67 @@ def _check_gate(rec, gate):
     return "the paired vanilla gate passed", [evidence(gate)]
 
 
-def _check_deviations(venue, gate, admission_run, sim_wheel):
+def _check_phase1_simulator(store, rec, version):
+    _need(_phase_passed(rec, 1), "phase 1 has not passed")
+    latest = rec["preflight"]["1"][-1]
+    path = store.batch_dir(rec["batch"]) / "preflight" / latest["file"]
+    data = path.read_bytes()
+    _need(_sha256(data) == latest["sha256"], "changed phase 1 report")
+    items = {i["item"]: i for i in json.loads(data)["items"]}
+    for name in ("invariance", "decode_roundtrip"):
+        files = items[name]["evidence"]
+        _need(len(files) == len(rec["agents"]), f"phase 1 lacks {name} evidence for the batch's agents")
+        for ev in files:
+            data = Path(ev["path"]).read_bytes()
+            _need(_sha256(data) == ev["sha256"], f"changed phase 1 {name} evidence: {ev['path']}")
+            _need(json.loads(data).get("run_version") == version,
+                  f"phase 1 {name} evidence is not for the batch's simulator: {ev['path']}")
+    return {"path": str(path.resolve()), "sha256": latest["sha256"]}
+
+
+def _check_deviations(store, rec, venue, gate, admission_run, sim_wheel):
     if venue == "vanilla":
         return "not required: the main score is measured on vanilla", []
-    devs = _read_json(gate)["material_deviations"]
+    devs = gate["material_deviations"]
     _need(not devs, f"{len(devs)} unresolved material deviations in the gate")
-    _need(admission_run and sim_wheel, "needs the admission parity run of the simulator version and its wheel")
-    rep = _read_json(Path(admission_run) / "report.json")
-    meta = _read_json(Path(admission_run) / "meta.json")
-    wheel = _file_sha256(sim_wheel)
-    _need(meta["simulator"]["wheel_sha256"] == wheel,
-          f"the admission run tested wheel {meta['simulator']['wheel_sha256'][:12]}, the batch runs {wheel[:12]}")
+    _need(admission_run and sim_wheel, "needs the admission parity run and the batch's simulator wheel")
+    try:
+        version = versions.simulator_version(sim_wheel)
+    except (BadZipFile, ImportError, RuntimeError) as e:
+        raise _Unmet(f"cannot verify the installed simulator: {e}") from e
+    _need(gate.get("simulator_version") == version, "the gate was not played on the batch's simulator")
+    report_path, meta_path = (Path(admission_run) / name for name in ("report.json", "meta.json"))
+    rep, meta = _read_json(report_path), _read_json(meta_path)
+    admitted = meta["simulator"]
+    for field in ("commit", "wheel_sha256", "source"):
+        _need(admitted.get(field) == version[field],
+              f"the admission run's simulator {field} is {admitted.get(field)!r}, expected {version[field]!r}")
     _need(rep["passed"] is True, "the simulator version's admission parity did not pass")
-    return (f"no material deviation in the gate; admission passed for wheel {wheel[:12]}",
-            [evidence(Path(admission_run) / "report.json"), evidence(Path(admission_run) / "meta.json")])
+    phase1 = _check_phase1_simulator(store, rec, version)
+    return (f"no material deviation in the gate; admission passed for {version['commit']} "
+            f"and wheel {version['wheel_sha256']}", [evidence(report_path), evidence(meta_path), phase1])
 
 
 def preflight_phase2(store: Store, n, *, gate, venue, admission_run=None, sim_wheel=None) -> dict:
-    """The checks after the paired vanilla gate and before the whole batch: phase 1 passed, the gate passed on this
-    batch with the evaluated agent and, with the main score on the simulator, no unresolved material deviation.
-    Records the venue. Saved with the batch."""
+    """Check the paired gate and phase 1 before the full batch. A simulator score needs the running simulator's
+    admission, gate and phase 1 check evidence; `sim_wheel` must match the installed simulator. Save the result
+    and venue."""
     if venue not in VENUES:
         raise Refused(f"the venue is one of {', '.join(VENUES)}")
     rec = store.load(n)
     _require_state(rec, CONSUMED)
     rec["venue"] = venue
+    gate_doc = None
+
+    def check_gate():
+        nonlocal gate_doc
+        gate_doc = _read_json(gate)
+        return _check_gate(rec, gate, gate_doc)
+
     items = [
         _item("phase_1", lambda: _check_phase1(rec)),
-        _item("gate", lambda: _check_gate(rec, gate)),
-        _item("material_deviation", lambda: _check_deviations(venue, gate, admission_run, sim_wheel)),
+        _item("gate", check_gate),
+        _item("material_deviation", lambda: _check_deviations(store, rec, venue, gate_doc, admission_run, sim_wheel)),
     ]
     return _save_preflight(store, rec, 2, items, {"venue": venue})
 

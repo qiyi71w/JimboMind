@@ -118,9 +118,11 @@ stateDiagram-v2
 | --- | --- |
 | `phase_1` | 第一阶段最近一次通过 |
 | `gate` | 把关结果在这批开局上（面板名与清单哈希）、由被评智能体对局，并且通过 |
-| `material_deviation` | 场地为模拟器时：把关未发现实质偏差，且这个模拟器版本（`--sim-wheel` 的 SHA-256）的准入对拍（`--admission-run`）通过。场地为原版时不要求 |
+| `material_deviation` | 场地为模拟器时：把关未发现实质偏差；准入对拍（`--admission-run`）已通过，其分叉提交和 wheel SHA-256 与运行版本相同；把关和第一阶段的不变性、解码往返证据也必须来自同一版本。场地为原版时不要求此项 |
 
 把关结果文件须是一个 JSON 对象，至少含 `passed`（布尔）、`panel`（`{"name", "sha256"}`）、`agent`（冻结智能体身份）和 `material_deviations`（未解决的实质偏差列表）。第二阶段同时记下场地（`--venue simulator|vanilla`）。
+
+模拟器场地的把关结果还须含完整的 `simulator_version`。`--sim-wheel` 须是已安装的 wheel；第一阶段通过时所用的不变性和解码往返证据文件须保留原样，以便核对其 `run_version`。
 
 ## 一次机会登记
 

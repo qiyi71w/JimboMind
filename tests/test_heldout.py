@@ -3,10 +3,11 @@ import hashlib
 import json
 import os
 import subprocess
+import zipfile
 
 import pytest
 
-from jimbomind import budget, buckets, heldout, judge, panel, skeleton, visible
+from jimbomind import budget, buckets, heldout, judge, panel, skeleton, versions, visible
 from jimbomind.harness import agent_seed
 from jimbomind.heldout import Refused
 from jimbomind.simenv import EvalSettings
@@ -137,20 +138,21 @@ class Env:
             heldout.record_publication(self.store, n, self.repo, "HEAD", rel)
         return self.git("rev-parse", "HEAD").strip(), rel
 
-    def phase1_inputs(self, n, **override):
+    def phase1_inputs(self, n, *, version=None, **override):
         rec = self.store.load(n)
         salt = heldout.status(self.store, n).get("check_salt")
         inputs = {"invariance": [], "roundtrip": []}
+        run_version = {"run_version": version} if version is not None else {}
         for role, a in rec["agents"].items():
             ident = a["identity"]
             inputs["invariance"].append(self.write(f"inv-{n}-{role}.json", {
                 "format": "invariance-v1", "passed": True, "differences": 0, "uncovered_categories": [],
                 "points": 300, "perturbations": 1200, "visible_state": visible.FORMAT, "budget": ident["budget"],
-                "agent": ident, "salt": salt, "action_layer": LAYER}))
+                "agent": ident, "salt": salt, "action_layer": LAYER, **run_version}))
             inputs["roundtrip"].append(self.write(f"rt-{n}-{role}.json", {
                 "format": "roundtrip-v1", "passed": True, "differences": 0, "uncovered_categories": [],
                 "points": 300, "visible_state": visible.FORMAT, "decoder": skeleton.FORMAT, "agent": ident,
-                "salt": salt, "action_layer": LAYER}))
+                "salt": salt, "action_layer": LAYER, **run_version}))
         self.runs += 1
         inputs["fixtures_run"] = fixtures_run(self.tmp / f"fixtures-{self.runs}")
         inputs["parity_identity"] = self.write("parity-version.txt", json.dumps(TOOL) + "\nthe vanilla game loads\n")
@@ -162,12 +164,12 @@ class Env:
         self.publish(n)
         assert heldout.preflight_phase1(self.store, n, **self.phase1_inputs(n))["passed"]
 
-    def gate(self, n, passed=True, deviations=()):
+    def gate(self, n, passed=True, deviations=(), *, version=None):
         rec = self.store.load(n)
         return self.write(f"gate-{n}.json", {"passed": passed, "panel": {"name": rec["panel"],
                                                                         "sha256": rec["manifest_sha256"]},
                                             "agent": rec["agents"][heldout.EVALUATED]["identity"],
-                                            "material_deviations": list(deviations)})
+                                            "material_deviations": list(deviations), "simulator_version": version})
 
     def status(self, n, claim="above-best-public"):
         rec = self.store.load(n)
@@ -388,30 +390,102 @@ def test_every_agent_of_the_batch_needs_its_own_invariance_and_roundtrip(env):
     assert [i["detail"].split(":")[0] for i in doc["items"] if not i["passed"]] == ["pure_model"]
 
 
-def test_phase_two_needs_the_gate_passed_and_on_the_simulator_no_material_deviation(env, tmp_path):
+@pytest.fixture
+def installed_sim(tmp_path, monkeypatch):
+    wheel = tmp_path / "sim.whl"
+    package = tmp_path / "antezero_sim"
+    package.mkdir()
+    installed = package / "__init__.py"
+    installed.write_bytes(b"wheel bytes")
+    with zipfile.ZipFile(wheel, "w") as z:
+        z.write(installed, "antezero_sim/__init__.py")
+    monkeypatch.setattr(versions, "installed_package_dir", lambda: package)
+    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    keys = {"source": versions.FORK_REPO, "commit": versions.FORK_COMMIT, "wheel_sha256": digest}
+    version = {"simulator": "antezero", "fork": True, **keys}
+    return wheel, installed, version
+
+
+def test_phase_two_binds_admission_and_gate_to_the_running_simulator(env, tmp_path, installed_sim):
+    wheel, installed, version = installed_sim
+    keys = {k: version[k] for k in ("source", "commit", "wheel_sha256")}
     n = env.new()
-    env.ready(n)
+    env.publish(n)
+    assert heldout.preflight_phase1(env.store, n, **env.phase1_inputs(n, version=version))["passed"]
     heldout.consume(env.store, n)
-    wheel = env.write("sim.whl", "wheel bytes")
+
     adm = tmp_path / "admission"
     adm.mkdir()
     (adm / "report.json").write_text(json.dumps({"passed": True}))
-    (adm / "meta.json").write_text(json.dumps({"simulator": {"wheel_sha256": hashlib.sha256(b"wheel bytes")
-                                                             .hexdigest()}}))
 
-    def failed(**kw):
-        doc = heldout.preflight_phase2(env.store, n, **kw)
-        return [i["item"] for i in doc["items"] if not i["passed"]]
+    def phase2(*, gate_version=version, **metadata):
+        (adm / "meta.json").write_text(json.dumps({"simulator": metadata}))
+        return heldout.preflight_phase2(env.store, n, gate=env.gate(n, version=gate_version),
+                                       venue="simulator", admission_run=adm, sim_wheel=wheel)
 
-    assert failed(gate=env.gate(n, passed=False), venue="vanilla") == ["gate"]
-    assert failed(gate=env.gate(n, deviations=["D1"]), venue="simulator", admission_run=adm, sim_wheel=wheel) == [
-        "material_deviation"]
-    assert failed(gate=env.gate(n), venue="simulator", admission_run=adm, sim_wheel=env.write("o.whl", "x")) == [
-        "material_deviation"]
+    old_commit = "424b8210e83dfd533b8e994e6530019596acc850"
+    bad_metadata = [({**keys, "commit": old_commit}, "commit"),
+                    ({k: v for k, v in keys.items() if k != "commit"}, "commit"),
+                    ({**keys, "wheel_sha256": "0" * 64}, "wheel_sha256"),
+                    ({**keys, "source": "another fork"}, "source")]
+    for metadata, field in bad_metadata:
+        result = phase2(**metadata)
+        failed = [i for i in result["items"] if not i["passed"]]
+        assert [i["item"] for i in failed] == ["material_deviation"]
+        assert f"admission run's simulator {field}" in failed[0]["detail"]
+    for gate_version in (None, {**version, "commit": old_commit}, {**version, "wheel_sha256": "0" * 64}):
+        result = phase2(gate_version=gate_version, **keys)
+        assert [i["detail"] for i in result["items"] if not i["passed"]] == [
+            "the gate was not played on the batch's simulator"]
+    installed.write_bytes(b"another simulator")
+    result = phase2(**keys)
+    assert "cannot verify the installed simulator" in result["items"][-1]["detail"]
     with pytest.raises(Refused, match="phase 2"):
         heldout.record_result(env.store, n, "above-best-public", True, [{"what": "report"}])
-    assert failed(gate=env.gate(n, deviations=["D1"]), venue="vanilla") == []
-    assert failed(gate=env.gate(n), venue="simulator", admission_run=adm, sim_wheel=wheel) == []
+    installed.write_bytes(b"wheel bytes")
+    assert phase2(**keys)["passed"]
+
+
+@pytest.mark.parametrize("check", ["invariance", "roundtrip"])
+def test_simulator_venue_needs_phase_one_checks_of_that_version(env, tmp_path, check, installed_sim):
+    wheel, _, version = installed_sim
+    n = env.new()
+    env.publish(n)
+    inputs = env.phase1_inputs(n, version=version)
+    path = inputs[check][0]
+    doc = json.loads(path.read_text())
+    path.write_text(json.dumps({**doc, "run_version": {**version, "wheel_sha256": "0" * 64}}))
+    assert heldout.preflight_phase1(env.store, n, **inputs)["passed"]
+    heldout.consume(env.store, n)
+    adm = tmp_path / "admission"
+    adm.mkdir()
+    (adm / "report.json").write_text(json.dumps({"passed": True}))
+    identity = {k: version[k] for k in ("source", "commit", "wheel_sha256")}
+    (adm / "meta.json").write_text(json.dumps({"simulator": identity}))
+
+    def phase2():
+        return heldout.preflight_phase2(env.store, n, gate=env.gate(n, version=version),
+                                       venue="simulator", admission_run=adm, sim_wheel=wheel)
+
+    failed = [i["detail"] for i in phase2()["items"] if not i["passed"]]
+    assert len(failed) == 1 and "evidence is not for the batch's simulator" in failed[0]
+    path.write_text(json.dumps(doc))  # A replacement for a passed check is not the evidence that passed phase 1.
+    failed = [i["detail"] for i in phase2()["items"] if not i["passed"]]
+    assert len(failed) == 1 and "changed phase 1" in failed[0]
+
+
+def test_phase_two_needs_the_gate_passed_but_vanilla_does_not_need_simulator_admission(env):
+    n = env.new()
+    env.ready(n)
+    heldout.consume(env.store, n)
+    gate = env.gate(n, passed=False)
+    result = heldout.preflight_phase2(env.store, n, gate=gate, venue="vanilla")
+    assert [i["item"] for i in result["items"] if not i["passed"]] == ["gate"]
+    gate = env.gate(n, deviations=["D1"])
+    result = heldout.preflight_phase2(env.store, n, gate=gate, venue="simulator")
+    assert [i["detail"] for i in result["items"] if not i["passed"]] == [
+        "1 unresolved material deviations in the gate"]
+    assert heldout.preflight_phase2(env.store, n, gate=gate, venue="vanilla")["passed"]
 
 
 # ------------------------------------------------------------------------------------------------ one-chance keys
