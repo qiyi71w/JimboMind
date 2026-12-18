@@ -83,6 +83,19 @@ venv-client\Scripts\python.exe parity\client\replay.py --run <运行目录> --ga
 
 ## 更新
 
-- 模拟器换版本（换提交或重新构建 wheel）：构建新 wheel，用 `uv pip install --reinstall` 装进环境，之后的评测用新的 `--sim-wheel`。运行目录绑定模拟器版本，换版本后要用新的运行目录，旧目录不能续跑；记录只能在它们自己的模拟器版本上重放。换提交时，`parity/Cargo.toml` 的 `rev` 与 `parity/src/main.rs` 的 `FORK_COMMIT` 一起改成新提交，重新构建 `jimbomind-parity`，再跑一遍准入对拍。
-- 正式模拟器场地只接受已准入的归档 wheel。核对构建来源并完成准入对拍后，在 `src/jimbomind/versions.py` 一起钉定分叉提交 `FORK_COMMIT` 和该归档文件的 `ADMITTED_WHEEL_SHA256`。同一提交的本地重建可用于开发，但哈希不同时不能替代正式构建。
-- JimboMind 自身：拉取新代码后重新执行最后一条安装命令。
+换模拟器提交时，在独立工作目录按以下顺序操作。保留旧 wheel、智能体归档、桥和运行目录。旧记录只能用原版本重放，新版本必须另开运行目录。
+
+1. 确定分叉的完整提交号。将 `parity/Cargo.toml` 里 `oracle` 和 `sim` 的 `rev`、`parity/src/main.rs` 的 `FORK_COMMIT` 一起更新。在仓库根目录让 Cargo 按新清单刷新已有锁文件：
+
+   ```bash
+   cargo metadata --format-version 1 --manifest-path parity/Cargo.toml > /dev/null
+   git diff -- parity/Cargo.toml parity/Cargo.lock parity/src/main.rs
+   cargo build --release --locked --manifest-path parity/Cargo.toml
+   ```
+
+   核对 `parity/Cargo.lock` 里两个包的 Git 来源、`rev` 和 `#` 后的实际提交。只接受此次换版所需的依赖变化，连同清单和桥一起提交。若出现无关变动或锁定构建失败，先查明原因。准入时仍按[原版对拍工具](#原版对拍工具)在 Windows 上做锁定构建并核对 `version` 输出。
+2. 更新本文的依赖说明、构建和安装命令中的提交号。在干净的输出目录按上文构建 wheel，保存归档和 SHA-256，在新环境安装它和同一提交的 `antezero-agent`。核对并更新 `src/jimbomind/provenance.py` 的 `_FORK`、上游基线、来源文件及摘要。
+3. 在候选环境把 `src/jimbomind/versions.py` 的 `FORK_COMMIT` 指向该提交，用新 wheel 和桥重新做[准入对拍](parity.md)。核对构建来源、桥的模拟器提交和运行记录中的提交及 wheel 摘要。换桥还要重做真实客户端冒烟，重新生成并核对[终局夹具证据](heldout.md)。通过后才将 `ADMITTED_WHEEL_SHA256` 设为这份归档的摘要，与上述钉版一起提交。
+4. 在已提交、干净的 HEAD 上，使用该版本的 JimboMind 按[Colab 归档步骤](colab.md)运行 `bundle`。核对 `BUNDLE.json` 的 `jimbomind_commit` 和 `fork_commit`，确认包内的 `versions.py`、分叉 `agent/` 和配套 wheel 来自上述版本，再更新训练和评测归档。正式评测只使用已准入的组合。
+
+只重建同一提交的 wheel 时，用 `uv pip install --reinstall` 安装，之后的 `--sim-wheel` 指向实际安装的文件。摘要不同时可用于开发，但不能替代正式构建。更新 JimboMind 自身后重新执行[安装](#安装)中的最后一条命令。
