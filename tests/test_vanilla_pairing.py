@@ -3,6 +3,8 @@ the vanilla bridge: it plays the simulator's game and reports to the harness as 
 deviations, an interface deviation raised as `harness.Unfinished`). Faults are planted per opening, so the pairing's
 classes, its unfinished-comparison list and the gate decision can be checked against what was planted."""
 import json
+import os
+from pathlib import Path
 
 import pytest
 
@@ -11,7 +13,7 @@ from jimbomind import harness, pairing, records
 from jimbomind.agent import PURE_MODEL
 from jimbomind.report import build_report
 from jimbomind.simenv import EvalSettings, SimEnv
-from jimbomind.vanilla import input_digest
+from jimbomind.vanilla import PROTOCOL, Bridge, BridgeConfig, input_digest
 
 pytest.importorskip("antezero_sim")
 
@@ -20,6 +22,19 @@ SIM_VERSION = {"simulator": "antezero", "commit": COMMIT}
 VANILLA_VERSION = {"vanilla": {"lua51_sha256": "test"}, "bridge": {"exe_sha256": "test"},
                    "simulator": {"commit": COMMIT}}
 SALT = "11" * 16
+
+
+@pytest.mark.skipif(os.name != "posix", reason="the bridge runs under WSL")
+def test_bridge_resolves_the_executable_before_changing_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "tools").mkdir()
+    for exe in (Path("stub.exe"), Path("tools/stub.exe"), tmp_path / "tools/stub.exe"):
+        hello = json.dumps({"protocol": PROTOCOL, "identity": {}})
+        exe.write_text(f"#!/bin/sh\ntest -f ./stub.exe && echo '{hello}'\n")
+        exe.chmod(0o700)
+        bridge = Bridge(BridgeConfig(exe, "lua", "scripts"))
+        bridge.close()
+        assert bridge.identity == {}
 
 
 def mirror(plans):

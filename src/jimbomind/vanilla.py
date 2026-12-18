@@ -73,8 +73,9 @@ class Bridge:
         env = dict(os.environ, BALATRO_LUA51=cfg.lua51, BALATRO_SRC=cfg.scripts)
         wslenv = [v for v in env.get("WSLENV", "").split(":") if v]
         env["WSLENV"] = ":".join([*wslenv, *(v for v in GAME_VARIABLES if v not in wslenv)])
-        self.proc = subprocess.Popen([str(cfg.exe), "bridge"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     cwd=Path(cfg.exe).parent, env=env)
+        exe = Path(cfg.exe).absolute()
+        self.proc = subprocess.Popen([str(exe), "bridge"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     cwd=exe.parent, env=env)
         self._buf = b""
         try:
             hello = self._line(START_TIMEOUT)
