@@ -81,3 +81,16 @@ def test_repair_only_replays_unresolved_vanilla_games(tmp_path):
     formal.save(gate, {"passed": True, "venue": "vanilla", "games": []})
     formal.retry_interfaces(tmp_path, {"interface_fix": fix}, {}, {})
     assert records.read(full).by_id == records.read(van).by_id
+
+
+def test_replacement_requires_same_game_and_new_smoke_before_invalidation(tmp_path):
+    prior = {"original": {"vanilla": "original", "bridge": "old"}}
+    formal.save(tmp_path / "binding.json", prior)
+    formal.save(tmp_path / "gate.json", {"passed": True, "venue": "vanilla",
+                                        "games": [{"id": "bad", "class": "interface"}]})
+    plan = {"interface_fix": tmp_path / "gate.json"}
+    for game, message in (("different", "version"), ("original", "smoke")):
+        with pytest.raises(heldout.Refused, match=message):
+            formal.retry_interfaces(tmp_path, plan, {"original": {"vanilla": game, "bridge": "new"}}, {})
+        assert (tmp_path / "gate.json").exists()
+        assert heldout._read_json(tmp_path / "binding.json") == prior

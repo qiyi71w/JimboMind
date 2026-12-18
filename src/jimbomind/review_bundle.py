@@ -139,10 +139,12 @@ def build(store, n, report, results, runs, weights, plan, trial):
                         versions.sha256_file(p) == ev["sha256"] for p in work.rglob(ev["path"]) if root not in p.parents):
                     raise Refused("changed check or gate evidence")
         save(root / f"phase{phase}.json", doc)
-    frozen_weights = h._read_json(work / "binding.json")["weights"]
+    binding = h._read_json(work / "binding.json")
+    save(root / "binding.json", binding)
+    frozen_weights = binding["weights"]
     for repair in (work / "repairs").glob("*/repair.json"):
         proof = h._read_json(repair)
-        for ev in [proof["fix"], *proof.get("fixtures", [])]:
+        for ev in [proof["fix"], *proof.get("fixtures", []), *proof.get("smoke", [])]:
             ev["path"] = Path(ev["path"]).name
         save(root / "repairs" / repair.parent.name / repair.name, proof)
     for role, path in weights.items():
@@ -181,8 +183,14 @@ def _validate(root):
         if check["phase"] != phase or not check["passed"] or not all(i["passed"] for i in check["items"]):
             raise Refused("failed preflight")
     report = h._read_json(root / "gate.json")
-    replayed = paired_gate(root / "gate-simulator", root / "gate-vanilla", report["simulator_version"], p,
-                           report["parallelism"])
+    binding = h._read_json(root / "binding.json")
+    slots = min(len(panel.DECKS) * binding["sample_per_deck"], binding["parallel"])
+    gate_evidence = [ev["sha256"] for i in check["items"] if i["item"] == "gate" for ev in i["evidence"]]
+    if (gate_evidence != [versions.sha256_file(root / "gate.json")] or report["venue"] != check["venue"]
+            or report["parallelism"] != slots or binding["original"] != report["vanilla_version"]
+            or len(report["games"]) != len(panel.DECKS) * binding["sample_per_deck"]):
+        raise Refused("paired gate differs from launch or phase 2")
+    replayed = paired_gate(root / "gate-simulator", root / "gate-vanilla", binding["version"], p, slots)
     if report != replayed or not report["passed"] or report["agent"] != agents[EVALUATED]["identity"]:
         raise Refused("invalid paired gate")
     ids = {g["id"] for g in report["games"]}

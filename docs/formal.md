@@ -45,6 +45,8 @@ python -m jimbomind.formal run plan.json --store STORE --batch N
 
 原版场地出现接口偏差（包括配对查出的编码差异）时，先查明并修复，在计划里用 `interface_fix` 指向修复证据文件后续跑。原桥只重打受影响的局，旧记录留在 `repairs/`。若桥已换版，须先重做真实客户端冒烟、更新终局夹具证据；旧原版记录全部失效，重新打原版侧并按新速度定场地。模拟器版本、智能体、盐和开局不变。
 
+更换桥时，`smoke_run` 填新桥的真实客户端冒烟目录（含 `meta.json` 和 `client-report.json`）。若报告仅因已确认的模组差异未通过，须先逐项复核，再用 `smoke_acceptance` 对象给出 `report_sha256` 和 `explanation`（差异归因与验收依据）。游戏文件和模拟器身份不得随桥一起更换。
+
 选中模拟器且第二阶段通过后，本机命令以 2 退出。仅将 `evaluation/simulation.json`、`openings.json` 和所需的私有输入带到 Colab。每个请求角色依次执行，带辅助时追加同一配置：
 
 ```bash

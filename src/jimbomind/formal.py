@@ -120,11 +120,34 @@ def phase_one(store, n, work, plan, version, identity, roles):
         raise Refused("phase 1 failed: " + str([i for i in first["items"] if not i["passed"]]))
 
 
+def replacement_smoke(plan, identity):
+    if not plan.get("smoke_run"):
+        raise Refused("a new bridge needs a matching client smoke run")
+    path = Path(plan["smoke_run"])
+    meta = h._read_json(path / "meta.json")
+    report = h._read_json(path / "client-report.json")
+    expected = {f"{deck}_{i}" for deck in panel.DECKS for i in range(2)}
+    if (meta["plan"] != "client-smoke-v1" or meta["per_deck"] != 2 or meta["vanilla"] != identity["vanilla"]
+            or meta["tool"]["exe_sha256"] != identity["tool"]["exe_sha256"]
+            or h._client_mods(report["client"]) != h.MOD_PINS or report["kind"] != "smoke"
+            or report["games"] != 30 or report["replayed"] != 30 or report["missing"] or report["unplanned"]
+            or report["vanilla_problems"] or report["judge_disagreements"]
+            or {g["id"] for g in report["per_game"]} != expected):
+        raise Refused("client smoke run does not qualify the replacement bridge")
+    evidence = [h.evidence(path / name) for name in ("meta.json", "client-report.json")]
+    # An adjudicated mod difference may prevent a byte-identical replay on the modded client.
+    if not report["passed"]:
+        decision = plan.get("smoke_acceptance", {})
+        if decision.get("report_sha256") != evidence[1]["sha256"] or not decision.get("explanation", "").strip():
+            raise Refused("supply the reviewed mod differences for this client smoke report")
+    return evidence
+
+
 def retry_interfaces(work, plan, binding, identity):
     """Only a diagnosed interface failure permits invalidating already played vanilla games."""
     prior = h._read_json(work / "binding.json")
     changed = prior != binding
-    if changed and (prior | {"original": binding["original"]}) != binding:
+    if changed and (prior | {"original": prior["original"] | {"bridge": binding["original"]["bridge"]}}) != binding:
         raise Refused("cannot change the gate or version on resume")
     gate = work / "gate.json"
     report = h._read_json(gate) if gate.exists() else None
@@ -143,6 +166,9 @@ def retry_interfaces(work, plan, binding, identity):
     proof = {"fix": h.evidence(plan["interface_fix"]), "previous": prior}
     if changed:
         # A new bridge invalidates all vanilla samples, not the frozen simulator games.
+        proof["smoke"] = replacement_smoke(plan, identity)
+        if plan.get("smoke_acceptance"):
+            proof["smoke_acceptance"] = plan["smoke_acceptance"]
         save(work / "identity.json", identity)
         _, proof["fixtures"] = h._check_fixtures(plan["fixtures_run"], work / "identity.json",
                                                 plan["manual_confirmation"])
