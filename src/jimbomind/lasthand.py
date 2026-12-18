@@ -10,11 +10,11 @@ A play is the hand cards played, in the order they are played. The wrapper plays
 the selection first and the picked cards after them in pick order, moving them in the hand to do so
 (`hs_order_play`); the order matters to Hanging Chad, Photograph and the order of +Mult and xMult. Action 0 takes any
 order of the cards it accepts; a declared hand (141-151) only those its pick rule accepts, which are tried one by one
-where action 0 is not legal. A play reaches the blind when the round's chips after it are at least the blind's; it is
-scored on copies of the game (`Game.step`) with the wrapper's moves of the hand, and the play made and the play
-reported are checked against the wrapper's own score.
+where action 0 is not legal. The play is run on a copy of the game (`Game.step`) with the wrapper's moves of the hand.
+It passes the blind if it enters round evaluation, including a save by Mr. Bones. The play made and the play reported
+are checked against the wrapper's own score.
 
-A play is *guaranteed* when it reaches the blind in every outcome the visible information allows:
+A play is *guaranteed* when it passes the blind in every outcome the visible information allows:
 
 - Scoring's chance effects only ever add: Lucky Card (+20 Mult, $20), Bloodstone (x1.5 Mult), Space Joker (a level),
   Reserved Parking and Business Card (money, which Bull and Bootstraps pay for), Misprint (0 to 23 Mult). Their worst
@@ -22,16 +22,16 @@ A play is *guaranteed* when it reaches the blind in every outcome the visible in
   probabilities at 0, so that every "1 in N" roll fails, and each Misprint debuffed, so that it adds nothing. A roll
   the game makes certain (Oops! All 6s) failing there, or a debuffed Misprint's edition, only lowers the bound.
 - The lower-bound copy is scored as it is and with its hidden parts drawn anew (`Game.resample_hidden`: the random
-  streams, the draw order, which unseen cards lie face down) `worlds` times. The play must reach the blind with one and
+  streams, the draw order, which unseen cards lie face down) `worlds` times. The play must pass the blind with one and
   the same score in all of them, so that nothing left to chance moves it.
 - What drawn worlds only sample, never cover, leaves a play unproven: face-down hand cards, face-down jokers (their
   order is hidden) and an active The Hook with cards left in hand (it discards two of them at random).
 
-Each other play that reaches the blind in the lower-bound copy as it is falls in one class: `guaranteed`; `unproven`
-(it reaches the blind in every lower-bound world, but the scores differ or something is only sampled); `lucky` (short
+Each other play that passes the blind in the lower-bound copy as it is falls in one class: `guaranteed`; `unproven`
+(it passes the blind in every lower-bound world, but the scores differ or something is only sampled); `lucky` (fails
 in some lower-bound world). The game takes the first outcome that holds: `miss` (a guaranteed play: a last-hand miss),
-`unresolved` (an unproven play: too little evidence), `luck_only` (a lucky play, or one that reaches the blind in the
-game as it was or in a draw of it), `no_pass` (other plays, none reaching the blind in any world), `no_other_play`
+`unresolved` (an unproven play: too little evidence), `luck_only` (a lucky play, or one that passes the blind in the
+game as it was or in a draw of it), `no_pass` (other plays, none passing the blind in any world), `no_other_play`
 (the action layer allows no other play). Set apart with `unresolved` are `unreplayable` games (a fault ended them, the
 replay does not reach the recorded ending or reproduce the last decision, a copy of the game loaded from its state or
 the wrapper scores a play differently, or the simulator fails) and `no_last_play` games (a softlock ended them, or
@@ -43,6 +43,7 @@ import hashlib
 import itertools
 import json
 import string
+from typing import NamedTuple
 
 import numpy as np
 
@@ -116,12 +117,17 @@ def steps(play, n: int) -> tuple:
     return tuple(out)
 
 
-def _chips_after(game, codes) -> float:
-    """The round's chips after the action codes `codes` in a copy of `game`."""
+class _PlayResult(NamedTuple):
+    chips: float
+    passed: bool
+
+
+def _play_result(game, codes) -> _PlayResult:
+    """The round's chips and whether the blind passed after `codes` in a copy of `game`."""
     g = game.clone()
     for code in codes:
         g.step(code)
-    return g.chips
+    return _PlayResult(g.chips, g.phase == "round_eval")
 
 
 def legal_sets(game) -> list:
@@ -151,23 +157,31 @@ def sampled_only(state: dict, play) -> list:
 def diagnose(game, plays, played, *, key: str, worlds: int = WORLDS) -> dict:
     """The diagnosis at the decision `game` (an `antezero_sim.Game` before the last play of a lost blind) of the plays
     `plays` (tuples of hand positions in the order played) the action layer can make there, other than `played`, the
-    play made. `key` keys the drawn worlds. Raises Unreplayable if a copy of the game loaded from its state scores the
-    play made or the play reported differently."""
+    play made. `key` keys the drawn worlds. Raises Unreplayable if reloading the game from its state changes the score
+    or whether the blind passes for the play made or the play reported.
+    """
     dump = json.loads(game.state_json())
     state = visible.project(dump, game.legal_codes())
     chips, target, n = state["chips"], state["blind"]["chips"], len(state["hand"])
     played = tuple(played)
     plan = {p: steps(p, n) for p in dict.fromkeys(map(tuple, plays)) if p != played}
     low = _worlds(_load(lower_bound(dump)), key, worlds)
-    first = {p: _chips_after(low[0], codes) for p, codes in plan.items()}
+    first = {p: _play_result(low[0], codes) for p, codes in plan.items()}
     found = {GUARANTEED: [], UNPROVEN: [], LUCKY: []}
-    for p in (p for p, s in first.items() if s >= target):
-        lows = [first[p], *(_chips_after(w, plan[p]) for w in low[1:])]
-        if min(lows) < target:
-            found[LUCKY].append((p, min(lows), {}))
+    for p, start in first.items():
+        if not start.passed:
+            continue
+        lowest = highest = start.chips
+        passed_everywhere = True
+        for w in low[1:]:
+            result = _play_result(w, plan[p])
+            lowest, highest = min(lowest, result.chips), max(highest, result.chips)
+            passed_everywhere &= result.passed
+        if not passed_everywhere:
+            found[LUCKY].append((p, lowest, {}))
         else:
-            why = {"scores_vary": len(set(lows)) > 1, "sampled_only": sampled_only(state, p)}
-            found[UNPROVEN if why["scores_vary"] or why["sampled_only"] else GUARANTEED].append((p, min(lows), why))
+            why = {"scores_vary": lowest != highest, "sampled_only": sampled_only(state, p)}
+            found[UNPROVEN if why["scores_vary"] or why["sampled_only"] else GUARANTEED].append((p, lowest, why))
     if found[GUARANTEED]:
         out = MISS
     elif found[UNPROVEN]:
@@ -177,15 +191,15 @@ def diagnose(game, plays, played, *, key: str, worlds: int = WORLDS) -> dict:
     elif not plan:
         out = NO_OTHER_PLAY
     else:
-        # Some play reaching the blind where chance favours it: in the game as it was or a draw of it.
+        # Some play passing the blind where chance favours it: in the game as it was or a draw of it.
         real = _worlds(game, key, worlds)
-        reach = next((p for p in sorted(plan, key=lambda p: -first[p])
-                      if any(_chips_after(w, plan[p]) >= target for w in real)), None)
+        reach = next((p for p in sorted(plan, key=lambda p: -first[p].chips)
+                      if any(_play_result(w, plan[p]).passed for w in real)), None)
         if reach is None:
             out = NO_PASS
         else:
             out = LUCK_ONLY
-            found[LUCKY].append((reach, first[reach], {}))
+            found[LUCKY].append((reach, first[reach].chips, {}))
     best = None
     for cls in (GUARANTEED, UNPROVEN, LUCKY):
         if found[cls]:
@@ -193,15 +207,20 @@ def diagnose(game, plays, played, *, key: str, worlds: int = WORLDS) -> dict:
             best = {"play": list(p), "class": cls, "lowest_score": lowest - chips, **why}
             break
     if best is None and plan:
-        p = max(plan, key=lambda p: first[p])
-        best = {"play": list(p), "class": None, "lowest_score": first[p] - chips}
+        p = max(plan, key=lambda p: first[p].chips)
+        best = {"play": list(p), "class": None, "lowest_score": first[p].chips - chips}
     reloaded = _load(dump)
-    for p in (played, *([tuple(best["play"])] if best else [])):
-        if _chips_after(reloaded, steps(p, n)) != _chips_after(game, steps(p, n)):
-            raise Unreplayable(f"a copy of the game loaded from its state scores the play {list(p)} differently")
+    played_codes = steps(played, n)
+    played_result = _play_result(game, played_codes)
+    if _play_result(reloaded, played_codes) != played_result:
+        raise Unreplayable(f"a copy of the game loaded from its state settles the play {list(played)} differently")
+    if best:
+        best_codes = plan[tuple(best["play"])]
+        if _play_result(reloaded, best_codes) != _play_result(game, best_codes):
+            raise Unreplayable(f"a copy of the game loaded from its state settles the play {best['play']} differently")
     return {"outcome": out, "blind": state["blind"]["name"], "ante": state["ante"], "need": target - chips,
             "hands_left": state["hands_left"], "played": list(played),
-            "played_score": _chips_after(game, steps(played, n)) - chips, "other_plays": len(plan),
+            "played_score": played_result.chips - chips, "other_plays": len(plan),
             "guaranteed": len(found[GUARANTEED]), "unproven": len(found[UNPROVEN]), "best": best}
 
 
@@ -310,7 +329,7 @@ def diagnose_record(rec, *, worlds: int = WORLDS) -> dict:
             checks.append((point.takes(verbs, best[len(forced):]), best))
         for verb, play in checks:
             info = point.step(verb, play[len(forced):])
-            if info["illegal"] or info["hand_score"] != _chips_after(game, steps(play, len(hand))) - game.chips:
+            if info["illegal"] or info["hand_score"] != _play_result(game, steps(play, len(hand))).chips - game.chips:
                 raise Unreplayable(f"the wrapper does not score the play {list(play)} as the game's moves of the hand")
         return {**head, **res}
     except (KeyboardInterrupt, SystemExit):

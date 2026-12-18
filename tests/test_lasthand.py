@@ -13,6 +13,7 @@ import antezero_sim   # noqa: E402
 SUITS = {"S": ("Spades", 0.004), "H": ("Hearts", 0.003), "C": ("Clubs", 0.002), "D": ("Diamonds", 0.001)}
 RANKS = {**{str(r): r for r in range(2, 10)}, "T": 10, "J": 11, "Q": 12, "K": 13, "A": 14}
 BLOODSTONE, MISPRINT = "inject_joker 116 0 0", "inject_joker 26 0 0"   # 1 in 2: x1.5 Mult per Heart; +0 to 23 Mult
+BONES = "inject_joker 106 0 0"
 FOUR_ACES = ["S_A", "H_A", "C_A", "D_A", "S_2", "H_3", "C_5", "D_7"]
 
 
@@ -58,12 +59,28 @@ def test_a_play_that_beats_the_blind_whatever_chance_does_is_a_miss(jokers):
     assert res["best"]["lowest_score"] >= 728
 
 
+@pytest.mark.parametrize(("target", "jokers", "face_down", "outcome", "play_class"), [
+    (2000, (BONES,), (), lasthand.MISS, lasthand.GUARANTEED),
+    (4000, (BONES,), (), lasthand.NO_PASS, None),
+    (4000, (BONES, MISPRINT), (), lasthand.LUCK_ONLY, lasthand.LUCKY),
+    (2000, (BONES,), (4,), lasthand.UNRESOLVED, lasthand.UNPROVEN),
+])
+def test_mr_bones_can_pass_a_blind_below_target(target, jokers, face_down, outcome, play_class):
+    # The Four Aces score 728 before Misprint: enough for the 500-chip save, but the 1,000-chip save needs luck.
+    game = position(FOUR_ACES[:5], target, jokers, face_down=face_down)
+    res = diagnose(game, (4,))
+    assert res["outcome"] == outcome and res["best"]["class"] == play_class
+    assert res["need"] == target
+    assert res["best"]["lowest_score"] == 728
+    assert {0, 1, 2, 3} <= set(res["best"]["play"])
+
+
 @pytest.mark.parametrize("joker", [BLOODSTONE, MISPRINT])
 def test_a_play_that_needs_a_lucky_trigger_is_not_a_miss(joker):
     # Every play of this all-Hearts hand falls one chip short unless Bloodstone fires or Misprint adds Mult.
     cards = ["H_2", "H_4", "H_6", "H_8", "H_T", "H_Q", "H_3", "H_5"]
     plain = position(cards, 10 ** 9)
-    best = max(lasthand._chips_after(plain, lasthand.steps(p, len(cards))) for p in every_play(plain))
+    best = max(lasthand._play_result(plain, lasthand.steps(p, len(cards))).chips for p in every_play(plain))
     res = diagnose(position(cards, best + 1, (joker,)), (0,))
     assert res["outcome"] == lasthand.LUCK_ONLY and res["guaranteed"] == res["unproven"] == 0
     assert res["best"]["class"] == lasthand.LUCKY and res["best"]["lowest_score"] < res["need"]
@@ -92,7 +109,7 @@ def test_plays_are_scored_in_the_order_the_wrapper_plays_the_picked_cards():
         env, rows = SimEnv(EvalSettings()), lasthand._rows()
         env.reset_game(game, rows)
         scores[picks] = env.step(0, list(picks), rows)["hand_score"]
-        assert scores[picks] == lasthand._chips_after(game, lasthand.steps(picks, 8)) - game.chips
+        assert scores[picks] == lasthand._play_result(game, lasthand.steps(picks, 8)).chips - game.chips
     assert scores[(6, 1, 2, 4, 0)] > scores[(0, 1, 2, 4, 6)]
 
 
