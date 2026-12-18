@@ -113,30 +113,40 @@ def test_plays_are_scored_in_the_order_the_wrapper_plays_the_picked_cards():
     assert scores[(6, 1, 2, 4, 0)] > scores[(0, 1, 2, 4, 6)]
 
 
-def lost_record(reorder_mask):
-    """The record of a real Gold-stake game played by a fixed policy until it is lost: the first legal action, a play
-    whenever one is legal, each with the fewest cards its pick spec allows (the first ones it lets be picked)."""
-    from jimbomind import records
-    from jimbomind.search import VERB_ACTIONS
-    from jimbomind.simenv import EvalSettings, SimEnv
+class FewestCards:
+    def greedy(self, rows):
+        from jimbomind.search import VERB_ACTIONS
 
-    settings, rows = EvalSettings(reorder_mask=reorder_mask), lasthand._rows()
-    env = SimEnv(settings)
-    ante, actions = env.reset("b_red", "LASTHAND", rows), []
-    while True:
-        legal = [int(a) for a in rows[2].nonzero()[0]]
+        legal = rows[2].nonzero()[0].tolist()
         a = lasthand.PLAY if lasthand.PLAY in legal else legal[0]
         picks = []
         if a in VERB_ACTIONS:
             lo, _, eligible = (int(x) for x in rows[3][VERB_ACTIONS.index(a)])
             picks = [i for i in range(32) if eligible >> i & 1][:lo]
+        return [a, *picks]
+
+    def log_probs(self, rows, actions):
+        return [0.] * len(actions)
+
+
+def lost_record(reorder_mask, seed="LASTHAND"):
+    """The record of a real Gold-stake game played by a fixed policy until it is lost: the first legal action, a play
+    whenever one is legal, each with the fewest cards its pick spec allows (the first ones it lets be picked)."""
+    from jimbomind import records
+    from jimbomind.simenv import EvalSettings, SimEnv
+
+    settings, rows = EvalSettings(reorder_mask=reorder_mask), lasthand._rows()
+    env = SimEnv(settings)
+    ante, actions = env.reset("b_red", seed, rows), []
+    while True:
+        a, *picks = FewestCards().greedy(rows)
         info = env.step(a, picks, rows)
         actions.append([a, *picks])
         ante = int(info["ante"])
         if info["terminated"]:
             break
     assert not info["won"]
-    return {"opening": {"id": "b_red/LASTHAND", "deck": "b_red", "seed": "LASTHAND"}, "won": False,
+    return {"opening": {"id": f"b_red/{seed}", "deck": "b_red", "seed": seed}, "won": False,
             "final_ante": ante, "ending": records.LOST, "softlock": bool(info["softlock"]), "n_actions": len(actions),
             "actions": actions, "eval_settings": settings.eval_settings(), "action_layer": settings.action_layer()}
 
@@ -149,3 +159,52 @@ def test_a_lost_game_is_diagnosed_from_its_record_alone(reorder_mask):
     assert res["played"] == rec["actions"][-1][1:] and res["other_plays"] > 0
     # A record whose actions do not reach its recorded ending is set apart, not diagnosed.
     assert lasthand.diagnose_record({**rec, "final_ante": rec["final_ante"] + 1})["outcome"] == lasthand.UNREPLAYABLE
+
+
+def proof(game, played):
+    from jimbomind import rescue, visible
+    from jimbomind.simenv import EvalSettings, SimEnv
+
+    env, rows = SimEnv(EvalSettings()), lasthand._rows()
+    env.reset_game(game, rows)
+    return rescue.prove(visible.decode(env.visible()), rows, played)
+
+
+def test_only_the_order_with_enough_chips_can_be_chosen():
+    # Same flush, but Hanging Chad must hit the Ace: (35 + 34 + 22) * 4 = 364.
+    game = position(["H_2", "H_9", "H_5", "H_7", "H_A"], 364, ("inject_joker 114 0 0",))
+    actions, _ = proof(game, [0, 0, 1, 2, 3, 4])
+    assert (0, 4, 1, 2, 3, 0) in actions and all(a[1] == 4 for a in actions)
+
+
+@pytest.mark.parametrize("target,jokers,down", [(729, (MISPRINT,), ()), (300, (), (4,)), (2000, (BONES,), ())])
+def test_no_score_proof_from_chance_hidden_cards_or_a_save(target, jokers, down):
+    assert not proof(position(FOUR_ACES[:5], target, jokers, down), [0, 4])[0]
+
+
+def test_passing_one_blind_does_not_rescue_the_game():
+    from jimbomind import rescue
+
+    rec = lost_record(True, "RESCUE01")
+    pair = rescue.pair(rec, FewestCards())
+    assert not pair["original"]["passed"]
+    assert pair["changed"]["passed"] and not pair["changed"]["won"]
+    assert pair["changed"]["actions"][0] == rescue.diagnose(rec)["proofs"][0][0]
+    assert pair["changed"]["n_actions"] > rec["n_actions"]
+    with pytest.raises(lasthand.Unreplayable, match="ending mismatch"):
+        rescue.pair(dict(rec, final_ante=99), FewestCards())
+
+
+def test_preference_for_a_complete_play_beats_lexicographic_order():
+    from jimbomind import rescue
+
+    rec = lost_record(True, "RESCUE01")
+    proofs = rescue.diagnose(rec)["proofs"]
+    preferred = proofs[-1][0]
+    assert preferred != proofs[0][0]
+
+    class PreferLast(FewestCards):
+        def log_probs(self, rows, actions):
+            return [-0.1 if list(action) == preferred else -10.0 for action in actions]
+
+    assert rescue.pair(rec, PreferLast())["changed"]["actions"][0] == preferred
