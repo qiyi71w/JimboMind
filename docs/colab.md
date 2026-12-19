@@ -69,6 +69,18 @@ python -m jimbomind.train --spec run.json --runs <目录> --agent-dir <分叉>/a
 - 打开 `disable_softlocks` 的对照读数写在 `evals/uNNNNN-softlocks-on/`，`evals.jsonl` 中这一行的 `variant` 为 `softlocks-on`、`disable_softlocks` 为真；它不是标准读数，不进学习曲线。
 - 均化版：网络参数逐项按 float64 求等权平均，存回原精度，格式与训练器的 `model.pt` 相同，写在 `averages/uNNNNN.pt`，只用于评测，续训仍从原检查点。读数写在 `evals/uNNNNN-avg/`，`evals.jsonl` 中这一行的 `variant` 为 `avg`，`weights` 记均化文件的 SHA-256 和所平均的各检查点（更新数与 SHA-256）；它不进学习曲线。
 
+### 本机预检末版续训
+
+`jimbomind.recovery.audit_source(checkpoint, run_json, wheel)` 用 CPU 读取第 20,000 次更新的完整存档。传入同次末版评测的 `run.json` 和当时的模拟器 wheel。先核对存档文件和 wheel 摘要，再按网络张量复算评测权重摘要，核对动作层、计数、优化器、KL 控制器、课程和完成表。均化权重不能用于续训。
+
+`Drill(新目录, 分组表)` 只演练索引分配和镜像恢复，不启动训练或占用实际区间。分组表以 `probe`、`screen`、`validation1` 到 `validation3` 为键，值为 `Group(起点, 分段种子元组, 对照上限, 新法上限)`。一次演练中要相互隔离的组须放在同一张表里。历史三组从 0、10 亿、20 亿起步，保守排除前 30 亿个索引，包括末版游标 1,310,724,096。
+
+- 每臂用 `Limits(最多有效更新数, 各次重启的损耗上限元组, 预算)`。每次更新预留 65,536，每次启动另留 1,024 供重置，再加各次损耗上限。两臂共用较大的预留量、同一起点和对应段种子。各段换种子，各组不复用种子。
+- `drill.run(组名, 臂名, mirror=摘要, updates=最多更新数, quote=报价, charge=实耗)` 模拟一段。臂名为 `control` 或 `candidate`。首次传 `SOURCE`，之后传有效存档的 `sha256`。若首次存档前断线，在同一演练中仍传 `SOURCE`，从上一段安全上界继续，不回到 `S`。报价、实耗和预算使用同一整数单位。`completed` 指实际存档次数，默认等于 `updates`。传 `disconnect=True` 模拟断线。只有正常停下且恢复最新存档才从存档游标继续，否则跳过整个不确定尾段。每段取用前先保存上界；控制端须持续在场，丢失记录或控制端回执就停止。
+- `drill.report(组名, 臂名)` 给出有效更新 `effective`、累计实耗 `spent` 和作废区间 `void`。`segments` 保留每段实用区间 `used`、存档、回退和费用，区间均左闭右开。作废可能覆盖已实际使用但须重算的部分，不把两者相加。
+
+实际续训前仍须在两臂分别验证训练器的状态恢复、首批重置前的映射、末端排程、连续更新、精确断点和旧镜像回退，并确认上界不可信、区间或预算不足时能在取用前停机。
+
 ## 控制端
 
 ```bash
