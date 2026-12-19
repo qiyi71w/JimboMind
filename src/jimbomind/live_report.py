@@ -49,12 +49,12 @@ def paired(groups):
                 excluding_both=mean([d for k, d in other.items() if k != best]))
 
 
-def events(log):
+def events(log, prefix='last-live '):
     games = {}
     with Path(log).open() as stream:
         for line in stream:
-            if line.startswith('last-live '):
-                e = json.loads(line[len('last-live '):])
+            if line.startswith(prefix):
+                e = json.loads(line[len(prefix):])
                 if e.get('begin'):
                     games[e['game']] = []  # a resumed opening starts afresh
                 else:
@@ -102,7 +102,8 @@ def compare(panel, control, aided, audit, version):
             or any(aid['code'][k] != v for k, v in pure['code'].items())):
         raise ValueError('different models or budgets')
     groups = defaultdict(list)
-    by_game = events(audit)
+    shop = aid['inference']['aids'] == ['early_shop']
+    by_game = events(audit, 'shop-live ' if shop else 'last-live ')
     totals = defaultdict(Counter)
     reasons = Counter()
     for oid, rec in b.items():
@@ -128,13 +129,16 @@ def compare(panel, control, aided, audit, version):
             if e['step'] >= replies:
                 raise ValueError('event without reply')
         used = rec['compute']['budgeted']['units']
+        if shop and (len(changed) > 1 or (changed and deck != 'b_black') or used != 0):
+            raise ValueError('unexpected shop intervention or charge')
         if not math.isclose(used, aid['budget'] - ev[-1]['remaining'] if ev else 0, abs_tol=1e-8):
             raise ValueError('event/meter mismatch')
         reasons.update(e['result'] for e in ev)
         totals[deck].update(triggered=bool(ev), unchanged_games=not changed, changed=bool(changed),
                             fallback=any(e['result'] != 'changed' for e in ev), triggers=len(ev), changes=len(changed),
                             draws=sum(e.get('draws', 0) for e in ev), filtered=sum(e.get('filtered', 0) for e in ev))
-        totals[deck].update(e['risk'] for e in changed)
+        if not shop:
+            totals[deck].update(e['risk'] for e in changed)
     out = paired(groups)
     for deck, counts in totals.items():
         out['decks'][deck]['events'] = dict(counts)

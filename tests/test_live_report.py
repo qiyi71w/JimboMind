@@ -54,3 +54,38 @@ def test_only_replies_from_the_recorded_attempt_count(tmp_path, case):
     red = result['decks']['b_red']
     assert (red['n'], red['lost'], red['events']['changes']) == (2, 1, 0)
     assert result['faults'] == [{}, {'agent' if case == 'unacknowledged' else 'env': 1}]
+
+
+def test_shop_audit_counts_one_purchase_against_all_openings(tmp_path):
+    openings = tuple(Opening(d, str(i), i, j * 2 + i) for j, d in enumerate(DECKS) for i in range(2))
+    panel = Panel('test', 'digest', openings)
+    version = {'wheel_sha256': versions.ADMITTED_WHEEL_SHA256}
+    target = next(o for o in openings if o.deck == 'b_black')
+    audit = tmp_path / 'audit'
+    lines = [dict(game=o.index, begin=True) for o in openings]
+    event = dict(game=target.index, step=0, choice=[9], original=[6], result='changed', remaining=1012.18)
+    lines.append(event)
+    audit.write_text(''.join('shop-live ' + json.dumps(e) + '\n' for e in lines))
+    for name, units in [('base', 0), ('aid', 1012.18)]:
+        path = tmp_path / name
+        path.mkdir()
+        agent = dict(budget=units, weights_sha256='x', model_config={}, code={}, conversion_factor={},
+                     inference=dict(aids=['early_shop'] if units else [], autocast='none', tf32=False))
+        run = harness._binding(panel, openings, EvalSettings(reorder_mask=True), version, None)
+        (path / 'run.json').write_text(json.dumps(dict(run, agent=agent)))
+        for o in openings:
+            game = harness.Game(o, decisions=1)
+            game.usage[0] = 1
+            changed = bool(units and o == target)
+            records.append(path, dict(run, agent=agent, gpu='test', agent_seed=o.index, fault=None, won=changed,
+                                      actions=[[9 if changed else 6]], compute=harness.compute_record(game, units),
+                                      opening=dict(deck=o.deck, seed=o.seed, stake=8, id=o.id, panel=panel.name,
+                                                   index=o.index)))
+    args = panel, tmp_path / 'base', tmp_path / 'aid', audit, version
+    black = live_report.compare(*args)['decks']['b_black']
+    assert black['events']['changes'] == black['events']['triggered'] == 1
+    assert black['difference']['value'] == .5
+    with audit.open('a') as stream:
+        stream.write('shop-live ' + json.dumps(event) + '\n')
+    with pytest.raises(ValueError, match='shop intervention'):
+        live_report.compare(*args)
