@@ -142,15 +142,28 @@ class Drill:
         """Request `updates` updates; simulate a disconnect after `completed` saves (possibly zero).
         `mirror` is the digest of an effective save, or SOURCE. Only a clean stop proves exact use.
         """
+        completed = updates if completed is None else completed
+        if type(disconnect) is not bool or _count(completed) > _count(updates, 1) or (not disconnect and not completed):
+            raise ValueError("invalid interruption")
+        _count(charge)  # simulated bill, known only at settlement; it can exceed the quote
+        receipt = self._reserve(stage, arm, mirror, updates, quote)
+        n, saved, seed = receipt['segment'], receipt['update'], receipt['start'] + BATCH
+        saves = []
+        for u in range(saved + 1, saved + completed + 1):
+            seed += UPDATE
+            path = self.directory / f"{stage}-{arm}-{n}-{u}.json"
+            row = dict(segment=n, update=u, steps=u * UPDATE, next_seed=seed, stream=receipt['stream'], arm=arm)
+            rf.write_json_atomic(path, row)
+            saves.append(dict(row, file=path.name, sha256=rf.sha256_file(path)))
+        return self._settle(stage, arm, saves, disconnect, charge)
+
+    def _reserve(self, stage, arm, mirror, updates, quote):
+        _count(updates, 1)
         book = self.report(stage, arm)
         history, log = book["segments"], book["effective"]
         n = len(history)
         group = self._groups[stage]
         limits = getattr(group, arm)
-        completed = updates if completed is None else completed
-        if type(disconnect) is not bool or _count(completed) > _count(updates, 1) or (not disconnect and not completed):
-            raise ValueError("invalid interruption")
-        _count(charge)  # simulated bill, known only at settlement; it can exceed the quote
         if book["spent"] + _count(quote, 1) > limits.budget:
             raise ValueError("insufficient budget")
         if n > len(limits.losses):
@@ -192,16 +205,20 @@ class Drill:
             book["void"] = [[a, b] for a, b in book["void"] if b <= position] + [[position, start]]
         name = f"{stage}-{arm}.json"
         self._write(name, book)  # before even the reset
-        receipt = self.report(stage, arm)["segments"][-1]
-        seed = receipt["start"] + BATCH
-        saves = []
-        for u in range(saved + 1, saved + completed + 1):
+        return self.report(stage, arm)["segments"][-1]
+
+    def _settle(self, stage, arm, saves, disconnect, charge):
+        name = f"{stage}-{arm}.json"
+        book = self.report(stage, arm)
+        segment, log = book['segments'][-1], book['effective']
+        seed = segment['start'] + BATCH
+        for u, row in enumerate(saves, segment['update'] + 1):
             seed += UPDATE
-            path = self.directory / f"{stage}-{arm}-{n}-{u}.json"
-            row = dict(segment=n, update=u, steps=u * UPDATE, next_seed=seed, stream=group.streams[n], arm=arm)
-            rf.write_json_atomic(path, row)
-            saves.append(dict(row, file=path.name, sha256=rf.sha256_file(path)))
-        segment.update(used=[start, seed], disconnect=disconnect, saves=saves, charge=charge)
+            if (seed > segment['upper'] or row['next_seed'] != seed or row['steps'] != u * UPDATE
+                    or row['update'] != u or row['arm'] != arm or row['stream'] != segment['stream']
+                    or row['segment'] != segment['segment'] or rf.sha256_file(self.directory / row['file']) != row['sha256']):
+                raise ValueError('invalid checkpoint sequence')
+        segment.update(used=[segment['start'], seed], disconnect=disconnect, saves=saves, charge=charge)
         log.extend(saves)
         book["spent"] += charge
         self._write(name, book)
