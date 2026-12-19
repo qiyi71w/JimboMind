@@ -96,14 +96,17 @@ def compare(panel, control, aided, audit, version):
     base, a = _read(control, panel, version)
     run, b = _read(aided, panel, version)
     pure, aid = base['agent'], run['agent']
-    if (pure['budget'] or pure['inference']['aids'] or aid['budget'] != 1012.18
+    local = aid.get('kind') == 'local-live-v1'
+    expected = 4048.72 if local and aid['inference']['aids'] == ['local16'] else 1012.18
+    if (pure['budget'] or pure['inference']['aids'] or aid['budget'] != expected
             or any(pure[k] != aid[k] for k in ('weights_sha256', 'model_config', 'conversion_factor'))
             or any(pure['inference'][k] != aid['inference'][k] for k in ('autocast', 'tf32'))
             or any(aid['code'][k] != v for k, v in pure['code'].items())):
         raise ValueError('different models or budgets')
     groups = defaultdict(list)
     shop = aid['inference']['aids'] == ['early_shop']
-    by_game = events(audit, 'shop-live ' if shop else 'last-live ')
+    prefix = 'local-live ' if local else 'shop-live ' if shop else 'last-live '
+    by_game = events(audit, prefix)
     totals = defaultdict(Counter)
     reasons = Counter()
     for oid, rec in b.items():
@@ -129,6 +132,8 @@ def compare(panel, control, aided, audit, version):
             if e['step'] >= replies:
                 raise ValueError('event without reply')
         used = rec['compute']['budgeted']['units']
+        if local and len(ev) > 1:
+            raise ValueError('repeated local intervention')
         if shop and (len(changed) > 1 or (changed and deck != 'b_black') or used != 0):
             raise ValueError('unexpected shop intervention or charge')
         if not math.isclose(used, aid['budget'] - ev[-1]['remaining'] if ev else 0, abs_tol=1e-8):
@@ -137,7 +142,7 @@ def compare(panel, control, aided, audit, version):
         totals[deck].update(triggered=bool(ev), unchanged_games=not changed, changed=bool(changed),
                             fallback=any(e['result'] != 'changed' for e in ev), triggers=len(ev), changes=len(changed),
                             draws=sum(e.get('draws', 0) for e in ev), filtered=sum(e.get('filtered', 0) for e in ev))
-        if not shop:
+        if not shop and not local:
             totals[deck].update(e['risk'] for e in changed)
     out = paired(groups)
     for deck, counts in totals.items():
