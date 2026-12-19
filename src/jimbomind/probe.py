@@ -102,12 +102,15 @@ def restore(directory, arm, receipt, checkpoint, device):
     return run, env, net, algo, state, plan, tally
 
 
-def _train(directory, arm, receipt, checkpoint, deadline):
+def training_updates(directory, arm, receipt, checkpoint, deadline):
+    """Yield each checked full save before the trainer can replace it on the next update."""
     dev = torch.device('cuda')
     run, env, net, algo, state, plan, tally = restore(directory, arm, receipt, checkpoint, dev)
     cfg = run.cfg
     plan.start()
     collector = Collector(cfg, env, net, dev, plan, tally, run.dir)
+    if run.should_stop() or (directory / rf.STOP).exists():
+        raise SystemExit(rf.EXIT_STOPPED)
     if time.monotonic() >= deadline or env.next_seed + BATCH + UPDATE > receipt['upper']:
         raise ValueError('no reset allowance')
     first = collector.reset(state)
@@ -116,6 +119,8 @@ def _train(directory, arm, receipt, checkpoint, deadline):
     algo.setup(first[0].shape[1], env.n_actions, collector.amp)
     n = receipt['segment']
     while env.next_seed < receipt['upper']:
+        if run.should_stop() or (directory / rf.STOP).exists():
+            raise SystemExit(rf.EXIT_STOPPED)
         start = time.monotonic()
         if start >= deadline or env.next_seed + UPDATE > receipt['upper']:
             raise ValueError('segment exhausted')
@@ -135,14 +140,25 @@ def _train(directory, arm, receipt, checkpoint, deadline):
         if ctl['m'] != FACTOR or not math.isfinite(ctl['ema']) or not math.isfinite(metrics['kl']):
             raise ValueError('controller drift')
         run.save(state, net, algo, env, plan, tally)
-        path = directory / f'{arm}-{n}-{state.update}.pt'
-        shutil.copyfile(run.dir / 'ckpt.pt', path)
-        digest = rf.sha256_file(run.dir / 'ckpt.pt')
+        path = run.dir / 'ckpt.pt'
+        digest = rf.sha256_file(path)
         record = dict(arm=arm, segment=n, stream=receipt['stream'], update=state.update, steps=state.steps,
                       next_seed=env.next_seed, games=state.games, rates=rates, kl_ctl=ctl, pool=plan.starts.frac,
                       seconds=elapsed, with_save_s=time.monotonic() - start, peak=torch.cuda.max_memory_allocated(),
-                      aux=algo.aux.stats if arm == 'candidate' else None, file=path.name, sha256=digest)
-        rf.append_jsonl(run.dir / 'updates.jsonl', record)
+                      aux=algo.aux.stats if arm == 'candidate' else None, sha256=digest)
+        yield run, record
+
+
+def _train(directory, arm, receipt, checkpoint, deadline):
+    n = receipt['segment']
+    for run, record in training_updates(directory, arm, receipt, checkpoint, deadline):
+        source = run.dir / 'ckpt.pt'
+        path = directory / f'{arm}-{n}-{record["update"]}.pt'
+        start = time.monotonic()
+        shutil.copyfile(source, path)
+        record['with_save_s'] += time.monotonic() - start
+        record['file'] = path.name
+        rf.append_jsonl(source.parent / 'updates.jsonl', record)
     if n == 1:
         os._exit(75)  # lost trainer; controller retains the penultimate mirror
 
