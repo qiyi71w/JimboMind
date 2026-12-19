@@ -193,9 +193,9 @@ def main():
     import antezero_sim
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ('source', 'run', 'wheel', 'out'):
-        parser.add_argument(key, type=Path, required=True)
+        parser.add_argument(f'--{key}', type=Path, required=True)
     for key in ('start', 'stream', 'seconds'):
-        parser.add_argument(key, type=int, required=True)
+        parser.add_argument(f'--{key}', type=int, required=True)
     args = parser.parse_args()
     limits = Limits(11, (0, UPDATE), args.seconds)
     group = Group(args.start, tuple(args.stream + i * 100_000 for i in range(3)), limits, limits)

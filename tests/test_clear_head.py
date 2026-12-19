@@ -54,3 +54,18 @@ def test_shared_gradient_is_game_weighted_and_policy_does_not_use_head():
     assert model.v.weight.grad is None
     head.register_forward_hook(lambda *_: pytest.fail('evaluation called the clear head'))
     model.eval()(x)
+
+
+def test_documented_probe_flags_reach_reservation_guard(tmp_path, monkeypatch):
+    pytest.importorskip('antezero_agent')
+    pytest.importorskip('antezero_sim')
+    pytest.importorskip('yaml')
+    from jimbomind.probe import main
+
+    out = tmp_path / 'probe'
+    monkeypatch.setattr('sys.argv', ['probe', '--source', 'source.pt', '--wheel', 'sim.whl',
+                                     '--run', 'run.json', '--out', str(out), '--seconds', '610',
+                                     '--start', '1310724096', '--stream', '1234'])
+    with pytest.raises(ValueError, match='historical or cross-group overlap'):
+        main()
+    assert not out.exists()
