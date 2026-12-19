@@ -9,6 +9,20 @@ from .judge import Judge
 from .simenv import EvalSettings, SimEnv
 
 
+def proof_exclusions(state, play):
+    reasons = lh.sampled_only(state, play)
+    if reasons:
+        return reasons
+    jokers = {j['key'] for j in state['jokers']}
+    # Matching the displayed counter doesn't establish the next payout: scoring ticks
+    # before the hand counter advances, and a disabled joker can miss a tick.
+    if 'j_loyalty_card' in jokers:
+        return ['loyalty_countdown']
+    if 'j_vampire' in jokers and any(c.get('key') == visible.STONE for c in state['hand']):
+        return ['hidden_stone_rank']
+    return []
+
+
 def prove(state, rows, played):
     """Complete legal actions -> minimum hand score, and reasons for abstaining. No samples or game copies as input.
 
@@ -17,11 +31,9 @@ def prove(state, rows, played):
     the pessimistic effects documented in lasthand. A save below the target isn't a score proof.
     """
     hand = state["hand"]
-    reasons = lh.sampled_only(state, hand)  # The Hook depends on the particular play, checked below.
+    reasons = proof_exclusions(state, hand)  # The Hook depends on the particular play, checked below.
     if reasons:
         return {}, reasons
-    if any(c.get("key") == visible.STONE for c in hand) and any(j["key"] == "j_vampire" for j in state["jokers"]):
-        return {}, ["hidden_stone_rank"]
     dump = skeleton.decode(state, rows[0], rng=np.random.default_rng(0))
     game = lh._load(lh.lower_bound(dump))
     layer, scratch = SimEnv(EvalSettings(reorder_mask=True)), lh._rows()
@@ -86,12 +98,12 @@ def _snapshot(env):
                               "modifiers", "jokers", "consumables", "hands", "unseen", "hand", "discard")}
 
 
-def _restore(rec):
+def _restore(rec, step=-1):
     settings = EvalSettings.from_record(rec)
     env, rows = SimEnv(settings), lh._rows()
     opening = rec["opening"]
     judge = Judge(env.reset(opening["deck"], opening["seed"], rows))
-    for a, *picks in rec["actions"][:-1]:
+    for a, *picks in rec["actions"][:step]:
         info = env.step(a, picks, rows)
         if info["illegal"] or info["terminated"] or info["truncated"] or judge.observe(info["ante"], info["blinds"]):
             raise lh.Unreplayable("record prefix mismatch")
@@ -135,11 +147,17 @@ def _finish(env, rows, judge, action, limit, policy):
 def pair(rec, policy):
     """Recreate both branches from the same prefix. The only policy inputs are public rows and proven actions."""
     env, rows, judge = _restore(rec)
+    proofs, _ = prove(visible.decode(env.visible()), rows, rec["actions"][-1])
+    return continue_pair(rec, policy, env, rows, judge, proofs, last_hand=True)
+
+
+def continue_pair(rec, policy, env, rows, judge, proofs, *, last_hand=False):
+    """Branch at the current decision. The control must reproduce even the actions after it."""
+    step = judge.steps
     start = _snapshot(env)
     original = policy.greedy(rows)
-    if original != rec["actions"][-1]:
+    if original != rec["actions"][step]:
         raise lh.Unreplayable("original model action mismatch")
-    proofs, _ = prove(visible.decode(env.visible()), rows, original)
     if not proofs:
         raise lh.Unreplayable("no reproducible alternative")
     actions = sorted(proofs)
@@ -151,9 +169,11 @@ def pair(rec, policy):
     limit = rec["eval_settings"]["action_limit"]
     twin = env.clone()
     baseline = _finish(env, rows, judge, original, limit, policy)
-    if not replay.matches(rec, baseline) or baseline["passed"]:
+    if baseline["actions"] != rec["actions"][step:]:
+        raise lh.Unreplayable("original trajectory mismatch")
+    if not replay.matches(rec, baseline) or (last_hand and baseline["passed"]):
         raise lh.Unreplayable("original ending mismatch")
-    changed = _finish(twin, rows, Judge(start["ante"], steps=rec["n_actions"] - 1), list(choice), limit, policy)
+    changed = _finish(twin, rows, Judge(start["ante"], steps=step), list(choice), limit, policy)
     if not changed["passed"] or changed["score"] < proofs[choice]:
         raise lh.Unreplayable("proof contradicted by actual play")
     return dict(before=start, original=baseline, changed=changed, floor=proofs[choice],

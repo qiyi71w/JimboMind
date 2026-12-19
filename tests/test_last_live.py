@@ -63,6 +63,44 @@ def test_last_play_only_and_evidence_required():
     assert decide(policy, meters, [0, 1], jokers=(MISPRINT,))[0].tolist() != _row(0, [4]).tolist()
 
 
+@pytest.mark.parametrize('jokers,risk', [((), 'certain'), ((MISPRINT,), 'possible')])
+def test_penultimate_changes_only_at_two_and_can_repeat_in_later_blinds(capfd, jokers, risk):
+    policy = Script()
+    policy.penultimate = True
+    policy.card = 0
+    meters = {s: budget.Meter(u) for s, u in enumerate((0, budget.SIMULATOR_CALL_UNITS, 1012.18))}
+    pure = _row(0, [0]).tolist()
+    for hands in (3, 2, 1, 2):
+        out = decide(policy, meters, [0] * 3, hands=hands, cards=FOUR_ACES[:3], target=180, jokers=jokers)
+        expected = _row(0, [0, 1, 2]).tolist() if hands == 2 else pure
+        assert out.tolist() == [pure, pure, expected]
+    assert meters[0].spent == meters[1].remaining == 0
+    events = [json.loads(line.removeprefix('last-live ')) for line in capfd.readouterr().err.splitlines()]
+    changes = [(e['step'], e['risk']) for e in events if e.get('result') == 'changed']
+    assert changes == [(1, risk), (3, risk)]
+
+
+@pytest.mark.parametrize('hands', [1, 2])
+def test_loyalty_display_does_not_guarantee_a_fourfold_score(hands):
+    from jimbomind import rescue, visible
+
+    # Fresh Loyalty shows five remaining. Four aces score 728, not 2,912.
+    policy = Script()
+    policy.penultimate = hands == 2
+    meters = {0: budget.Meter(1012.18)}
+    loyalty = ('inject_joker 24 0 0',)
+    out = decide(policy, meters, [0], hands=hands, target=1000, jokers=loyalty)
+    assert out[0].tolist() == _row(0, [4]).tolist()
+    assert meters[0].spent == 0
+    game = position(FOUR_ACES[:5], 1000, loyalty)
+    env, rows = SimEnv(EvalSettings(reorder_mask=True)), lasthand._rows()
+    env.reset_game(game, rows)
+    state = visible.decode(env.visible())
+    assert state['jokers'][0]['loyalty_remaining'] == 5
+    assert rescue.prove(state, rows, [0, 4]) == ({}, ['loyalty_countdown'])
+    assert env.step(0, [0, 1, 2, 3], rows)['hand_score'] == 728
+
+
 def test_exhaustion_persists_and_new_game_starts_fresh():
     policy = Script()
     meters = {0: budget.Meter(budget.SIMULATOR_CALL_UNITS)}

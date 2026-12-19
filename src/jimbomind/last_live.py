@@ -1,8 +1,8 @@
-"""Development agent: one last-hand intervention per blind, on player-visible evidence only."""
+"""Development agent: last or penultimate hand, on player-visible evidence only."""
+import argparse
 import hashlib
 import json
 import os
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -34,17 +34,15 @@ def _lower(game):
     return bounded, layer, scratch
 
 
-def intervene(state, rows, played, reordered, simulate, rank, event):
+def evidence(state, rows, played, reordered, simulate, event):
     """A real failure witness suffices for risk, not for the replacement's guarantee."""
     hand = state["hand"]
     forced = tuple(i for i, c in enumerate(hand) if c.get("forced_selection"))
     play = (*forced, *played[1:])
-    reasons = lh.sampled_only(state, play)
+    reasons = rescue.proof_exclusions(state, play)
     if reasons:
-        return reasons[0]
+        return {}, reasons[0]
     jokers = {j["key"] for j in state["jokers"]}
-    if "j_vampire" in jokers and any(c["key"] == visible.STONE for c in hand):
-        return "hidden_stone_rank"
     chance = bool(jokers & CHANCE) or any(c["key"] == "m_lucky" for c in hand)
     rng = np.random.default_rng(0)
     game = simulate(1, skeleton.skeleton, state, rows[0], rng=rng)
@@ -59,20 +57,18 @@ def intervene(state, rows, played, reordered, simulate, rank, event):
         if not simulate(1, lh._play_result, drawn, codes).passed:
             break
     else:
-        return "roundtrip" if event["draws"] == event["filtered"] else "no_failure"
+        return {}, "roundtrip" if event["draws"] == event["filtered"] else "no_failure"
 
     event["risk"] = "possible" if chance else "certain"
     bounded, layer, scratch = simulate(1, _lower, game)
     verbs = [v for v in lh.PLAY_ACTIONS if rows[2][v]]
     scores, skipped = rescue.alternatives(state, played, bounded, layer, scratch, verbs, simulate)
     if skipped:
-        return skipped[0]
+        return {}, skipped[0]
     if not scores:
-        return "no_proof"
-    event["candidates"] = len(scores)
-    best = rank(rows, sorted(scores))
-    event.update(choice=best, lower=scores[best], need=state["blind"]["chips"] - state["chips"])
-    return "changed"
+        return {}, "no_proof"
+    event.update(candidates=len(scores), need=state["blind"]["chips"] - state["chips"])
+    return scores, None
 
 
 def _audit(event):
@@ -81,11 +77,14 @@ def _audit(event):
 
 
 class LastHandPolicy(PlayPolicy):
-    def __init__(self, checkpoint):
+    penultimate = False
+
+    def __init__(self, checkpoint, *, penultimate=False):
         super().__init__(checkpoint, device="cuda", autocast="none")
         agent = self.identity()["agent"]
-        agent.update(kind="last-live-v1", budget=UNITS)
-        agent["inference"].update(policy="pure_model_plus_aids", aids=["last_hand"])
+        self.penultimate = penultimate
+        agent.update(kind="penultimate-live-v1" if penultimate else "last-live-v1", budget=UNITS)
+        agent["inference"].update(policy="pure_model_plus_aids", aids=["penultimate" if penultimate else "last_hand"])
         for name in ("last_live", "play_policy", "rescue", "lasthand", "simenv"):
             agent["code"][name] = hashlib.sha256(Path(__file__).with_name(name + ".py").read_bytes()).hexdigest()
         self.games = {}
@@ -104,7 +103,7 @@ class LastHandPolicy(PlayPolicy):
                 continue
             with prims.decision(slot):
                 state = visible.decode(states[i])
-                if state["hands_left"] != 1:
+                if state["hands_left"] != (2 if self.penultimate else 1):
                     continue
                 rows = tuple(x[i] for x in (obs, sel, mask, specs, hctx))
                 original = [verb, *_picks(actions[i])]
@@ -113,13 +112,16 @@ class LastHandPolicy(PlayPolicy):
                 def simulate(n, fn, *args, **kwargs):
                     return prims.simulate(slot, fn, *args, calls=n, **kwargs)
 
-                def rank(inputs, candidates):
-                    scores = prims.forward([slot] * len(candidates), self.log_probs, inputs, candidates)
-                    return candidates[np.argmax(scores)]
-
                 try:
-                    reason = (intervene(state, rows, original, reordered, simulate, rank, event)
-                              if prims.remaining(slot) > 0 else "exhausted")
+                    reason = "exhausted"
+                    if prims.remaining(slot) > 0:
+                        scores, reason = evidence(state, rows, original, reordered, simulate, event)
+                        if scores:
+                            candidates = sorted(scores)
+                            logp = prims.forward([slot] * len(candidates), self.log_probs, rows, candidates)
+                            best = candidates[np.argmax(logp)]
+                            event.update(choice=best, lower=scores[best])
+                            reason = "changed"
                 except budget.BudgetExhausted:
                     reason = "budget"
                 except skeleton.DecodeError:
@@ -134,4 +136,8 @@ class LastHandPolicy(PlayPolicy):
 
 
 if __name__ == "__main__":
-    protocol.serve(LastHandPolicy(sys.argv[1]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("checkpoint")
+    parser.add_argument("--penultimate", action="store_true")
+    args = parser.parse_args()
+    protocol.serve(LastHandPolicy(args.checkpoint, penultimate=args.penultimate))

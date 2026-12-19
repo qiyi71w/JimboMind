@@ -129,9 +129,10 @@ class FewestCards:
         return [0.] * len(actions)
 
 
-def lost_record(reorder_mask, seed="LASTHAND"):
+def lost_record(reorder_mask, seed="LASTHAND", *, change=None):
     """The record of a real Gold-stake game played by a fixed policy until it is lost: the first legal action, a play
-    whenever one is legal, each with the fewest cards its pick spec allows (the first ones it lets be picked)."""
+    whenever one is legal, each with the fewest cards its pick spec allows (the first ones it lets be picked).
+    Optionally substitute one (step, action) before continuing with the same policy."""
     from jimbomind import records
     from jimbomind.simenv import EvalSettings, SimEnv
 
@@ -139,7 +140,7 @@ def lost_record(reorder_mask, seed="LASTHAND"):
     env = SimEnv(settings)
     ante, actions = env.reset("b_red", seed, rows), []
     while True:
-        a, *picks = FewestCards().greedy(rows)
+        a, *picks = change[1] if change and len(actions) == change[0] else FewestCards().greedy(rows)
         info = env.step(a, picks, rows)
         actions.append([a, *picks])
         ante = int(info["ante"])
@@ -208,3 +209,21 @@ def test_preference_for_a_complete_play_beats_lexicographic_order():
             return [-0.1 if list(action) == preferred else -10.0 for action in actions]
 
     assert rescue.pair(rec, PreferLast())["changed"]["actions"][0] == preferred
+
+
+def test_penultimate_reproduces_the_entire_original_suffix_and_changes_once():
+    from jimbomind import penultimate, replay
+
+    rec = lost_record(True, 'RESCUE01')
+    result = penultimate.screen(rec, FewestCards())
+    assert result['events'] == penultimate.screen(rec)['events']
+    event, = result['events']
+    assert event['step'] == 3 and event['risk'] == 'certain'
+    pair = result['pair']
+    assert pair['original']['actions'] == [[0, 0], [0, 0]]
+    expected = lost_record(True, 'RESCUE01', change=(3, [0, 1, 2, 3, 4, 5]))
+    assert pair['changed']['actions'] == expected['actions'][3:]
+    assert replay.matches(expected, pair['changed'])
+    assert pair['changed']['passed'] and not pair['changed']['won']
+    with pytest.raises(lasthand.Unreplayable, match='trajectory'):
+        penultimate.screen(dict(rec, actions=rec['actions'][:-1] + [[0, 1]]), FewestCards())
