@@ -1,4 +1,6 @@
 """Offline, one-shot counterfactuals. Only prove() and the policy see decision inputs; neither takes a run record."""
+from math import factorial
+
 import numpy as np
 
 from . import lasthand as lh
@@ -29,35 +31,52 @@ def prove(state, rows, played):
             or not np.array_equal(rows[3][lh.PLAY_ROWS], scratch[3][lh.PLAY_ROWS])
             or not np.array_equal(rows[4], scratch[4])):
         return {}, ["play_layer_mismatch"]
+    return alternatives(state, played, game, layer, scratch, verbs, lambda count, fn, *args: fn(*args))
+
+
+def alternatives(state, played, game, layer, scratch, verbs, simulate):
+    """Score ordered plays on the lower bound, then check each passing declaration with the wrapper."""
+    hand = state["hand"]
     forced = tuple(i for i, c in enumerate(hand) if c.get("forced_selection"))
     original = (*forced, *played[1:])
-    passing = {}
-    skipped = set()
-    for mask in lh.legal_sets(game):
+    passing, skipped = {}, set()
+    sets = []
+    count = 0
+    for mask in simulate(1, lh.legal_sets, game):
         if any(not mask & (1 << i) for i in forced):
             continue
         if why := lh.sampled_only(state, range(mask.bit_count())):
             skipped.update(why)
             continue
-        for play in lh.orders(mask, forced):
-            if play == original:
-                continue
-            result = lh._play_result(game, lh.steps(play, len(hand)))
-            if not result.passed or result.chips < state["blind"]["chips"]:
-                continue
-            # Several declarations can implement the same ordered play. Keep all their policy probabilities.
-            picks = play[len(forced):]
+        sets.append(mask)
+        count += factorial(mask.bit_count() - len(forced)) - (mask == sum(1 << i for i in original))
+
+    def score():
+        for mask in sets:
+            for play in lh.orders(mask, forced):
+                if play != original:
+                    result = lh._play_result(game, lh.steps(play, len(hand)))
+                    if result.passed and result.chips >= state["blind"]["chips"]:
+                        yield play[len(forced):], result.chips - state["chips"]
+
+    def check(winners):
+        for picks, chips in winners:
             expressed = False
             for verb in verbs:
                 step = layer.clone().step(verb, picks, scratch)
                 if step["illegal"]:
                     continue
-                if not step["blinds"] or step["hand_score"] != result.chips - state["chips"]:
+                if not step["blinds"] or step["hand_score"] != chips:
                     raise lh.Unreplayable("reconstructed wrapper score mismatch")
-                passing[verb, *picks] = step["hand_score"]
+                passing[verb, *picks] = chips
                 expressed = True
             if not expressed:
                 skipped.add("inexpressible")
+
+    if count:
+        winners = simulate(count, lambda: list(score()))
+        if winners:
+            simulate(len(winners) * len(verbs), check, winners)
     return passing, sorted(skipped)
 
 

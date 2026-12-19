@@ -1,0 +1,120 @@
+import json
+
+import numpy as np
+import pytest
+
+from jimbomind import budget, lasthand, last_live
+from jimbomind.search import _row
+from jimbomind.simenv import EvalSettings, SimEnv
+
+pytest.importorskip("antezero_sim")
+from test_lasthand import FOUR_ACES, MISPRINT, position
+
+
+class Script(last_live.LastHandPolicy):
+    def __init__(self):
+        self.games = {}
+        self.scored = []
+
+    card = 4
+
+    def forward(self, *args):
+        return np.array([_row(a, [self.card]) for a in self.verbs]), None, None
+
+    def log_probs(self, rows, actions):
+        self.scored.append(len(actions))
+        return np.zeros(len(actions))
+
+
+def decide(policy, meters, verbs, *, jokers=(), face_down=(), hands=1, cards=FOUR_ACES[:5], target=300):
+    env, rows = SimEnv(EvalSettings(reorder_mask=True)), lasthand._rows()
+    game = position(cards, target, jokers, face_down)
+    env.reset_game(lasthand._load(dict(json.loads(game.state_json()), hands_left=hands)), rows)
+    slots = list(meters)
+    prims = budget.Primitives(slots, meters)
+    policy.verbs = verbs
+    for s in slots:
+        if s not in policy.games:
+            policy.begin(s, s)
+    return policy.act(slots, *(np.stack([r] * len(slots)) for r in rows), [env.visible()] * len(slots), prims)
+
+
+def test_full_ordered_ranking_and_per_game_refusal():
+    policy = Script()
+    meters = {0: budget.Meter(0), 1: budget.Meter(1), 2: budget.Meter(1012.18)}
+    out = decide(policy, meters, [0, 0, 0])
+    assert out[:2].tolist() == [_row(0, [4]).tolist()] * 2
+    assert out[2].tolist() == _row(0, [0, 1, 2, 3]).tolist()
+    assert len(policy.scored) == 1 and policy.scored[0] >= 24
+    assert meters[0].spent == 0 < meters[1].spent < 1
+    assert meters[2].spent == pytest.approx(policy.scored[0] + meters[1].spent)
+    assert decide(policy, meters, [0, 0, 0])[2].tolist() == _row(0, [4]).tolist()
+    policy.card = 0
+    later = decide(policy, meters, [0, 0, 0], cards=FOUR_ACES[:3], target=180)
+    assert later[2].tolist() == _row(0, [0, 1, 2]).tolist()
+
+
+def test_last_play_only_and_evidence_required():
+    policy = Script()
+    meters = {s: budget.Meter(1012.18) for s in range(2)}
+    for verbs, kw in [([1, 71], {}), ([0, 0], {"hands": 2}), ([0, 0], {"face_down": (3,)})]:
+        assert decide(policy, meters, verbs, **kw).tolist() == [_row(a, [4]).tolist() for a in verbs]
+    assert all(m.spent == 0 for m in meters.values())
+    assert decide(policy, meters, [0, 1], jokers=(MISPRINT,))[0].tolist() != _row(0, [4]).tolist()
+
+
+def test_exhaustion_persists_and_new_game_starts_fresh():
+    policy = Script()
+    meters = {0: budget.Meter(budget.SIMULATOR_CALL_UNITS)}
+    for _ in range(2):
+        assert decide(policy, meters, [0])[0].tolist() == _row(0, [4]).tolist()
+        assert meters[0].remaining == 0
+    policy.begin(0, 42)
+    assert decide(policy, {0: budget.Meter(1012.18)}, [0])[0].tolist() != _row(0, [4]).tolist()
+
+
+def test_query_prepaid_and_score_disagreement_keeps_batch(monkeypatch):
+    policy = Script()
+    policy.card = 0
+    small = dict(cards=FOUR_ACES[:3], target=180)
+    with monkeypatch.context() as patch:
+        patch.setattr(lasthand, 'legal_sets', lambda game: pytest.fail('unpaid legal query'))
+        out = decide(policy, {0: budget.Meter(4 * budget.SIMULATOR_CALL_UNITS)}, [0], **small)
+        assert out[0].tolist() == _row(0, [0]).tolist()
+    step = SimEnv.step
+
+    def inconsistent(*args):
+        return dict(step(*args), hand_score=-1)
+
+    monkeypatch.setattr(SimEnv, 'step', inconsistent)
+    out = decide(policy, {0: budget.Meter(1012.18), 1: budget.Meter(1012.18)}, [0, 1], **small)
+    assert out.tolist() == [_row(0, [0]).tolist(), _row(1, [0]).tolist()]
+
+
+@pytest.mark.parametrize('forced, ordered', [(False, 14), (True, 4)])
+def test_charged_scores_and_wrapper_declarations(forced, ordered):
+    from jimbomind import rescue, visible
+
+    # Three aces: 3+6+6 orders, or 1+2+2 with the first ace forced. Exclude the original single.
+    game = position(FOUR_ACES[:3], 180)
+    env, rows = SimEnv(EvalSettings(reorder_mask=True)), lasthand._rows()
+    env.reset_game(game, rows)
+    state = visible.decode(env.visible())
+    state['hand'][0]['forced_selection'] = forced
+    calls = []
+
+    def simulate(n, fn, *args):
+        calls.append(n)
+        return fn(*args)
+
+    class Layer:
+        def clone(self):
+            return self
+
+        def step(self, verb, picks, scratch):
+            return dict(illegal=False, blinds=1, hand_score=189)
+
+    # Only triples pass. Each is checked under two declarations.
+    scores, _ = rescue.alternatives(state, [0] if forced else [0, 0], game, Layer(), rows, [0, 141], simulate)
+    assert calls == [1, ordered, 4 if forced else 12]
+    assert len(scores) == calls[-1]
