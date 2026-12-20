@@ -1,6 +1,6 @@
 import pytest
 
-from jimbomind.direction import decide
+from jimbomind.direction import decide, rank
 from jimbomind.live_report import paired
 from jimbomind.panel import DECKS
 
@@ -93,3 +93,41 @@ def test_no_trigger_requires_explicit_disposition(approval, expected):
 def test_unresolved_evidence_blocks_even_approved_exploration(missing):
     with pytest.raises(ValueError):
         decide(archive(local=missing), targets={BLACK}, exploration='approved')
+
+
+def result(n, black, red, calls=0):
+    report = panel({BLACK: black, RED: red}, control={BLACK: n // 4}, n=n)
+    report['compute'] = [dict(budget=0), dict(network_samples=0, other_network_units=0, simulator_calls=calls)]
+    return report
+
+
+def test_rank_intersects_rows_and_prefers_two_double_gains():
+    mean = result(200, -4, 80)  # Minimum down exactly 2 pp.
+    minimum = result(1000, 5, -80)  # Mean down exactly 0.5 pp.
+    both = result(200, 1, 0), result(1000, 1, 0)
+    reports = dict(split=(mean, minimum), high=(mean, result(1000, 0, 300)),
+                   floor=(both[0], minimum), double=both)
+    assert rank(reports, eligible=set(reports), pure={'high'}) == [
+        ('double', 'mean'), ('high', 'mean'), ('floor', 'minimum')]
+
+
+def test_ranking_breaks_ties_by_repeat_then_screen_then_identity_and_total_usage():
+    s, r = result(200, 0, 2), result(1000, 0, 5)
+    # Gains in Black come out of Red, keeping the mean fixed.
+    reports = dict(costly=(result(200, 0, 2, 8), r), first=(s, result(1000, 0, 5, 7)),
+                   second=(result(200, 0, 2, 7), r), pure=(s, r),
+                   screen_floor=(result(200, 1, 1), r), screen_mean=(result(200, 0, 3), r),
+                   repeat_floor=(s, result(1000, 1, 4)), repeat_mean=(s, result(1000, 0, 6)))
+    assert [name for name, _ in rank(reports, eligible=set(reports), pure={'pure'})] == [
+        'repeat_mean', 'repeat_floor', 'screen_mean', 'screen_floor', 'pure', 'first', 'second', 'costly']
+
+
+def test_failed_method_keeps_validated_control_but_no_validation_leaves_no_candidate():
+    reports = dict(control=(result(200, 0, 1), result(1000, 0, 1)),
+                   new=(result(200, 1, 2), result(1000, 1, 2)))
+    assert rank(reports, eligible={'control'}, pure=set(reports)) == [('control', 'mean')]
+    assert rank(reports, eligible=set(), pure=set(reports)) == []
+    with pytest.raises(ValueError):
+        rank(reports, eligible={'missing'}, pure=set())
+    with pytest.raises(ValueError):
+        rank({'new': reports['new'][::-1]}, eligible={'new'}, pure={'new'})
