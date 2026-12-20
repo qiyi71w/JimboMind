@@ -4,8 +4,8 @@ from fractions import Fraction
 from . import live_report, stats
 from .panel import DECKS, DEV_PANEL_PER_DECK, load_panel
 
-# Seconds since allocation, including preparation, at the locked G4 rate of 12.35 CU/h.
-# Reserve the rest of 32 CU for two evaluations, export, archival and release.
+# Cumulative cost seconds at 12.35 CU/h, including previous bills and preparation.
+# The evaluation deadline uses only the current allocation's cap, less the release reserve.
 CUTOFF = 8650
 MARKS = (CUTOFF * .8, CUTOFF * .9, CUTOFF - 10)
 
@@ -56,7 +56,7 @@ def _pp(point, interval):
     return dict(value=float(100 * point), ci95=[100 * x for x in interval])
 
 
-def decide(control, candidate, control_cu, candidate_cu):
+def decide(control, candidate, control_cu, candidate_cu, *, caps=(40, 40)):
     """Two verified sets of opening id -> bool and the two settled, all-inclusive decimal CU bills."""
     costs = [Fraction(str(x)) for x in (control_cu, candidate_cu)]
     if min(costs) <= 0:
@@ -64,8 +64,9 @@ def decide(control, candidate, control_cu, candidate_cu):
     panel = load_panel()
     a, b = _select(panel, control, control_cu), _select(panel, candidate, candidate_cu)
     report = dict(control=a, candidate=b, historical_cu='173.57', decision='unresolved_cost')
-    if max(costs) > 40 or 20 * max(costs) > 21 * min(costs):
-        report['over_arm_cap'] = max(costs) > 40
+    over_cap = any(cost > min(40, cap) for cost, cap in zip(costs, caps, strict=True))
+    if over_cap or 20 * max(costs) > 21 * min(costs):
+        report['over_arm_cap'] = over_cap
         report['over_cost_gap'] = 20 * max(costs) > 21 * min(costs)
         return report
     x, y = a['selected'], b['selected']

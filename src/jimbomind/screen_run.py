@@ -1,6 +1,7 @@
 """Run one authorized G4 allocation. The enclosing controller enforces release, billing and archival."""
 import argparse
 from contextlib import suppress
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
@@ -16,10 +17,23 @@ from .recovery import BASE, BATCH, SOURCE, UPDATE, Drill, Group, Limits, audit_s
 from .screen import CUTOFF, MARKS, decide, milestones
 
 GPU = 'NVIDIA RTX PRO 6000 Blackwell Server Edition'
-GROUP = Group(3_400_000_000, (3_423_456,), Limits(6000, (), CUTOFF), Limits(3000, (), CUTOFF))
 SALT = '2bc1378409c02437a2701d439daa62d0'
-# 40 CU at 12.35 CU/h, less five minutes for transfer and release.
-EVAL_STOP = 11_359
+
+
+def allocation(start, stream, prior, cap, rate, age):
+    """Reserve a fresh pair. Clock offsets in seconds from now, including earlier charges."""
+    group = Group(start, (stream,), Limits(6000, (), CUTOFF), Limits(3000, (), CUTOFF))
+    # The previous reservation and its auxiliary streams are spent, including any uncertain tail.
+    if start < 3_793_217_024 or group.end > 2**32 or not 3_433_457 < stream < 2**32 - 10_001:
+        raise ValueError('unavailable screen reservation')
+    if (rate != 12.35 or not age >= 0 or not prior.is_finite() or not cap.is_finite()
+            or prior < 0 or cap <= 0 or prior + cap > 40):
+        raise ValueError('allocation time or cost outside plan')
+    elapsed = age + float(prior) * 3600 / rate
+    remaining = float(cap) * 3600 / rate - age - 300  # transfer and release
+    if elapsed >= MARKS[0] - 300 or remaining < CUTOFF - elapsed + 500:
+        raise ValueError('insufficient time for training and evaluation')
+    return group, elapsed, remaining
 
 
 def export(directory, arm, saves):
@@ -49,14 +63,14 @@ def export(directory, arm, saves):
     return dict(last=dict(file=rf.kept_name(u), sha256=rf.sha256_file(out)), avg=avg)
 
 
-def _continue(book, arm, source, origin):
+def _continue(book, group, arm, source, origin):
     from .probe import training_updates
 
     root = book.directory
     elapsed = time.monotonic() - origin
     if not 0 <= elapsed < MARKS[0] - 300:
         raise ValueError('insufficient time for startup')
-    receipt = book._reserve('screen', arm, SOURCE, getattr(GROUP, arm).updates, CUTOFF)
+    receipt = book._reserve('screen', arm, SOURCE, getattr(group, arm).updates, CUTOFF)
     kept = []
     log = root / 'updates.jsonl'
 
@@ -68,7 +82,7 @@ def _continue(book, arm, source, origin):
     def times():
         nonlocal trainer
         for i, (trainer, row) in enumerate(training_updates(root, arm, receipt, source, origin + CUTOFF), 1):
-            cursor = GROUP.start + BATCH + UPDATE * i
+            cursor = group.start + BATCH + UPDATE * i
             if (row['update'] != BASE + i or row['steps'] != (BASE + i) * UPDATE
                     or row['next_seed'] != cursor or cursor > receipt['upper']):
                 raise ValueError('screen continuity lost')
@@ -89,7 +103,7 @@ def _continue(book, arm, source, origin):
         kept.append(dict(row, file=mirror.name))
     if book.report('screen', arm)['segments'] != [receipt]:
         raise ValueError('changed reservation')
-    rf.write_json_atomic(root / 'saves.json', dict(kept=kept, used=[GROUP.start, kept[-1]['next_seed']]))
+    rf.write_json_atomic(root / 'saves.json', dict(kept=kept, used=[group.start, kept[-1]['next_seed']]))
     return export(root, arm, kept), stopped
 
 
@@ -121,17 +135,19 @@ def run(args):
     import antezero_sim
     import torch
 
-    origin = time.monotonic() - (time.time() - args.allocated_at)
-    if not 0 <= time.monotonic() - origin < MARKS[0] - 300 or args.rate != 12.35:
-        raise ValueError('allocation time or rate outside plan')
-    book = Drill(args.out, {'screen': GROUP})
+    now = time.monotonic()
+    group, elapsed, remaining = allocation(args.start, args.stream, args.prior_cu, args.cap_cu, args.rate,
+                                           time.time() - args.allocated_at)
+    deadline = now + remaining
+    book = Drill(args.out, {'screen': group})
     audit = audit_source(args.source, args.run, args.wheel)
     if (torch.cuda.get_device_name() != GPU or versions.simulator_version(args.wheel) != audit['simulator']
-            or any(is_reserved(antezero_sim.balatro_seed_from_index(i)) for i in range(GROUP.start, GROUP.end))):
+            or any(is_reserved(antezero_sim.balatro_seed_from_index(i)) for i in range(group.start, group.end))):
         raise ValueError('wrong GPU, simulator or training bucket')
     book._write('audit.json', dict(audit, arm=args.arm, gpu=GPU, rate=args.rate, allocated_at=args.allocated_at,
-                                   marks=MARKS, checked=GROUP.end - GROUP.start, torch=str(torch.__version__)))
-    models, stopped = _continue(book, args.arm, args.source, origin)
+                                   prior_cu=str(args.prior_cu), cap_cu=str(args.cap_cu), marks=MARKS,
+                                   checked=group.end - group.start, torch=str(torch.__version__)))
+    models, stopped = _continue(book, group, args.arm, args.source, now - elapsed)
     torch.cuda.empty_cache()
     for name, info in models.items():
         path = args.out / info['file']
@@ -142,10 +158,10 @@ def run(args):
                str(path), '--out', str(args.out / name), '--salt', SALT, '--device', 'cuda', '--autocast', 'none',
                '--batch', '256', '--workers', '4', '--reorder-mask']
         start = time.monotonic()
-        remaining = EVAL_STOP - (start - origin)
+        remaining = deadline - start
         if remaining < (500 if name == 'last' else 250):
             raise ValueError('insufficient evaluation budget')
-        _evaluate(cmd, origin + EVAL_STOP, stopped)
+        _evaluate(cmd, deadline, stopped)
         info['seconds'] = time.monotonic() - start
         info['records'] = rf.sha256_file(args.out / name / records.RECORDS)
         book._write('models.json', models)
@@ -158,8 +174,12 @@ def compare(control, candidate, control_cu, candidate_cu):
                    fork=True, wheel_sha256=versions.ADMITTED_WHEEL_SHA256)
     identities = []
     arms = []
+    plans = []
+    caps = []
     for arm, root in [('control', Path(control)), ('candidate', Path(candidate))]:
         audit = json.loads((root / 'audit.json').read_text())
+        plans.append(json.loads((root / 'plan.json').read_text())['screen'])
+        caps.append(Decimal(audit['prior_cu']) + Decimal(audit['cap_cu']))
         if (audit['arm'], audit['sha256'], audit['gpu'], audit['rate']) != (arm, SOURCE, GPU, 12.35):
             raise ValueError('wrong screen arm')
         models = json.loads((root / 'models.json').read_text())
@@ -184,9 +204,11 @@ def compare(control, candidate, control_cu, candidate_cu):
                     raise ValueError('inconsistent paired outcome')
             outcomes[name] = {k: row['won'] for k, row in rows.items()}
         arms.append(outcomes)
+    if plans[0] != plans[1]:
+        raise ValueError('different screen reservations')
     if any(identity != identities[0] for identity in identities):
         raise ValueError('different evaluation identities')
-    return decide(*arms, control_cu, candidate_cu)
+    return decide(*arms, control_cu, candidate_cu, caps=caps)
 
 
 def main():
@@ -196,6 +218,10 @@ def main():
     parser.add_argument('--arm', choices=('control', 'candidate'), required=True)
     parser.add_argument('--allocated-at', type=float, required=True)
     parser.add_argument('--rate', type=float, required=True)
+    parser.add_argument('--start', type=int, required=True)
+    parser.add_argument('--stream', type=int, required=True)
+    parser.add_argument('--prior-cu', type=Decimal, required=True)
+    parser.add_argument('--cap-cu', type=Decimal, required=True)
     run(parser.parse_args())
 
 

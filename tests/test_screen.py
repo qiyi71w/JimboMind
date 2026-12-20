@@ -82,3 +82,74 @@ def test_over_cap_settlement_reports_scores_but_never_releases(lower, gap):
     assert report['decision'] == 'unresolved_cost' and 'difference_pp' not in report
     assert report['over_arm_cap'] and report['over_cost_gap'] is gap
     assert report['candidate']['cu'] == '40.01' and report['control']['last']['wins'] == 1370
+
+
+def test_failed_session_counts_against_the_same_cost_clock():
+    from decimal import Decimal
+    from jimbomind.screen_run import allocation
+
+    def plan(start=3_800_000_000, stream=4_423_456, prior='12.57', cap='24.29', age=100):
+        return allocation(start, stream, Decimal(prior), Decimal(cap), 12.35, age)
+
+    group, elapsed, remaining = plan()
+    assert group.end == 4_193_217_024
+    assert elapsed == pytest.approx(3764.12955, abs=.001)
+    assert remaining == pytest.approx(6680.48583, abs=.001)
+    assert plan(prior='0', cap='40')[1] == 100
+    for invalid in [dict(start=3_400_000_000), dict(stream=3_433_457), dict(cap='27.44'),
+                    dict(cap='1'), dict(age=-1), dict(age=3800), dict(prior='-1')]:
+        with pytest.raises(ValueError):
+            plan(**invalid)
+
+
+def test_lower_approved_cap_applies_even_when_total_costs_match():
+    from decimal import Decimal
+
+    a = dict(last=outcomes(40, 40), avg=outcomes(40, 40))
+    b = dict(last=outcomes(41, 41), avg=outcomes(41, 41))
+    caps = (Decimal('36.86'), 40)
+    assert decide(a, b, '36.86', '36.86', caps=caps)['decision'] == 'request_validation'
+    result = decide(a, b, '36.87', '36.87', caps=caps)
+    assert result['decision'] == 'unresolved_cost' and result['over_arm_cap']
+    assert 'difference_pp' not in result and result['control']['cu'] == '36.87'
+
+
+@pytest.mark.parametrize('arm, prior, cap, times', [
+    ('control', '12.57', '24.29', [3255, 3256, 4121, 4976]),
+    ('candidate', '0', '40', [6919, 6920, 7785, 8640]),
+])
+def test_saved_updates_follow_cumulative_cost(tmp_path, monkeypatch, arm, prior, cap, times):
+    import json
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    torch = pytest.importorskip('torch')
+    pytest.importorskip('antezero_sim')
+    pytest.importorskip('antezero_agent')
+    pytest.importorskip('yaml')
+    from jimbomind import probe, screen_run as runner
+    from jimbomind.recovery import BASE, BATCH, UPDATE
+
+    clock = SimpleNamespace(now=0)
+    trainer = SimpleNamespace(dir=tmp_path, should_stop=lambda: False)
+
+    def updates(root, arm, receipt, source, deadline):
+        for i, clock.now in enumerate(times, 1):
+            (tmp_path / 'ckpt.pt').touch()
+            yield trainer, dict(update=BASE + i, steps=(BASE + i) * UPDATE,
+                                next_seed=receipt['start'] + BATCH + i * UPDATE)
+
+    monkeypatch.setattr(runner, 'time', SimpleNamespace(monotonic=lambda: clock.now, time=lambda: 0))
+    monkeypatch.setattr(torch.cuda, 'get_device_name', lambda: runner.GPU)
+    monkeypatch.setattr(runner, 'audit_source', lambda *_: {'simulator': {}})
+    monkeypatch.setattr(runner.versions, 'simulator_version', lambda _: {})
+    monkeypatch.setattr(runner, 'range', lambda *_: (), raising=False)  # skip the training bucket scan
+    monkeypatch.setattr(probe, 'training_updates', updates)
+    monkeypatch.setattr(runner, 'export', lambda *_: {})
+    out = tmp_path / 'screen'
+    runner.run(SimpleNamespace(arm=arm, out=out, start=3_800_000_000, stream=4_423_456, rate=12.35,
+                               allocated_at=0, prior_cu=Decimal(prior), cap_cu=Decimal(cap),
+                               source=None, run=None, wheel=None))
+    saved = json.loads((out / 'saves.json').read_text())['kept']
+    assert [s['update'] for s in saved] == [BASE + 2, BASE + 3, BASE + 4]
+    assert [s['elapsed'] for s in saved] == pytest.approx([6920, 7785, 8640], abs=.14)
