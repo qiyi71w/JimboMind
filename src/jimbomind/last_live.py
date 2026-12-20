@@ -93,6 +93,10 @@ class LastHandPolicy(PlayPolicy):
         self.games[slot] = (agent_seed, 0, False)
         _audit({"game": agent_seed, "begin": True})
 
+    def _best_play(self, rows, scores):
+        candidates = sorted(scores)
+        return candidates[np.argmax(self.log_probs(rows, candidates))]
+
     def act(self, slots, obs, sel, mask, specs, hctx, states, prims):
         actions = super().act(slots, obs, sel, mask, specs, hctx, states, prims)
         for i, slot in enumerate(slots):
@@ -117,9 +121,10 @@ class LastHandPolicy(PlayPolicy):
                     if prims.remaining(slot) > 0:
                         scores, reason = evidence(state, rows, original, reordered, simulate, event)
                         if scores:
-                            candidates = sorted(scores)
-                            logp = prims.forward([slot] * len(candidates), self.log_probs, rows, candidates)
-                            best = candidates[np.argmax(logp)]
+                            # The free forward is spent. Even with meter rounding, this prefix
+                            # alone forces refusal if truncated. Only full batches can run.
+                            samples = min(len(scores), int(prims.remaining(slot)) + 2)
+                            best = prims.forward([slot] * samples, self._best_play, rows, scores)
                             event.update(choice=best, lower=scores[best])
                             reason = "changed"
                 except budget.BudgetExhausted:

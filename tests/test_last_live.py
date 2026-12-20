@@ -54,6 +54,25 @@ def test_full_ordered_ranking_and_per_game_refusal():
     assert later[2].tolist() == _row(0, [0, 1, 2]).tolist()
 
 
+@pytest.mark.parametrize('hands', [1, 2])
+def test_unaffordable_batch_falls_back_before_sorting(monkeypatch, capfd, hands):
+    class LargeBatch:
+        def __len__(self):
+            return 64_052
+
+        def __iter__(self):
+            pytest.fail('enumerated an unaffordable batch')
+
+    monkeypatch.setattr(last_live, 'evidence', lambda *args: (LargeBatch(), None))
+    policy = Script()
+    policy.penultimate = hands == 2
+    meter = budget.Meter(988.086422)
+    out = decide(policy, {0: meter}, [0], hands=hands)
+    assert out[0].tolist() == _row(0, [4]).tolist()
+    assert not policy.scored and meter.spent == 0
+    assert capfd.readouterr().err.count('"result": "budget"') == 1
+
+
 def test_last_play_only_and_evidence_required():
     policy = Script()
     meters = {s: budget.Meter(1012.18) for s in range(2)}
