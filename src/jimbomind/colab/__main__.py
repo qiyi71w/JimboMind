@@ -4,6 +4,7 @@
     submit TASK --config C  queue a task (checked first)
     cancel NAME --config C  drop a queued task that is not running
     status --config C       the controller's state, queue and cap pools
+    plan CU [CU] --config C check accounts for one race or two independent tasks without requesting a runtime
     stop --config C         stop the running task (with a checkpoint), release the runtime and halt
     resume --config C       clear a halt
     ledger --config C       sessions, charges, lineage and pool totals
@@ -73,6 +74,14 @@ def cmd_stop(a):
     c = Controller(Config.load(a.config))
     (c.dir / "stop-requested").touch()
     print("stop requested")
+
+
+def cmd_plan(a):
+    if len(a.cu) > 2:
+        raise ControlError('plan accepts one or two CU limits')
+    plan = Controller(Config.load(a.config)).plan(*a.cu)
+    print(json.dumps(plan, indent=1))
+    return int(plan['mode'] == 'blocked')
 
 
 def cmd_resume(a):
@@ -163,6 +172,10 @@ def main(argv=None):
         p = sub.add_parser(name)
         p.add_argument("--config", required=True)
         p.set_defaults(fn=fn)
+    p = sub.add_parser('plan')
+    p.add_argument('cu', nargs='+', type=float)
+    p.add_argument('--config', required=True)
+    p.set_defaults(fn=cmd_plan)
     p = sub.add_parser("submit")
     p.add_argument("task")
     p.add_argument("--config", required=True)
