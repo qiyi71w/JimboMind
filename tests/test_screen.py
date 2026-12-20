@@ -114,6 +114,51 @@ def test_lower_approved_cap_applies_even_when_total_costs_match():
     assert 'difference_pp' not in result and result['control']['cu'] == '36.87'
 
 
+def test_archived_screen_applies_prior_and_session_cap_together(tmp_path):
+    import json
+    from shutil import copytree
+
+    from jimbomind import agent, harness, records, runfiles as rf, screen_run, versions
+    from jimbomind.simenv import EvalSettings
+
+    panel = load_panel()
+    version = dict(simulator='antezero', source=versions.FORK_REPO, commit=versions.FORK_COMMIT,
+                   fork=True, wheel_sha256=versions.ADMITTED_WHEEL_SHA256)
+    binding = harness._binding(panel, panel.openings, EvalSettings(reorder_mask=True), version, None)
+    inference = dict(policy=agent.PURE_MODEL, autocast='none', tf32=False, aids=[])
+    salt = bytes.fromhex(screen_run.SALT)
+    compute = harness.compute_record(harness.Game(panel.openings[0]), 0)
+    for arm, prior, cap, wins in [('control', '12.57', '24.29', 40), ('candidate', '0', '40', 41)]:
+        root = tmp_path / arm
+        path = root / 'last'
+        path.mkdir(parents=True)
+        rf.write_json_atomic(root / 'plan.json', dict(screen={'gpu': screen_run.GPU}))
+        rf.write_json_atomic(root / 'audit.json', dict(arm=arm, sha256=screen_run.SOURCE, gpu=screen_run.GPU,
+                                                       rate=12.35, prior_cu=prior, cap_cu=cap))
+        (root / 'weights').write_bytes(arm.encode())
+        digest = rf.sha256_file(root / 'weights')
+        identity = dict(weights_sha256=digest, budget=0, inference=inference)
+        run = dict(binding, agent=identity, salt=screen_run.SALT)
+        rf.write_json_atomic(path / 'run.json', run)
+        with (path / records.RECORDS).open('w') as stream:
+            for o in panel.openings:
+                won = o.deck_index < wins
+                opening = dict(deck=o.deck, seed=o.seed, stake=8, id=o.id, panel=panel.name, index=o.index)
+                row = dict(run, opening=opening, compute=compute, agent_seed=harness.agent_seed(salt, o.index),
+                           gpu=screen_run.GPU, won=won, ending=records.WON if won else records.LOST)
+                stream.write(json.dumps(row) + '\n')
+        copytree(path, root / 'avg')
+        model = dict(file='weights', sha256=digest, weights=digest, records=rf.sha256_file(path / records.RECORDS))
+        rf.write_json_atomic(root / 'models.json', dict(last=model, avg=model))
+
+    arms = tmp_path / 'control', tmp_path / 'candidate'
+    assert screen_run.compare(*arms, '36.86', '36.86')['decision'] == 'request_validation'
+    result = screen_run.compare(*arms, '36.87', '36.87')
+    assert result['decision'] == 'unresolved_cost' and result['over_arm_cap'] and not result['over_cost_gap']
+    assert 'difference_pp' not in result and result['control']['cu'] == '36.87'
+    assert result['control']['last']['wins'] == 600 and result['candidate']['last']['wins'] == 615
+
+
 @pytest.mark.parametrize('arm, prior, cap, times', [
     ('control', '12.57', '24.29', [3255, 3256, 4121, 4976]),
     ('candidate', '0', '40', [6919, 6920, 7785, 8640]),

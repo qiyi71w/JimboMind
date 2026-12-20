@@ -18,7 +18,7 @@ def test_full_denominator_and_reverse_flips():
     assert result['excluding_black']['value'] == 0
 
 
-@pytest.mark.parametrize('case', ['reset', 'stale', 'unacknowledged', 'missing'])
+@pytest.mark.parametrize('case', ['reset', 'stale', 'unacknowledged', 'partial', 'missing'])
 def test_only_replies_from_the_recorded_attempt_count(tmp_path, case):
     openings = tuple(Opening(d, str(i), i, j * 2 + i) for j, d in enumerate(DECKS) for i in range(2))
     panel = Panel('test', 'digest', openings)
@@ -28,6 +28,11 @@ def test_only_replies_from_the_recorded_attempt_count(tmp_path, case):
     if case in ('stale', 'unacknowledged'):
         lines.extend([dict(game=0, begin=True), dict(game=0, step=0, choice=[0, 1], original=[0, 2],
                                                       result='changed', risk='certain')])
+    if case == 'partial':
+        lines.append(dict(game=0, begin=True))
+        for step, risk in enumerate(['certain', 'possible']):
+            lines.append(dict(game=0, step=step, choice=[0, 1], original=[0, 2],
+                              result='changed', risk=risk, remaining=1011.18 - step))
     audit.write_text(''.join('last-live ' + json.dumps(e) + '\n' for e in lines))
     for name, units in [('base', 0), ('aid', 1012.18)]:
         path = tmp_path / name
@@ -39,10 +44,13 @@ def test_only_replies_from_the_recorded_attempt_count(tmp_path, case):
         for o in openings:
             fault = None
             if units and o.index == 0 and case != 'missing':
-                fault = {'class': 'agent' if case == 'unacknowledged' else 'env'}
-            game = harness.Game(o)
+                fault = {'class': 'agent' if case in ('unacknowledged', 'partial') else 'env'}
+            partial = bool(fault and case == 'partial')
+            game = harness.Game(o, decisions=int(partial))
+            if partial:
+                game.usage[:5] = [1, 1, 0, 0, 1]
             rec = dict(run, agent=agent, gpu='test', agent_seed=o.index, fault=fault, won=not fault,
-                       actions=[], compute=harness.compute_record(game, units),
+                       actions=[[0, 1]] if partial else [], compute=harness.compute_record(game, units),
                        opening=dict(deck=o.deck, seed=o.seed, stake=8, id=o.id, panel=panel.name, index=o.index))
             records.append(path, rec)
     args = panel, tmp_path / 'base', tmp_path / 'aid', audit, version
@@ -52,8 +60,12 @@ def test_only_replies_from_the_recorded_attempt_count(tmp_path, case):
         return
     result = live_report.compare(*args)
     red = result['decks']['b_red']
-    assert (red['n'], red['lost'], red['events']['changes']) == (2, 1, 0)
-    assert result['faults'] == [{}, {'agent' if case == 'unacknowledged' else 'env': 1}]
+    assert (red['n'], red['lost'], red['events']['changes']) == (2, 1, int(case == 'partial'))
+    assert result['faults'] == [{}, {'agent' if case in ('unacknowledged', 'partial') else 'env': 1}]
+    if case == 'partial':
+        assert red['events']['triggers'] == red['events']['certain'] == 1
+        assert 'possible' not in red['events']
+        assert result['compute'][1]['network_samples'] == 1
 
 
 def test_shop_audit_counts_one_purchase_against_all_openings(tmp_path):
