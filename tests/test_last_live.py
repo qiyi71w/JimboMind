@@ -101,7 +101,7 @@ def test_penultimate_changes_only_at_two_and_can_repeat_in_later_blinds(capfd, j
 
 @pytest.mark.parametrize('hands', [1, 2])
 def test_loyalty_display_does_not_guarantee_a_fourfold_score(hands):
-    from jimbomind import rescue, visible
+    from jimbomind import rescue, skeleton, visible
 
     # Fresh Loyalty shows five remaining. Four aces score 728, not 2,912.
     policy = Script()
@@ -117,6 +117,10 @@ def test_loyalty_display_does_not_guarantee_a_fourfold_score(hands):
     state = visible.decode(env.visible())
     assert state['jokers'][0]['loyalty_remaining'] == 5
     assert rescue.prove(state, rows, [0, 4]) == ({}, ['loyalty_countdown'])
+    twin = skeleton.skeleton(state, rows[0], rng=np.random.default_rng(0))
+    layer, scratch = SimEnv(EvalSettings(reorder_mask=True)), lasthand._rows()
+    layer.reset_game(twin, scratch)
+    assert layer.step(0, [0, 1, 2, 3], scratch)['hand_score'] == 728
     assert env.step(0, [0, 1, 2, 3], rows)['hand_score'] == 728
 
 

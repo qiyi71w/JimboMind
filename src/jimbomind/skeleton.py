@@ -30,7 +30,7 @@ import numpy as np
 
 from . import visible
 
-FORMAT = "skeleton-v1"
+FORMAT = "skeleton-v2"
 SEED_CHARS = string.ascii_uppercase + string.digits
 # The observation's columns the decoder reads (`sim/src/balatro/obs.rs` of the fork): a card row's times played, the
 # scalar of the draw pile's size, the count of discarded cards.
@@ -44,14 +44,13 @@ MARK = 1 << 20
 PLACEHOLDER_VOUCHER = "v_overstock_norm"
 PLACEHOLDER_PIPS = {"card": "S_A", "rank": 14, "suit": "Spades"}
 SUIT_NOMINAL = {"Diamonds": 0.001, "Clubs": 0.002, "Hearts": 0.003, "Spades": 0.004}
-LOYALTY_EVERY = 5
 # Draws of the hidden parts `fill` makes before giving up, as the invariance check.
 MAX_REDRAWS = 50
 REORDER_JOKERS = 140
 
 
 class DecodeError(ValueError):
-    """The visible state and the observation do not describe one decision."""
+    """The agent's inputs disagree or cannot establish a required counter."""
 
 
 def _layout():
@@ -92,8 +91,12 @@ def _other(c, sort_id, *, held, hands_played, face_down=False):
     ability = {"couponed": c["couponed"], "hands_played_at_create": 0, "queue_negative_removal": False,
                **{k: c[k] for k in fields if k in c}}
     if key == "j_loyalty_card":
-        # The game counts the countdown down from the hands played since the card was made.
-        ability["hands_played_at_create"] = hands_played - (LOYALTY_EVERY - 1) + c["loyalty_remaining"]
+        # Scoring refreshes the display before hands_played advances. A debuff can skip
+        # the refresh entirely. History does not track when a held joker was created.
+        if held and hands_played:
+            raise DecodeError("Loyalty Card creation hand unknown")
+        # No hand has been played since creation for a shop or pack offer.
+        ability["hands_played_at_create"] = hands_played
     return {"key": key, "sort_id": sort_id, **_costs(c), "facing": "back" if face_down else "front",
             "added_to_deck": held, "ability": ability}
 
@@ -166,6 +169,15 @@ class _Decision:
         s = self.state
         slots = [i for i, c in enumerate(s["jokers"]) if c.get("facing") == "back"]
         left = list(self.face_down_jokers)
+        if slots and self.sold and s["hands_played"]:
+            # A random sale assignment cannot establish that Loyalty is gone. All
+            # sellable jokers at its price must have been sold to rule it out.
+            for card in left:
+                if card["key"] == "j_loyalty_card":
+                    price = card["sell_cost"]
+                    matches = sum(not c.get("eternal") and c["sell_cost"] == price for c in left)
+                    if card.get("eternal") or self.sold.count(price) < matches:
+                        raise DecodeError("Loyalty Card may remain after a face-down sale")
         if slots and len(left) > 1:
             left = [left[k] for k in self.rng.permutation(len(left))]
         for dollars in self.sold:
@@ -298,7 +310,7 @@ def decode(state: dict, obs, *, rng: np.random.Generator, face_down_jokers=None,
     `face_down_jokers`: the jokers lying face down as the agent saw them before they turned (visible cards, a
     multiset; `History.face_down_jokers`); `sold`: the dollars each face-down joker sold since brought in
     (`History.sold`); `rng`: the agent's random numbers, which draw what the face-down slots hold where the evidence
-    leaves it open. Raises DecodeError if the inputs disagree."""
+    leaves it open. Raises DecodeError on inconsistent inputs or an unknown Loyalty Card creation hand."""
     d = _Decision(state, obs, face_down_jokers, sold, rng)
     return d.dump(d.unseen_played())
 
