@@ -64,6 +64,30 @@ def _same(a, b):
     return all(np.array_equal(x, y) for x, y in zip(a, b))
 
 
+@pytest.mark.parametrize("hands, remaining, debuff", [
+    (5, 0, False),   # about to pay
+    (6, 5, False),   # just paid
+    (6, 0, True),    # missed the refresh
+    (7, 0, False),   # active again, display still stale
+])
+def test_loyalty_countdown_does_not_establish_the_next_payout(points, hands, remaining, debuff):
+    game, dump = _hand_point(points, ("inject_joker 24 0 0",))
+    dump["hands_played"] = hands
+    joker, = dump["jokers"]
+    joker["ability"]["loyalty_remaining"] = remaining
+    joker["debuff"] = debuff
+    history = skeleton.History()
+    for facing in ("front", "back"):
+        joker["facing"] = facing
+        game.load_state(json.dumps(dump))
+        real, rows = _start(game)
+        state = visible.decode(real.visible())
+        history.saw(state)
+        with pytest.raises(skeleton.DecodeError, match="Loyalty Card"):
+            skeleton.skeleton(state, rows[0], rng=np.random.default_rng(0),
+                              face_down_jokers=history.face_down_jokers(state))
+
+
 def test_face_down_jokers_come_back_as_the_agent_saw_them_before_they_turned(points):
     game, dump = _hand_point(points)
     history = skeleton.History()
@@ -113,6 +137,24 @@ def _one_sold(points, jokers):
     assert state["jokers"] == [visible.FACE_DOWN]
     (left,) = json.loads(real.game().state_json())["jokers"]
     return state, rows, history, left["key"]
+
+
+def test_face_down_sale_must_rule_out_loyalty_before_sampling(points):
+    loyalty = "inject_joker 24 0 0"
+    # Banner and Loyalty both sell for $2. Sampling Banner as the survivor cannot
+    # justify predicting a score: the real survivor here is Loyalty.
+    state, rows, history, truth = _one_sold(points, ("inject_joker 21 0 0", loyalty))
+    assert truth == "j_loyalty_card" and history.sold == [2] and state["hands_played"] > 0
+    for seed in range(8):
+        with pytest.raises(skeleton.DecodeError, match="Loyalty Card"):
+            skeleton.decode(state, rows[0], rng=np.random.default_rng(seed),
+                            face_down_jokers=history.face_down_jokers(state), sold=history.sold)
+
+    # The $1 Joker cannot have been the card sold for $2.
+    state, rows, history, truth = _one_sold(points, (loyalty, "inject_joker 0 0 0"))
+    dump = skeleton.decode(state, rows[0], rng=np.random.default_rng(0),
+                           face_down_jokers=history.face_down_jokers(state), sold=history.sold)
+    assert dump["jokers"][0]["key"] == truth == "j_joker"
 
 
 def test_after_a_face_down_joker_is_sold_the_one_left_is_drawn_among_those_the_sale_allows(points):

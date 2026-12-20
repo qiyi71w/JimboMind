@@ -104,9 +104,8 @@ def test_with_the_reorder_mask_each_record_carries_its_checks_and_the_twin_follo
         assert recheck(r) == c
 
 
-def test_where_the_mask_leaves_one_action_the_twin_takes_the_step_the_game_takes_by_itself(monkeypatch):
-    # A network's game: after its last purchase in a shop (action 9) only the shop's exit and the reorder are left,
-    # so with the reorder masked the game leaves the shop and starts the next round on its own.
+@pytest.fixture
+def masked_game():
     actions = [[2], [147, 2, 3, 1, 4, 6], [28], [32], [6], [2], [1, 7, 5, 6], [1, 7, 6], [150, 7, 0, 1, 2, 3],
                [146, 3, 2, 5, 6, 4], [9], [6], [1, 7, 5, 6, 4, 3], [148, 2, 3, 1, 4, 0], [1, 6, 7, 5, 4, 3],
                [147, 2, 1, 5, 7, 6], [147, 1, 0, 7, 6, 5], [8], [42], [28], [33], [6], [140, 1, 0, 2], [3], [2],
@@ -116,6 +115,59 @@ def test_where_the_mask_leaves_one_action_the_twin_takes_the_step_the_game_takes
     rec = {"opening": {"id": "b_black/GTATZSZK", "deck": "b_black", "seed": "GTATZSZK"}, "actions": actions,
            "eval_settings": EvalSettings(reorder_mask=True).eval_settings(),
            "action_layer": EvalSettings(reorder_mask=True).action_layer()}
+    return dict(rec, ending="lost", won=False, softlock=False, final_ante=2, n_actions=len(actions))
+
+
+def test_stage_trace_includes_automatic_bosses_but_not_skips_as_challenges(masked_game, tmp_path):
+    import gzip
+    from jimbomind import stages
+
+    game = stages.trace(masked_game, tmp_path / "game.gz")
+    with gzip.open(tmp_path / "game.gz") as f:
+        points = [json.loads(line) for line in f]
+    assert points[0]["state"]["blind_on_deck"] == "Small"
+    assert 3 in points[0]["legal"] and points[0]["action"] == [2]
+    assert points[1]["state"]["chips"] == 0 and "147" in points[1]["picks"]
+    assert points[23]["action"] == [3] and "GTATZSZK" not in str(points)
+    assert [v["outcome"] for v in game["visits"]] == ["later_loss"] * 3 + ["skipped", "later_loss", "failed"]
+    report = stages.summarize([game])
+    small, big, boss = [r for r in report["stages"] if r["ante"] == 2]
+    assert small["reached"] == small["skipped"] == 1 and small["challenged"] == 0
+    assert small["failure_rate"] is None and big["failure_rate"] == 0
+    assert boss["failure_rate"] == boss["loss_share"] == 1
+    assert report["bosses"][-1]["boss"] == "bl_fish"
+    assert game["visits"][-1]["previous_start"] == 0
+    assert game["visits"][-1]["ante_start"] == 17
+    with pytest.raises(ValueError, match="mismatch"):
+        stages.trace(dict(masked_game, final_ante=3), tmp_path / "bad.gz")
+
+
+def test_a_voucher_can_lower_the_ante_to_zero_before_a_loss():
+    from jimbomind import stages
+
+    visit = dict(ante=0, blind="Boss", boss="bl_head", outcome="failed", plays=3, discards=2,
+                 window_entry={"cash": 4}, entry={"cash": 0})
+    report = stages.summarize([dict(deck="b_red", won=False, n_actions=16, visits=[visit])])
+    failed, = [r for r in report["stages"] if r["failed"]]
+    assert failed["ante"] == 0 and failed["loss_share"] == 1
+    assert report["bosses"][0]["failed"] == 1
+
+
+def test_stages_refuses_another_version_or_trajectory(tmp_path):
+    from jimbomind import stages, versions
+
+    version = dict(VERSION, wheel_sha256=versions.ADMITTED_WHEEL_SHA256)
+    (tmp_path / "run.json").write_text(json.dumps({"run_version": version}))
+    (tmp_path / "records.jsonl").write_text("{}\n")
+    with pytest.raises(ValueError, match="simulator version"):
+        stages.diagnose(tmp_path, VERSION, "0" * 64, tmp_path / "out")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        stages.diagnose(tmp_path, version, "0" * 64, tmp_path / "out")
+
+
+def test_where_the_mask_leaves_one_action_the_twin_takes_the_step_the_game_takes_by_itself(monkeypatch, masked_game):
+    # After action 9 only the shop's exit and the reorder are left; the masked wrapper starts the round itself.
+    rec, actions = masked_game, masked_game["actions"]
     monkeypatch.setattr(maskcheck, "CHECK_EVERY", 1)   # check every masked decision, the steps taken alone too
     c = recheck(rec)
     assert c["broken"] is None and c["auto_steps"] >= 1

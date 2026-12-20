@@ -17,9 +17,12 @@ mechanics; runs, directories and the Drive target are this project's own.
 """
 import fcntl
 import json
+from decimal import Decimal
+import math
 import random
 import re
 import secrets
+import shutil
 import shlex
 import threading
 import time
@@ -222,6 +225,19 @@ class Config:
         return self.home / "packages"
 
 
+def _quote(cu):
+    if type(cu) not in (float, int) or not 0 < cu < math.inf:
+        raise ControlError('expected a positive, finite CU limit (cap_cu)')
+    return cu
+
+
+def _available(usage):
+    if (usage is None or usage.assignments != 0 or usage.rate != 0 or usage.balance is None
+            or not 0 < usage.balance < math.inf):
+        return 0
+    return usage.balance
+
+
 def check_task(task: dict, packages: dict) -> dict:
     """Validates a task description against the archive's packages; returns it."""
     def bad(msg):
@@ -274,6 +290,8 @@ def check_task(task: dict, packages: dict) -> dict:
         for k in ("per_deck", "batch", "workers"):
             if k in e and e[k] is not None and not (isinstance(e[k], int) and e[k] > 0):
                 bad(f"eval {k} must be a positive integer")
+    if task.get('cap_cu') is not None:
+        _quote(task['cap_cu'])
     it = task.get("interrupt")
     if it is not None and not (isinstance(it, dict) and (isinstance(it.get("after_update"), int)
                                                        or isinstance(it.get("after_records"), int))):
@@ -301,6 +319,11 @@ class Controller:
         self.colab = colab or Colab(cfg.colab)
         # Each account a grab requests on (the own one, then those of `race`): its colab CLI and the wrapper's path.
         others = [Config.load(p) for p in cfg.race]
+        configs = [cfg, *others]
+        wrappers = {Path(shutil.which(o.colab) or o.colab).resolve() for o in configs}
+        if (any(o.home != cfg.home for o in others) or len({o.account for o in configs}) != len(configs)
+                or len({o.control.resolve() for o in configs}) != len(configs) or len(wrappers) != len(configs)):
+            raise ControlError('race requires distinct controllers, accounts and wrappers sharing one home')
         self.colabs = {cfg.account: self.colab,
                        **{o.account: (race_colabs or {}).get(o.account) or Colab(o.colab) for o in others}}
         self.wrappers = {cfg.account: cfg.colab, **{o.account: o.colab for o in others}}
@@ -343,6 +366,8 @@ class Controller:
 
     def submit(self, task: dict) -> Path:
         check_task(task, self.packages())
+        if len(self.colabs) > 1:
+            _quote(task.get('cap_cu'))
         names = {t["name"] for _, t in self.queue()} | {p.stem for p in (self.dir / "done").glob("*.json")}
         if task["name"] in names:
             raise ControlError(f"a task named {task['name']} is queued or done already")
@@ -440,6 +465,8 @@ class Controller:
                 return self.idle()
             path, task = q[0]
             check_task(task, self.packages())
+            if len(self.colabs) > 1:
+                _quote(task.get('cap_cu'))
             outcome = self.do_task(task)
             if outcome == "done":
                 path.rename(self.dir / "done" / f"{task['name']}.json")
@@ -501,6 +528,10 @@ class Controller:
                         self.halt(f"no {task.get('gpu') or 'CPU'} runtime within {self.cfg.grab_hours:g} hours"
                                   if not (self.dir / "stop-requested").exists() else "stop requested")
                         return "halt"
+                    if (self.dir / 'stop-requested').exists():
+                        self.release('stop requested while grabbing')
+                        self.halt('stop requested')
+                        return 'halt'
                 outcome, detail = self.on_session(task)
                 self.event(task, f"session {outcome}", detail=detail)
                 if outcome == "done":
@@ -544,6 +575,39 @@ class Controller:
                 return True
         return False
 
+    def plan(self, first_cu, second_cu=None):
+        """Plan one race or two independent tasks. No reservation or assignment request."""
+
+        first = Decimal(str(_quote(first_cu)))
+        second = None if second_cu is None else Decimal(str(_quote(second_cu)))
+        free = {}
+        pending = self.state.get('grab', {}).get('requests', {})
+        for account, colab in self.colabs.items():
+            if self.account_busy(account) or any(r['account'] == account for r in pending.values()):
+                continue
+            try:
+                balance = _available(colab.usage())
+            except (ControlError, OSError):
+                continue
+            if balance:
+                free[account] = Decimal(str(balance))
+
+        def result(mode, accounts):
+            return dict(configured=len(self.colabs), available=len(free), lanes=self.cfg.lanes,
+                        mode=mode, accounts=accounts)
+
+        eligible = [a for a in free if free[a] >= first]
+        if second is None:
+            return result('race' if eligible else 'blocked', eligible)
+        for a in eligible:
+            for b in free:
+                if b != a and free[b] >= second:
+                    return result('parallel', [a, b])
+        for a in eligible:
+            if free[a] >= first + second:
+                return result('serial', [a])
+        return result('blocked', [])
+
     def _reserve_request(self, account, name, task):
         """Called under the lane lock. Publish the reservation before sampling the account or calling Colab.
         The same ledger lock serializes grant registration, so there is no gap when a request becomes a session."""
@@ -574,6 +638,8 @@ class Controller:
         account's usage sampled just before its request."""
         if self.state.get("grab"):
             raise ControlError("resume and reconcile outstanding requests before grabbing")
+        if task.get('cap_cu') is not None or len(self.colabs) > 1:
+            _quote(task.get('cap_cu'))
         started = self.clock()
         while not self._race(task, started):
             # Reconciliation may rule out a grant after a transient error. Keep the original deadline.
@@ -591,6 +657,12 @@ class Controller:
         period = self.cfg.grab_period_seconds
         pending = {}
         attempted = set()
+        excluded = set()
+        required = task.get('cap_cu')
+        if required is not None:
+            spent = L.spend(self.ledger.read(), self.clock(), self.cfg.rate_guess, task=task['name'])
+            # Ledger shares use binary floats. Remove summation noise before comparing decimal CU.
+            required = Decimal(str(required)) - Decimal(str(round(spent, 12)))
         self.state["grab"] = {"requests": pending,
                               "task": {k: task.get(k) for k in ("name", "run", "gpu", "cap_pool")}}
 
@@ -604,7 +676,7 @@ class Controller:
                 began = time.monotonic()
                 name = f"{base}-{tag}{n}-{attempt + 1}"
                 with lock:
-                    if finished.is_set():
+                    if finished.is_set() or account in excluded:
                         return
                     try:
                         reserved = self._reserve_request(account, name, task)
@@ -615,8 +687,24 @@ class Controller:
                 if reserved:
                     attempt += 1
                     try:
-                        before = colab.usage()
+                        try:
+                            before = colab.usage()
+                        except (ControlError, OSError):
+                            if required is None:
+                                raise
+                            before = None
                         with lock:
+                            if finished.is_set() or account in excluded or (self.dir / 'stop-requested').exists():
+                                del pending[name]
+                                self.save()
+                                return
+                            if required is not None and Decimal(str(_available(before))) < required:
+                                del pending[name]
+                                self.save()
+                                excluded.add(account)
+                                if len(excluded) == len(accounts):
+                                    finished.set()
+                                return
                             attempted.add(account)
                             pending[name].update(requested_at=self.clock(), before={
                                 k: getattr(before, k, None) for k in ("balance", "rate", "assignments")})
@@ -709,6 +797,8 @@ class Controller:
         self._release_extras()
         if errors:
             raise errors[0]
+        if not keep and len(excluded) == len(accounts):
+            raise ControlError('no idle account with sufficient verified CU')
         if not keep:
             return False
         log(f"holding {name}" + (f" on {account}" if len(accounts) > 1 else "")

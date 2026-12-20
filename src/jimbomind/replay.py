@@ -10,7 +10,7 @@ from .judge import Judge
 from .simenv import EvalSettings, SimEnv
 
 
-def replay(rec, env_factory=SimEnv) -> dict:
+def replay(rec, env_factory=SimEnv, *, observe=None) -> dict:
     """{"won", "final_ante", "ending", "softlock", "n_actions"} of the record's actions replayed from its opening."""
     if rec["ending"] not in records.NATURAL:
         raise ValueError(f"{rec['opening']['id']} ended in {rec['ending']}, which is not replayable")
@@ -22,7 +22,12 @@ def replay(rec, env_factory=SimEnv) -> dict:
     judge = Judge(env.reset(rec["opening"]["deck"], rec["opening"]["seed"], rows))
     out = {"won": False, "final_ante": judge.ante, "ending": None, "softlock": False, "n_actions": 0}
     for i, (a, *picks) in enumerate(rec["actions"], 1):
+        if observe is not None:
+            # The step overwrites the action layer's rows in place. Snapshot only the public inputs we need.
+            state, legal, specs = env.visible(), rows[2].nonzero()[0].tolist(), rows[3].copy()
         info = env.step(a, picks, rows)
+        if observe is not None:
+            observe(state, legal, specs, [a, *picks], int(info["blinds"]))
         out["n_actions"], out["final_ante"] = i, int(info["ante"])
         if info["illegal"]:
             out["ending"] = "illegal"

@@ -506,7 +506,7 @@ def test_two_queues_can_hold_different_accounts(tmp_path):
     own, other = FakeColab(tmp_path / "own"), FakeColab(tmp_path / "other")
     ctl, sibling = racing_controllers(tmp_path, own, other)
     assert sibling.grab(train_task("u", "u"))
-    assert ctl.grab(train_task())
+    assert ctl.grab(train_task(cap_cu=40))
     assert len(own.live) == len(other.live) == 1
     assert len(other.assigned) == 1
     ctl.release("done")
@@ -526,7 +526,7 @@ def test_two_queues_reserve_before_requesting_the_same_account(tmp_path):
     other = Shared(tmp_path / "shared")
     ctl, sibling = racing_controllers(tmp_path, FakeColab(tmp_path / "own", grant=False), other)
     with concurrent.futures.ThreadPoolExecutor() as pool:
-        first = pool.submit(ctl.grab, train_task())
+        first = pool.submit(ctl.grab, train_task(cap_cu=40))
         try:
             assert requesting.wait(5)
             assert not sibling.grab(train_task("u", "u"))
@@ -566,10 +566,10 @@ def test_every_grant_is_charged_even_when_the_race_fails(tmp_path, failure):
     own, other = Racing(tmp_path / "own"), Racing(tmp_path / "other")
     ctl, sibling = racing_controllers(tmp_path, own, other)
     if failure:
-        ctl.submit(train_task())
+        ctl.submit(train_task(cap_cu=40))
         assert ctl.run() == 1 and ctl.state["halted"]
     else:
-        assert ctl.grab(train_task())
+        assert ctl.grab(train_task(cap_cu=40))
         assert len(own.live) + len(other.live) == 1
         ctl.release("done")
     rows = ctl.ledger.read()["sessions"]
@@ -606,9 +606,9 @@ def test_a_grab_racing_another_account_runs_the_task_there_unless_that_account_h
     busy.parent.mkdir(parents=True)
     for held in ({"session": "x", "account": "c"}, {"session": "x"}):   # the latter from a state without accounts
         busy.write_text(json.dumps({"session": held}))
-        assert not ctl.grab(train_task()) and other.assigned == []   # C9: account c already runs a task
+        assert not ctl.grab(train_task(cap_cu=40)) and other.assigned == []   # C9: account c already runs a task
     busy.write_text(json.dumps({"session": None}))
-    ctl.submit(train_task())
+    ctl.submit(train_task(cap_cu=40))
     assert ctl.run() == 0
     [s] = ctl.ledger.read()["sessions"]
     assert s["account"] == "c" and other.assigned == [s["session"]] and own.assigned == [] and not other.live
@@ -1092,7 +1092,7 @@ def test_pending_account_blocks_a_second_queue_until_restart_settles_it(tmp_path
     other = LostReply(tmp_path / "shared")
     ctl, sibling = racing_controllers(tmp_path, FakeColab(tmp_path / "own", grant=False), other)
     restarted = Ctl(ctl.cfg, colab=ctl.colab, race_colabs={"c": other}, drive=ctl.drive, sleep=ctl.sleep)
-    ctl.submit(train_task())
+    ctl.submit(train_task(cap_cu=40))
     assert ctl.run() == 1 and len(other.live) == 1
     other.blind = False
     restarted.resume()
@@ -1115,7 +1115,7 @@ def test_pending_account_blocks_a_second_queue_until_restart_settles_it(tmp_path
 def test_waiting_queue_checks_the_pool_again_at_handover(tmp_path):
     other = FakeColab(tmp_path / "shared")
     ctl, sibling = racing_controllers(tmp_path, FakeColab(tmp_path / "own", grant=False), other)
-    assert ctl.grab(train_task())
+    assert ctl.grab(train_task(cap_cu=40))
     (ctl.cfg.home / "ledger/caps.json").write_text(json.dumps({"pools": {"segment-1": 50}}))
     waiting = threading.Event()
 
@@ -1310,3 +1310,108 @@ def test_the_project_total_says_when_another_run_was_charged_an_estimate():
     line = L.lineage(data, "r", 7200.0, {})
     assert (line["cu"], line["estimated"]) == (1.0, False)
     assert (line["project_cu"], line["project_estimated"]) == (2.0, True)
+
+
+def test_parallel_placement_accounts_for_each_limit_and_does_not_grab(tmp_path):
+    a = FakeColab(tmp_path / 'a', balance=40)
+    b = FakeColab(tmp_path / 'b', balance=24.29)
+    ctl, sibling = racing_controllers(tmp_path, a, b)
+    plan = ctl.plan(24.29, 40)
+    assert plan['mode'] == 'parallel' and plan['accounts'] == ['c', 'main']
+    assert ctl.plan(40)['accounts'] == ['main']
+    assert sibling.plan(24.29, 40)['mode'] == 'blocked'
+    a.balance = 64.29
+    b.balance = 24.28
+    assert ctl.plan(24.29, 40)['mode'] == 'serial'
+    a.balance = 64.28
+    assert ctl.plan(24.29, 40)['mode'] == 'blocked'
+    assert not a.assigned and not b.assigned
+
+
+def test_single_account_can_run_both_but_not_in_parallel(tmp_path):
+    ctl, account, _ = make(tmp_path)
+    assert ctl.plan(40, 40)['mode'] == 'serial'
+    assert ctl.plan(40)['accounts'] == ['main']
+    account.others = 1
+    assert ctl.plan(40)['mode'] == 'blocked'
+    with pytest.raises(C.ControlError, match='idle account'):
+        ctl.grab(train_task(cap_cu=40))
+    assert not account.assigned and not ctl.state.get('grab')
+
+
+def test_race_checks_balance_again_and_never_spends_on_a_blind_account(tmp_path):
+    a = FakeColab(tmp_path / 'a')
+    b = FakeColab(tmp_path / 'b')
+    ctl, _ = racing_controllers(tmp_path, a, b)
+    assert ctl.plan(40)['accounts'] == ['main', 'c']
+    with pytest.raises(C.ControlError, match='cap_cu'):
+        ctl.grab(train_task())
+    a.balance = 39.99
+    b.usage = lambda: None
+    with pytest.raises(C.ControlError, match='idle account'):
+        ctl.grab(train_task(cap_cu=40))
+    assert not a.assigned and not b.assigned and 'grab' not in ctl.state
+    a.balance = 40
+    assert ctl.grab(train_task(cap_cu=40))
+    assert ctl.state['session']['account'] == 'main' and not b.assigned
+    ctl.release('done')
+
+
+def test_plan_cli_uses_eight_lanes_per_eligible_account(tmp_path, capsys, monkeypatch):
+    from jimbomind.colab import __main__ as cli
+
+    cfg = dict(name='one', account='a', colab='a-cli', home='home', identity='key', drive='fake:')
+    (tmp_path / 'two.json').write_text(json.dumps(dict(cfg, name='two', account='b', colab='b-cli')))
+    path = tmp_path / 'main.json'
+    path.write_text(json.dumps(dict(cfg, race=['two.json'])))
+    monkeypatch.setattr(Colab, 'usage', lambda self: Usage(40, 0, 0, time.time()))
+    with pytest.raises(SystemExit) as exit_code:
+        cli.main(['plan', '40', '--config', str(path)])
+    assert exit_code.value.code == 0
+    assert json.loads(capsys.readouterr().out) == dict(configured=2, available=2, lanes=8, mode='race',
+                                                       accounts=['a', 'b'])
+    with pytest.raises(SystemExit) as exit_code:
+        cli.main(['plan', '41', '40', '--config', str(path)])
+    assert exit_code.value.code == 1 and json.loads(capsys.readouterr().out)['mode'] == 'blocked'
+
+
+@pytest.mark.parametrize('spent, balance', [(25, 15), (29.99, 10.01)])
+def test_race_requires_limit_on_submission_and_counts_charges_on_retry(tmp_path, spent, balance):
+    a = FakeColab(tmp_path / 'a', balance=balance - .01)
+    b = FakeColab(tmp_path / 'b', balance=0)
+    ctl, _ = racing_controllers(tmp_path, a, b)
+    with pytest.raises(C.ControlError, match='cap_cu'):
+        ctl.submit(train_task())
+    with ctl.ledger.locked() as data:
+        data['sessions'].append(dict(session='old', assigned_at=1, ended_at=10, charge=spent,
+                                     tasks=[dict(task='t', run='r', start=1)]))
+    with pytest.raises(C.ControlError, match='idle account'):
+        ctl.grab(train_task(cap_cu=40))
+    assert not a.assigned and not b.assigned
+    a.balance = balance
+    assert ctl.grab(train_task(cap_cu=40))
+    assert not b.assigned and ctl.state['session']['account'] == 'main'
+    ctl.release('done')
+
+
+def test_excluded_account_cannot_send_an_older_in_flight_sample(tmp_path):
+    reading, excluded = threading.Event(), threading.Event()
+
+    class Late(FakeColab):
+        def usage(self):
+            if reading.is_set():
+                return None
+            reading.set()
+            assert excluded.wait(5)
+            return super().usage()
+
+    class Observe(Ctl):
+        def save(self):
+            super().save()
+            if reading.is_set() and len(self.state.get('grab', {}).get('requests', {})) == 1:
+                excluded.set()
+
+    ctl, account, _ = make(tmp_path, colab=Late(tmp_path / 'a'), cls=Observe, lanes=2, grab_period_seconds=.1)
+    with pytest.raises(C.ControlError, match='idle account'):
+        ctl.grab(train_task(cap_cu=40))
+    assert not account.assigned and not ctl.state.get('grab')

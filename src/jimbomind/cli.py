@@ -159,6 +159,14 @@ def cmd_replay(a):
     return 1 if bad else 0
 
 
+def cmd_stages(a):
+    from . import stages, versions
+
+    version = versions.simulator_version(a.sim_wheel)
+    rep = stages.diagnose(a.run, version, a.records_sha256, a.out, workers=a.workers, per_deck=a.per_deck)
+    print(json.dumps({k: rep[k] for k in ("complete", "games", "wins", "losses", "decisions", "timing")}, indent=1))
+
+
 def cmd_mask_check(a):
     from . import report, versions
     from .harness import RUN_FILE
@@ -451,6 +459,15 @@ def main(argv=None):
     rp.add_argument("--ids", nargs="*", help="opening ids (default: every naturally ended game)")
     rp.add_argument("--verbose", action="store_true")
     rp.set_defaults(fn=cmd_replay)
+
+    st = sub.add_parser("stages", help="trace and group a frozen development panel by blind")
+    st.add_argument("run")
+    st.add_argument("--sim-wheel", required=True)
+    st.add_argument("--records-sha256", required=True, help="previously frozen digest of records.jsonl")
+    st.add_argument("--out", required=True, help="private trace and report directory")
+    st.add_argument("--workers", type=_positive, default=1)
+    st.add_argument("--per-deck", type=_positive, help="time a prefix of each deck; the input must still be complete")
+    st.set_defaults(fn=cmd_stages)
 
     mk = sub.add_parser("mask-check", help="redo the reorder mask's spot checks of a run from its records")
     mk.add_argument("run")
