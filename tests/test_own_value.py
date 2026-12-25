@@ -1,4 +1,4 @@
-"""The survival critic's bookkeeping on runs whose chances are known."""
+"""The bookkeeping of what states are worth, on runs whose chances are known."""
 
 import pytest
 
@@ -33,9 +33,8 @@ def runs(chances, decisions, generator, seats, skip=0.15, back=0.1, tries=1):
 def taught(d, last, q_last, q=None, word=0.0, trace=1.0):
     q = torch.full((*d["share"].shape, BLINDS), 0.5) if q is None else q
     passes, goes = value.trust(d["share"], d["plays"], q.gather(-1, d["place"][..., None])[..., 0], word)
-    r = value.reach(q_last, last)
-    traces = torch.full(d["share"].shape, trace)
-    past, on, _ = value.survival(d["place"], d["share"], d["over"], passes, goes, (r, r), value.reach(q, d["place"]), traces)
+    said = torch.cat([value.reach(q, d["place"]), value.reach(q_last, last)[None]])
+    past, on = value.survival(d["place"], d["share"], d["over"], passes, goes, said, trace)
     got, passed = value.labels(past, on, d["place"])
     # Of the part that got to a blind, the share that got past it; and that part.
     return past, torch.where(got > 0, passed / got.clamp_min(1e-30), 0.0), got
@@ -62,20 +61,6 @@ def test_decided_targets_do_not_depend_on_where_the_rollout_stops(chances, tries
     assert torch.equal(target[:cut][behind], target_[behind]) and torch.equal(weight[:cut][behind], weight_[behind])
 
 
-def test_a_rollout_in_two_parts_teaches_the_same_as_in_one(chances):
-    d, last = runs(chances, 40, torch.Generator().manual_seed(4), 400, tries=4)
-    r = value.reach(torch.rand(400, BLINDS), last)
-    said = value.reach(torch.rand(40, 400, BLINDS), d["place"])
-    parts = [d["place"], d["share"], d["over"], *value.trust(d["share"], d["plays"], torch.rand(40, 400), 0.6)]
-    traces = torch.rand(40, 400)
-    *whole, first = value.survival(*parts, (r, r), said, traces)
-    *late, after = value.survival(*(x[25:] for x in parts), (r, r), said[25:], traces[25:])
-    *early, begun = value.survival(*(x[:25] for x in parts), after, said[:25], traces[:25])
-    for a, b, c in zip(early, late, whole):
-        assert torch.allclose(torch.cat([a, b]), c)
-    assert all(torch.allclose(a, b) for a, b in zip(begun, first))
-
-
 def test_a_run_that_fell_back_has_to_pass_the_blinds_between_again():
     place, last = torch.tensor([[4]]), torch.tensor([1])
     d = {"place": place, "share": torch.tensor([[1.0]]), "plays": torch.tensor([[0]]), "over": torch.tensor([[False]])}
@@ -86,7 +71,7 @@ def test_a_run_that_fell_back_has_to_pass_the_blinds_between_again():
 
 
 def fitted(d, last, q_last, q=None, word=0.0, trace=1.0):
-    """The best critic that knows only the blind it stands at: the weighted mean target per place."""
+    """The best guess of one who knows only the blind the run stands at: the weighted mean target per place."""
     _, target, weight = taught(d, last, q_last, q, word, trace)
     q = torch.ones(BLINDS, BLINDS)
     for at in range(BLINDS):
@@ -103,7 +88,7 @@ def test_the_product_of_passing_chances_is_the_chance_to_win(chances, tries, wor
     for _ in range(25):
         d, last = runs(chances, 8, generator, 40000, tries=tries)
         # Seats restart at blind 0 here, so every place is seen from its beginning.
-        # The critic's word for a blind is about clearing it, not about skipping it: here the true chance.
+        # The word for a blind is about clearing it, not about skipping it: here the true chance.
         told = torch.where(torch.arange(BLINDS) == d["place"][..., None], chances, q[d["place"]]) if word else q[d["place"]]
         q = fitted(d, last, q[last], told, word, trace)
     at = torch.arange(BLINDS)
@@ -141,12 +126,11 @@ def test_advantages_add_up_to_the_prize_and_average_to_nothing(chances, tries):
         q = fitted(d, last, q[last])
     d, last = runs(chances, 40, generator, 20000, back=0.0, tries=tries)
     for prize in (torch.tensor([0.0] * 5 + [1.0]), torch.tensor([0.1] * 5 + [0.5])):
-        full = torch.ones(d["place"].shape)
         places = torch.cat([d["place"], last[None]])
         best = value.furthest(d["place"], d["over"], last, torch.zeros(20000, dtype=torch.long))
         assert torch.equal(best, places)
         had, v = value.paid(best, prize), value.worth(q[places], places, best, prize)
-        a = value.advantages(d["share"], d["share"], d["over"], had[:-1], v[:-1], (had + v)[1:], prize, full)
+        a = value.advantages(d["share"], d["share"], d["over"], had[:-1], v[:-1], (had + v)[1:], prize, 1.0)
         assert a.mean().abs() < 0.01
         # With a full trace, the first decision's advantage is what its run was paid less what it was worth.
         survived, _, _ = taught(d, last, q[last])
@@ -154,6 +138,6 @@ def test_advantages_add_up_to_the_prize_and_average_to_nothing(chances, tries):
         assert torch.allclose(a[0][closed], ((survived[0] * prize).sum(-1) - v[0])[closed], atol=1e-5)
         # Kept from how well the blinds went, the decisions before them see the same on average, with less noise.
         _, goes = value.trust(d["share"], d["plays"], chances[d["place"]], 0.8)
-        b = value.advantages(d["share"], goes, d["over"], had[:-1], v[:-1], (had + v)[1:], prize, full)
+        b = value.advantages(d["share"], goes, d["over"], had[:-1], v[:-1], (had + v)[1:], prize, 1.0)
         assert (a - b).mean().abs() < 0.002
         assert b[0].std() < 0.9 * a[0].std() if tries > 1 else torch.equal(a, b)

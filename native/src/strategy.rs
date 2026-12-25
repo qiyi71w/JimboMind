@@ -891,7 +891,7 @@ fn side(slot: usize) -> std::ops::Range<usize> {
 	at..at + EFFECT
 }
 
-/// A decision as critics are shown it, without the game behind it.
+/// A decision as a network is shown it, without the game behind it.
 pub struct Glimpse {
 	pub view: View,
 	/// The blind the run faces.

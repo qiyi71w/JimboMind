@@ -6,7 +6,7 @@ from torch import nn
 
 
 class Muon(torch.optim.Optimizer):
-    """Every parameter group holds matrices of one shape, or as many of them stacked, which are worked on together."""
+    """Every parameter group holds matrices of one shape, which are worked on together."""
 
     def __init__(self, matrices: list[nn.Parameter], lr: float, decay: float, momentum: float) -> None:
         shapes: dict[torch.Size, list[nn.Parameter]] = {}
@@ -18,7 +18,7 @@ class Muon(torch.optim.Optimizer):
     def step(self) -> None:
         for group in self.param_groups:
             ps, lr = group["params"], group["lr"]
-            grads = torch.cat([p.grad.reshape(-1, *p.shape[-2:]) for p in ps])
+            grads = torch.stack([p.grad for p in ps])
             state = self.state[ps[0]]
             if not state:
                 state["momentum"] = torch.zeros_like(grads)
@@ -36,12 +36,11 @@ class Muon(torch.optim.Optimizer):
                 x = x.mT
             # As long as a step of Adam (Liu et al., 2025).
             torch._foreach_mul_(ps, 1 - lr * group["decay"])
-            steps = [step.view(p.shape) for step, p in zip(x.split([p[..., 0, 0].numel() for p in ps]), ps)]
-            torch._foreach_add_(ps, steps, alpha=-lr * 0.2 * max(rows, columns) ** 0.5)
+            torch._foreach_add_(ps, list(x.unbind()), alpha=-lr * 0.2 * max(rows, columns) ** 0.5)
 
 
 class Optimizer:
-    """For networks whose hidden matrices are those in `blocks`. The noisier the gradients, the longer a `momentum` pays."""
+    """For networks whose hidden matrices are those in `blocks`."""
 
     def __init__(self, net: nn.Module, lr: float, decay: float = 1e-3, momentum: float = 0.95) -> None:
         hidden = {name for name, p in net.named_parameters() if "blocks." in name and name.endswith(".weight") and p.ndim > 1}

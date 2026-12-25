@@ -1,6 +1,6 @@
-"""The survival critic. Milestone j is "the run gets past blind j at some time from now on". Getting past a later blind
-takes getting past the earlier ones, so the chance to win is the product of the chances q_j to pass each blind once it
-is reached, whatever antes a run repeats.
+"""What states are worth, by the chances to survive. Milestone j is "the run gets past blind j at some time from now on".
+Getting past a later blind takes getting past the earlier ones, so the chance to win is the product of the chances q_j to
+pass each blind once it is reached, whatever antes a run repeats.
 
 A blind may be played several times over, the run going on from one of the plays that cleared it. The share of those
 that did is an unbiased estimate of the chance to clear it, and the product of the shares from a decision on one of the
@@ -21,7 +21,7 @@ def reach(q: Tensor, place: Tensor) -> Tensor:
 
 def trust(share: Tensor, plays: Tensor, chance: Tensor, word: float) -> tuple[Tensor, Tensor]:
     """How well a blind went is mostly luck, which the decisions before it need not learn from: `word` of it is replaced by
-    the `chance` the critic gave the blind when it was about to be played. Returns the share that passes each step and the
+    the `chance` the network gave the blind when it was about to be played. Returns the share that passes each step and the
     weight of the run that goes on after it, which makes up for the runs lost in all their plays."""
     fair = chance / (1 - (1 - chance) ** plays.clamp_min(1)).clamp_min(1e-6)
     passes = torch.where(plays > 0, word * chance + (1 - word) * share, share)
@@ -29,15 +29,13 @@ def trust(share: Tensor, plays: Tensor, chance: Tensor, word: float) -> tuple[Te
 
 
 def survival(
-    place: Tensor, share: Tensor, over: Tensor, passes: Tensor, goes: Tensor, after: tuple[Tensor, Tensor], said: Tensor,
-    trace: Tensor, luck: Tensor | None = None,
-) -> tuple[Tensor, Tensor, tuple[Tensor, Tensor]]:
-    """For every decision and blind j, the part of its run that gets past j, and the part that goes on from there. `after`
-    is the same for the state the rollout stops in, from what followed or from the critic. What comes after a state counts
-    by its `trace` as it went and else as the critic said of the state, its chances to get past every blind being `said`.
-    `luck` is how far those chances were better where a decision led than they are there on average; it is left out.
-    Also returns what the decision before the first one goes by."""
-    past, on = after
+    place: Tensor, share: Tensor, over: Tensor, passes: Tensor, goes: Tensor, said: Tensor, trace: float, luck: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    """For every decision and blind j, the part of its run that gets past j, and the part that goes on from there. `said` are
+    the chances to get past every blind the network gave each state and, one row more, the one the rollout stops in. What
+    comes after a state counts by `trace` as it went and else as said of the state. `luck` is how far the chances were better
+    where a decision led than they are there on average; it is left out."""
+    past = on = said[-1]
     j = torch.arange(past.shape[-1], device=place.device)
     out = past.new_empty(2, *place.shape, len(j))
     for t in reversed(range(len(place))):
@@ -51,9 +49,8 @@ def survival(
         # The decision a blind is played with learns how that went.
         out[0, t], out[1, t] = torch.where(here, share[t][:, None] * past, later), on
         past = torch.where(here, passes[t][:, None] * past, later)
-        kept = trace[t][:, None]
-        past, on = (kept * x + (1 - kept) * said[t] for x in (past, on))
-    return out[0], out[1], (past, on)
+        past, on = (trace * x + (1 - trace) * said[t] for x in (past, on))
+    return out[0], out[1]
 
 
 def labels(past: Tensor, on: Tensor, place: Tensor) -> tuple[Tensor, Tensor]:
@@ -88,7 +85,7 @@ def paid(best: Tensor, prize: Tensor) -> Tensor:
 
 
 def advantages(
-    share: Tensor, goes: Tensor, over: Tensor, had: Tensor, v: Tensor, then: Tensor, prize: Tensor, keep: Tensor,
+    share: Tensor, goes: Tensor, over: Tensor, had: Tensor, v: Tensor, then: Tensor, prize: Tensor, keep: float,
 ) -> Tensor:
     """Generalised advantages for the prizes, undiscounted: the decisions before a step see `keep` of what it brings, the
     run that goes on after it counting by `goes` (see [`trust`]) there. At every decision a run `had` been paid so much and
@@ -100,7 +97,7 @@ def advantages(
         # What the plays that cleared the blind lead to; a run that ends with one of them has won.
         there = torch.where(over[t], prize.sum(), then[t] + trace) - had[t]
         out[t] = share[t] * there - v[t]
-        trace = keep[t] * (goes[t] * there - v[t])
+        trace = keep * (goes[t] * there - v[t])
     return out
 
 

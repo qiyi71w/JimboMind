@@ -169,48 +169,36 @@ def test_other_deals_change_what_chance_brought_and_nothing_else(weights):
     assert compared > 500 and alike < 0.2 * compared
 
 
-def test_critics_judge_what_they_learn_from(weights):
+def test_chances_are_told_from_the_table_alone(weights):
     torch = pytest.importorskip("torch")
-    from jimbomind.own.net import Batch, Critics, Shape
+    from jimbomind.own.net import Batch, Net, Shape
 
     torch.manual_seed(0)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    critics = Critics(Shape(16, 1, 2), 3).to(device)
-    for p in critics.parameters():
-        torch.nn.init.normal_(p, std=0.2)
+    net = Net(Shape(32, 1, 2)).to(device)
+    for p in net.parameters():
+        torch.nn.init.normal_(p, std=0.1)
     table = J.Table(2400, weights, 5000, DECKS, skips=False, pause=True)
     for _ in range(6):
         view = table.observe()
         table.step((view["offered"] * np.arange(1, J.ACTIONS + 1) % 7).argmax(1))
     batch = Batch.of(table.observe(), device)
+    assert (batch.items[:, J.WEAKEST] > 0).any() and (batch.items[:, J.TOLD :] != 0).any()
     with torch.no_grad():
-        logits, which = critics.each(batch)
-        alone = torch.stack([critics._run(batch.take(i[None]), 1)[:, 0] for i in which[:, 5]], 1)
-        # Each network says of a decision of its own what it says of it among all, however long the others are.
-        for k in range(3):
-            assert torch.allclose(logits[k, 5], alone[k, k], atol=1e-4)
-        assert torch.allclose(critics(batch)[which[1, 5]], alone[:, 1].sigmoid().mean(0), atol=1e-4)
-    assert sorted(which.flatten().tolist()) == list(range(2400))
-    # What acting would change is nothing critics see, nor does it reach them through the mark on one joker.
-    batch.items[:, J.TOLD :] += 1.0
-    batch.items[:, J.WEAKEST] += 1.0
-    with torch.no_grad():
-        assert torch.allclose(critics(batch)[which[1, 5]], alone[:, 1].sigmoid().mean(0), atol=1e-4)
-
-
-def test_choices_made_more_boldly_count_as_often_as_the_policy_makes_them():
-    torch = pytest.importorskip("torch")
-    from jimbomind.own.train import pick
-
-    torch.manual_seed(0)
-    logits = torch.tensor([4.0, 0.0, -4.0, -torch.inf])
-    a, logp, own = pick(logits.expand(400_000, -1), 0.3)
-    p = logits.softmax(-1)
-    taken, counted = torch.bincount(a, minlength=4) / len(a), torch.bincount(a, own, minlength=4) / len(a)
-    assert torch.allclose(logp, p.log()[a])
-    assert taken[2] > 20 * p[2] and taken[3] == 0
-    assert counted[1:3].tolist() == pytest.approx(p[1:3].tolist(), rel=0.05)
-    assert (own[a == 0] == 1).all()
+        logits, chances = net(batch)
+        assert torch.isfinite(logits).equal(batch.offered)
+        # A decision looks the same among others, however long those are, as alone.
+        for i in (3, 1000, 2399):
+            one, told = net(batch.take(torch.tensor([i])))
+            assert torch.allclose(one[batch.offered[i : i + 1]], logits[i][batch.offered[i]], atol=1e-4)
+            assert torch.allclose(told[0], chances[i], atol=1e-4)
+        # What acting would change moves the actions' scores; the chances are the same without it.
+        batch.items[:, J.TOLD :] += 1.0
+        batch.items[:, J.WEAKEST] += 1.0
+        moved, told = net(batch)
+        assert not torch.allclose(moved[batch.offered], logits[batch.offered], atol=1e-2) and torch.equal(told, chances)
+        batch.items = batch.items[:, : J.TOLD]
+        assert torch.allclose(net.foretell(batch), chances, atol=1e-4)
 
 
 def test_arena_takes_arrays_of_the_right_shape_only():
