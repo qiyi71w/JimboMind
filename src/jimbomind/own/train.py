@@ -5,6 +5,7 @@ The same network learns the chances to get past every blind, and so what states 
 what was luck: how a blind went, and which shop or pack came up. Every boss passed pays, later ones more."""
 
 import argparse
+import atexit
 import copy
 import json
 import math
@@ -205,6 +206,7 @@ def player(
     """The player's process: plays a round with every order it gets, which holds the weights to play with, and hands it over
     with the in-round estimates it kept and the number of games begun on either side."""
     os.nice(10)  # its threads take every core; the learner's single one should not have to queue
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)  # the learner is asked to stop, and still needs the round at hand
     device = torch.device("cuda")
     torch.manual_seed(plan.seed + 1000 + first % 997)
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -452,6 +454,7 @@ def main() -> None:
         args=(orders, rounds, plan, shape, estimate, first, plan.record if learner else 0.0, done["halvings"], plan.skip_after <= 0),
     )
     worker.start()
+    atexit.register(worker.kill)
 
     def play_on(u: int) -> None:
         renew = learner and u % plan.odds_every == 0
