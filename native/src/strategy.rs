@@ -7,10 +7,9 @@ use std::sync::Arc;
 
 use sim::card::{AnyCard, Card, CardLike, Forced, Kind, Sticker, SuitTest};
 use sim::data::{
-	BlindKind, Booster, Edition, Enhancement, HandType, Joker, PackKind, Rank, Spectral, Suit, TagKind, Tarot,
-	VoucherSet,
+	BlindKind, Booster, Edition, Enhancement, HandType, Joker, PackKind, Rank, Spectral, Suit, TagKind, Tarot, Voucher,
 };
-use sim::game::{Blind, BlindSlot, HandLevels, Limits, Phase, Round, State};
+use sim::game::{Blind, BlindSlot, HandLevels, Phase, Round, Scratch, State};
 use sim::rng::{PseudoRandom, splitmix64};
 use sim::{Action, ActionError, CardMask, Game, PlayingCard};
 
@@ -174,68 +173,80 @@ pub struct Desk {
 struct Build {
 	cards: Arc<Vec<PlayingCard>>,
 	jokers: Vec<Card>,
-	held: Vec<Kind>,
+	/// The consumables, if a voucher has the planets among them count.
+	held: Option<Vec<Kind>>,
 	hands: HandLevels,
 	round: Round,
-	limits: Limits,
-	vouchers: VoucherSet,
-	/// Money if a joker counts it, tarots used, probabilities, hands played, skips, the deck's first size.
-	numbers: [f64; 6],
+	/// Money if a joker counts it, tarots used, probabilities, hands played, skips, the deck's first size, joker slots.
+	numbers: [f64; 7],
 	blinds: [Ahead; AHEAD],
 }
 
 impl Build {
-	fn numbers(g: &Game) -> [f64; 6] {
+	fn numbers(g: &Game) -> [f64; 7] {
 		let counts = |c: &Card| [Joker::Bull, Joker::Bootstraps, Joker::Vagabond].iter().any(|&j| c.is_active_joker(j));
 		let money = if g.areas.jokers.iter().any(counts) { g.run.dollars } else { 0.0 };
-		let r = &g.run;
-		[money, g.history.consumable_usage_tarot, r.probabilities, r.hands_played, r.skips, r.starting_deck_size]
+		let (r, slots) = (&g.run, g.areas.limits.jokers.limit);
+		[money, g.history.consumable_usage_tarot, r.probabilities, r.hands_played, r.skips, r.starting_deck_size, slots]
+	}
+
+	fn held(g: &Game) -> Option<impl Iterator<Item = Kind> + '_> {
+		let counts = g.history.used_vouchers.contains(Voucher::Observatory);
+		counts.then(|| g.areas.consumables.iter().map(|c| c.kind))
 	}
 
 	/// The build on `stage`, as [`set_stage`] sets it.
 	fn on(stage: &Game, blinds: &[Ahead; AHEAD], known: &[Arc<Known>]) -> Build {
 		let a = &stage.areas;
 		let (all, n) = (|| a.deck.iter().chain(&a.hand.cards), a.deck.len() + a.hand.cards.len());
-		let mut decks = known.iter().map(|k| &k.0.cards);
+		let mut decks = known.iter().map(|k| &k.build.cards);
 		let deck = decks.find(|c| c.len() == n && c.iter().eq(all()));
 		Build {
 			cards: deck.map_or_else(|| Arc::new(all().copied().collect()), Arc::clone),
 			jokers: a.jokers.clone(),
-			held: a.consumables.iter().map(|c| c.kind).collect(),
+			held: Build::held(stage).map(Iterator::collect),
 			hands: stage.hands,
 			round: stage.round,
-			limits: a.limits,
-			vouchers: stage.history.used_vouchers,
 			numbers: Build::numbers(stage),
 			blinds: *blinds,
 		}
 	}
 
-	fn is(&self, stage: &Game, blinds: &[Ahead; AHEAD]) -> bool {
+	/// The hand whose level alone sets `stage` apart, nothing if they are the same.
+	fn apart(&self, stage: &Game, blinds: &[Ahead; AHEAD]) -> Option<Option<HandType>> {
 		let a = &stage.areas;
-		self.jokers == a.jokers
+		let mut hands = HandType::ALL.into_iter().filter(|&h| self.hands[h] != stage.hands[h]);
+		let hand = hands.next();
+		let like = hands.next().is_none()
+			&& hand.is_none_or(|h| self.hands[h].played == stage.hands[h].played)
+			&& self.jokers == a.jokers
 			&& self.blinds == *blinds
 			&& self.numbers == Build::numbers(stage)
-			&& self.vouchers == stage.history.used_vouchers
-			&& self.limits == a.limits
 			&& self.round == stage.round
-			&& self.held.iter().copied().eq(a.consumables.iter().map(|c| c.kind))
-			&& self.hands == stage.hands
-			&& self.cards.len() == a.deck.len() + a.hand.cards.len()
-			&& self.cards.iter().eq(a.deck.iter().chain(&a.hand.cards))
+			&& match (&self.held, Build::held(stage)) {
+				(Some(mine), Some(held)) => mine.iter().copied().eq(held),
+				(mine, held) => mine.is_none() && held.is_none(),
+			} && self.cards.len() == a.deck.len() + a.hand.cards.len()
+			&& self.cards.iter().eq(a.deck.iter().chain(&a.hand.cards));
+		like.then_some(hand)
 	}
 }
 
 /// The builds looked at for this decision and the last one. An action changes one thing, so most of what the others
 /// would lead to stays as it was: after a reroll all that is still on offer, after a purchase the build it promised.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Memo {
 	last: Vec<Arc<Known>>,
 	now: Vec<Arc<Known>>,
 }
 
-/// A build with its power and typical scores.
-struct Known(Build, Power, Typical);
+/// A build with its power, its typical scores, and those against the boss ahead if that debuffs cards or hands.
+struct Known {
+	build: Build,
+	power: Power,
+	typical: Typical,
+	opposed: Option<Typical>,
+}
 
 impl Memo {
 	fn turn(&mut self) {
@@ -243,14 +254,25 @@ impl Memo {
 		self.now.clear();
 	}
 
-	fn find(&mut self, stage: &Game, blinds: &[Ahead; AHEAD]) -> Option<(Power, Typical)> {
-		let known = |k: &Arc<Known>| k.0.is(stage, blinds);
-		let at = self.now.iter().position(known).or_else(|| {
-			let at = self.last.iter().position(known)?;
+	/// The build on `stage`, or one that differs in the level of the hand returned with it.
+	fn find(&mut self, stage: &Game, blinds: &[Ahead; AHEAD]) -> Option<(Arc<Known>, Option<HandType>)> {
+		let mut near = None;
+		let mut look = |list: &[Arc<Known>]| {
+			list.iter().position(|k| match k.build.apart(stage, blinds) {
+				Some(None) => true,
+				Some(hand) => {
+					near.get_or_insert_with(|| (Arc::clone(k), hand));
+					false
+				}
+				None => false,
+			})
+		};
+		let at = look(&self.now).or_else(|| {
+			let at = look(&self.last)?;
 			self.now.push(self.last.swap_remove(at));
 			Some(self.now.len() - 1)
-		})?;
-		Some((self.now[at].1, self.now[at].2))
+		});
+		at.map(|at| (Arc::clone(&self.now[at]), None)).or(near)
 	}
 }
 
@@ -390,21 +412,41 @@ fn oppose(stage: &mut Game, boss: BlindKind) {
 fn power(g: &Game, player: &Player, desk: &mut Desk, luck: &PseudoRandom) -> (Power, Typical) {
 	let blinds = upcoming(g);
 	let stage = set_stage(g, &mut desk.stage);
-	if let Some(known) = desk.memo.find(stage, &blinds) {
-		return known;
+	let near = desk.memo.find(stage, &blinds);
+	if let Some((known, None)) = &near {
+		return (known.power, known.typical);
 	}
-	let build = Build::on(stage, &blinds, &desk.memo.now);
-	let t = Typical::new(stage, luck, &mut desk.work.scratch);
-	let mut ahead = [1.0; AHEAD];
-	let levels = rate(player, stage, &t, &blinds, &mut ahead);
-	for (blind, ahead) in blinds.iter().zip(&mut ahead) {
-		if let Some(boss) = blind.boss.filter(|&b| bends(b)) {
-			*ahead = against(g, boss, blind, player, desk, luck).0;
+	let scores = |stage: &Game, of: &dyn Fn(&Known) -> Option<Typical>, scratch: &mut Scratch| {
+		let known = near.as_ref().and_then(|(k, hand)| Some((of(k)?, (*hand)?)));
+		match known {
+			Some((t, hand)) => t.raised(hand, stage, luck, scratch),
+			None => Typical::new(stage, luck, scratch),
 		}
+	};
+	let build = Build::on(stage, &blinds, &desk.memo.now);
+	let typical = scores(stage, &|k| Some(k.typical), &mut desk.work.scratch);
+	let (mut ahead, mut opposed) = ([1.0; AHEAD], None);
+	let levels = rate(player, stage, &typical, &blinds, &mut ahead);
+	for (blind, ahead) in blinds.iter().zip(&mut ahead) {
+		let Some(boss) = blind.boss.filter(|&b| bends(b)) else { continue };
+		if matches!(boss, BlindKind::FinalHeart | BlindKind::FinalLeaf) {
+			*ahead = against(g, boss, blind, player, desk, luck).0;
+			continue;
+		}
+		let stage = set_stage(g, &mut desk.stage);
+		oppose(stage, boss);
+		let t = scores(stage, &|k| k.opposed, &mut desk.work.scratch);
+		rate(player, stage, &t, std::slice::from_ref(blind), std::slice::from_mut(ahead));
+		opposed = Some(t);
 	}
 	let power = Power { levels, ahead };
-	desk.memo.now.push(Arc::new(Known(build, power, t)));
-	(power, t)
+	desk.memo.now.push(Arc::new(Known {
+		build,
+		power,
+		typical,
+		opposed,
+	}));
+	(power, typical)
 }
 
 /// The chances against `blinds` with the deck of `stage` and the typical scores `t`.
@@ -413,8 +455,8 @@ fn rate(player: &Player, stage: &mut Game, t: &Typical, blinds: &[Ahead], ahead:
 	player.ahead(stage, t, blinds, ahead)
 }
 
-/// The chance of the build of `g` to clear the `blind` of a `boss` that changes what hands score. The debuff of Verdant
-/// Leaf ends when a joker is sold: also the joker to sell, if that is the better way.
+/// The chance of the build of `g` to clear the `blind` of a last `boss` that looks at the jokers. The debuff of Verdant Leaf
+/// ends when a joker is sold: also the joker to sell, if that is the better way.
 fn against(
 	g: &Game,
 	boss: BlindKind,
@@ -1027,17 +1069,21 @@ impl Run {
 	}
 
 	/// The first decision after the blind just cleared, on other deals of the shop.
-	fn other_shops(&self, player: &Player, desk: &mut Desk) -> Vec<Glimpse> {
+	fn other_shops(&mut self, player: &Player, desk: &mut Desk) -> Vec<Glimpse> {
+		let seeds = self.other_seeds();
 		let shop = |seed: u64| {
 			let mut game = self.game.clone();
 			game.resample_hidden(&format!("shop{seed:x}"));
 			let mut run = Run::new(game, seed);
 			(run.skips, run.pause, run.tries, run.plain) = (self.skips, self.pause, self.tries, true);
 			(run.came, run.share) = (self.came, self.share);
+			// The build is the same in all of them.
+			run.memo = std::mem::take(&mut self.memo);
 			run.advance(player, desk);
+			self.memo = std::mem::take(&mut run.memo);
 			run.glimpse()
 		};
-		self.other_seeds().map(shop).collect()
+		seeds.map(shop).collect()
 	}
 
 	fn next_seed(&mut self) -> u64 {
@@ -2063,7 +2109,7 @@ mod tests {
 				}
 				let mut copy = None;
 				let g = assumed(&run.game, &mut copy, "look");
-				let now = power(g, player, desk, &luck).0;
+				let now = power(g, player, &mut Desk::default(), &luck).0;
 				for &(index, act) in &run.view.acts {
 					let Some(k) = usize::from(index).checked_sub(VERBS) else { continue };
 					let x = &run.view.tokens[k / 2].x[side(k % 2)];
@@ -2072,7 +2118,7 @@ mod tests {
 					}
 					let mut other = Run::new(g.clone(), run.seed);
 					other.apply(act, desk);
-					let then = power(&other.game, player, desk, &luck).0;
+					let then = power(&other.game, player, &mut Desk::default(), &luck).0;
 					let stated: Vec<f32> = x[2..2 + LEVELS + AHEAD].to_vec();
 					let levels = (0..LEVELS).map(|k| ((then.levels[k] - now.levels[k]) / 2.0).clamp(-2.0, 2.0));
 					let ahead = (0..AHEAD).map(|k| then.ahead[k] - now.ahead[k]);
