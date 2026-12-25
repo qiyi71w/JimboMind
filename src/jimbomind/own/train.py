@@ -30,19 +30,19 @@ CHECK_SEEDS = 7_300_000_000_000
 @dataclass
 class Plan:
     seats: int = 2048
-    steps: int = 64
+    steps: int = 32
     epochs: int = 2
-    minibatch: int = 8192
-    lr: float = 4e-4
-    lr_end: float = 5e-5
-    warm: int = 10  # updates until the full learning rate
-    keep: float = 0.97  # trace of the advantages
+    minibatch: int = 4096
+    lr: float = 2.5e-4
+    lr_end: float = 3e-5
+    warm: int = 20  # updates until the full learning rate
+    keep: float = 0.7  # trace of the advantages
     clip: float = 0.2
-    entropy: float = 0.01
-    entropy_end: float = 0.002
+    entropy: float = 0.015
+    entropy_end: float = 0.003
     critic: float = 0.25
     grad: float = 1.0
-    drift: float = 0.03  # KL at which an update stops early
+    drift: float = 0.012  # how far an update may take the policy from where it began, as a KL divergence
     way: float = 0.6  # share of the prize spread over the blinds on the way, at the start
     way_until: float = 0.5  # share of the updates after which only the win pays
     average: float = 0.998  # decay of the averaged weights, per minibatch
@@ -51,7 +51,7 @@ class Plan:
     check_games: int = 3000
     odds_every: int = 0  # updates between new in-round estimates; 0 leaves the estimate alone
     record: float = 0.25  # share of the runs whose blinds teach it
-    made: int = 4096  # made-up blinds per update that teach it too
+    made: int = 2048  # made-up blinds per update that teach it too
     seed: int = 0
 
 
@@ -62,13 +62,23 @@ def prize(plan: Plan, update: int, device: torch.device) -> Tensor:
     return p
 
 
+@dataclass
+class Rollout:
+    """What one side played: the decisions of all seats step by step, how games ended, and the state it stopped in."""
+
+    batch: Batch
+    action: Tensor
+    logp: Tensor
+    ends: list[dict]
+    last: Batch
+
+
 class Side:
     """Half of the seats: while its games play on, the network looks at the other half."""
 
     def __init__(self, table: "J.Table", device: torch.device, pool: ThreadPoolExecutor) -> None:
         self.table, self.device, self.pool = table, device, pool
         self.seen = Batch.of(table.observe(), device)
-        self.best = self.seen.place.clone()
         self.next = None
         self.clear()
 
@@ -88,11 +98,15 @@ class Side:
             self.ends.append(ends)
             self.seen, self.next = Batch.of(view, self.device), None
 
+    def take(self) -> Rollout:
+        self.catch_up()
+        out = Rollout(Batch.cat(self.batches), torch.cat(self.actions), torch.cat(self.logps), self.ends, self.seen)
+        self.clear()
+        return out
+
 
 @torch.no_grad()
-def collect(net: Net, sides: list[Side], steps: int) -> None:
-    for s in sides:
-        s.clear()
+def collect(net: Net, sides: list[Side], steps: int) -> list[Rollout]:
     for _ in range(steps):
         for s in sides:
             s.catch_up()
@@ -103,30 +117,33 @@ def collect(net: Net, sides: list[Side], steps: int) -> None:
             s.actions.append(a)
             s.logps.append(logits.log_softmax(-1).gather(1, a[:, None])[:, 0])
             s.play(a.cpu().numpy())
-    for s in sides:
-        s.catch_up()
+    return [s.take() for s in sides]
 
 
 class Lesson:
-    """What one side's rollout teaches: every decision with its advantage and the critic's targets."""
+    """What one side's rollout teaches: every decision with its advantage and the critic's targets. `best` is the
+    furthest blind each seat's run had faced when the rollout began, and in the end when it stopped."""
 
-    def __init__(self, s: Side, net: Net, prizes: Tensor, keep: float) -> None:
-        t, n = len(s.batches), len(s.seen)
-        put = lambda k, dtype: torch.from_numpy(np.stack([e[k] for e in s.ends])).to(s.device, dtype)
+    def __init__(self, r: Rollout, best: Tensor, net: Net, prizes: Tensor, keep: float) -> None:
+        n, device = len(r.last), best.device
+        t = len(r.action) // n
+        put = lambda k, dtype: torch.from_numpy(np.stack([e[k] for e in r.ends])).to(device, dtype)
         over, end = put("over", torch.bool), put("place", torch.int64)
-        self.batch = Batch.cat(s.batches)
-        place = self.batch.place.view(t, n)
+        self.batch = r.batch
+        place = r.batch.place.view(t, n)
         with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
-            passing = torch.cat([net(self.batch.take(i))[1] for i in torch.arange(t * n, device=s.device).split(32768)])
-            last = net(s.seen)[1]
-        q, q_last = passing.sigmoid().view(t, n, -1), last.sigmoid()
-        furthest, closed = value.progress(place, s.seen.place, over, end)
-        target, weight = value.labels(place, furthest, closed, s.seen.place, q_last)
-        advantage, s.best = value.advantages(place, s.seen.place, over, end, s.best, q, q_last, prizes, keep)
+            now = [net(r.batch.take(i)) for i in torch.arange(t * n, device=device).split(32768)]
+            last = net(r.last)[1]
+        q, q_last = torch.cat([p for _, p in now]).sigmoid().view(t, n, -1), last.sigmoid()
+        furthest, closed = value.progress(place, r.last.place, over, end)
+        target, weight = value.labels(place, furthest, closed, r.last.place, q_last)
+        advantage, self.best = value.advantages(place, r.last.place, over, end, best, q, q_last, prizes, keep)
         self.target, self.weight = target.flatten(0, 1), weight.flatten(0, 1)
         self.advantage = advantage.flatten()
-        self.action, self.logp = torch.cat(s.actions), torch.cat(s.logps)
-        self.win = torch.where(torch.arange(J.PLACES, device=s.device) >= place[..., None], q, 1.0).prod(-1).flatten()
+        self.action, self.logp = r.action, r.logp
+        # The policy has moved on since it played this: what it now thinks of all actions.
+        self.start = torch.cat([a for a, _ in now]).log_softmax(-1)
+        self.win = torch.where(torch.arange(J.PLACES, device=device) >= place[..., None], q, 1.0).prod(-1).flatten()
         self.won = (furthest == J.PLACES).float().flatten()
         self.closed = closed.flatten()
 
@@ -137,13 +154,13 @@ def cat(lessons: list[Lesson]) -> dict:
     return out
 
 
-def learn(net: Net, average: Net, opt: torch.optim.Optimizer, d: dict, plan: Plan, entropy: float) -> dict:
+def learn(net: Net, average: Net, opt: torch.optim.Optimizer, d: dict, plan: Plan, entropy: float, hold: float) -> tuple[dict, float]:
+    """`hold` is the weight that keeps the policy near its start; also returns the one to go on with."""
     n = len(d["action"])
     adv = d["advantage"]
     adv = (adv - adv.mean()) / (adv.std() + 1e-8)
-    sums, seen = torch.zeros(6, device=adv.device), 0
+    sums, drifts = torch.zeros(6, device=adv.device), []
     params = [p for p in net.parameters()]
-    drifted = False
     for _ in range(plan.epochs):
         for i in torch.randperm(n, device=adv.device).split(plan.minibatch):
             if len(i) < plan.minibatch // 2:
@@ -158,23 +175,24 @@ def learn(net: Net, average: Net, opt: torch.optim.Optimizer, d: dict, plan: Pla
             policy = -torch.minimum(ratio * a, ratio.clamp(1 - plan.clip, 1 + plan.clip) * a).mean()
             spread = -(logp_all.exp() * logp_all.clamp_min(-1e4)).sum(-1).mean()
             critic = value.passing_loss(passing, d["target"][i], d["weight"][i])
-            loss = policy + plan.critic * critic - entropy * spread
+            start = d["start"][i]
+            kl = (start.exp() * (start - logp_all).nan_to_num(0.0)).sum(-1).mean()
+            loss = policy + plan.critic * critic - entropy * spread + hold * kl
             opt.zero_grad(set_to_none=True)
             loss.backward()
             norm = torch.nn.utils.clip_grad_norm_(params, plan.grad)
             opt.step()
             with torch.no_grad():
                 torch._foreach_lerp_(list(average.parameters()), params, 1 - plan.average)
-                kl = (ratio - 1 - change).mean()
                 sums += torch.stack([policy, critic, spread, kl, ((ratio - 1).abs() > plan.clip).float().mean(), norm])
-            seen += 1
-            if kl > plan.drift:
-                drifted = True
-                break
-        if drifted:
-            break
+            drifts.append(kl.detach())
+    drift = float(torch.stack(drifts[-4:]).mean())
+    if drift > 1.3 * plan.drift:
+        hold = min(hold * 1.5, 100.0)
+    elif drift < plan.drift / 1.3:
+        hold = max(hold / 1.5, 0.01)
     names = ["policy", "critic", "entropy", "kl", "clipped", "grad"]
-    return {**dict(zip(names, (sums / max(seen, 1)).tolist())), "minibatches": seen}
+    return {**dict(zip(names, (sums / len(drifts)).tolist())), "drift": drift, "hold": hold}, hold
 
 
 @torch.no_grad()
@@ -228,7 +246,7 @@ def main() -> None:
         opt.load_state_dict(kept["opt"])
         done = kept["done"]
         if not args.odds:
-            estimate = kept["estimate"].numpy()
+            estimate = kept["estimate"].cpu().numpy()
     learner = odds.Learner(estimate, device, keep=120) if plan.odds_every else None
     made = J.Blinds()
     log = (args.out / "log.jsonl").open("a")
@@ -238,13 +256,27 @@ def main() -> None:
         log.flush()
 
     note("plan", plan=asdict(plan), shape=asdict(net.shape), parameters=sum(p.numel() for p in net.parameters()), done=done)
-    pool = ThreadPoolExecutor(1)
+    pool, player = ThreadPoolExecutor(1), ThreadPoolExecutor(1)
     # A resumed run plays games no earlier part has seen.
     first = TRAIN_SEEDS + plan.seed * 10_000_000_000 + done["games"] * 2
     sides = [
         Side(J.Table(plan.seats // 2, estimate, first + k * 5_000_000_000, DECKS, record=plan.record if learner else 0.0), device, pool)
         for k in range(2)
     ]
+    best = [s.seen.place.clone() for s in sides]
+    # While the network learns from one round of play, a copy of it plays the next, on a stream of its own.
+    actor = copy.deepcopy(net).requires_grad_(False)
+    stream = torch.cuda.Stream()
+
+    def play() -> tuple[list[Rollout], float]:
+        t = time.time()
+        with torch.cuda.stream(stream):
+            rollouts = collect(actor, sides, plan.steps)
+            stream.synchronize()
+        return rollouts, time.time() - t
+
+    hold = 1.0
+    ahead = player.submit(play)
     while done["update"] < plan.updates:
         u = done["update"]
         progress = u / plan.updates
@@ -252,13 +284,27 @@ def main() -> None:
         for g in opt.param_groups:
             g["lr"] = lr
         t0 = time.time()
-        collect(net, sides, plan.steps)
+        rollouts, played = ahead.result()
         t1 = time.time()
+        if learner:
+            for s in sides:
+                r = s.table.rounds()
+                learner.add(r["x"], r["cleared"], r["hands"])
+                if u % plan.odds_every == 0:
+                    s.table.set_estimate(estimate)
+        with torch.no_grad():
+            torch._foreach_copy_(list(actor.parameters()), list(net.parameters()))
+        torch.cuda.current_stream().synchronize()
+        ahead = player.submit(play) if u + 1 < plan.updates else None
         prizes = prize(plan, u, device)
-        d = cat([Lesson(s, net, prizes, plan.keep) for s in sides])
+        d = cat([Lesson(r, b, net, prizes, plan.keep) for r, b in zip(rollouts, best)])
+        best = d.pop("best").split([len(b) for b in best])
+        ends = [e for r in rollouts for e in r.ends]
+        # The rollouts' memory goes back to the other stream: nothing here may still read it.
+        torch.cuda.current_stream().synchronize()
+        del rollouts
         t2 = time.time()
-        stats = learn(net, average, opt, d, plan, plan.entropy + (plan.entropy_end - plan.entropy) * progress)
-        ends = [e for s in sides for e in s.ends]
+        stats, hold = learn(net, average, opt, d, plan, plan.entropy + (plan.entropy_end - plan.entropy) * progress, hold)
         over = np.concatenate([e["over"] for e in ends])
         won = np.concatenate([e["won"] for e in ends])[over]
         deck = np.concatenate([e["game"] for e in ends])[over] % len(DECKS)
@@ -266,23 +312,17 @@ def main() -> None:
         done = {"update": u + 1, "games": done["games"] + int(over.sum()), "decisions": done["decisions"] + len(d["action"])}
         closed = d["closed"]
         if learner:
-            for s in sides:
-                r = s.table.rounds()
-                learner.add(r["x"], r["cleared"], r["hands"])
             made.clear()
             made.synthesize(plan.made, ((plan.seed + 1) << 40) + u * plan.made)
             learner.practise(made, len(made), u)
             stats["odds"] = learner.fit(20, 1e-4)
-            if (u + 1) % plan.odds_every == 0:
-                estimate = learner.weights()
-                for s in sides:
-                    s.table.set_estimate(estimate)
+            estimate = learner.weights()
         note(
             "update", **done, lr=lr, ended=int(over.sum()), win=float(won.mean()) if len(won) else 0.0,
             blinds=float(blinds.mean()) if len(blinds) else 0.0,
             black=float(won[deck == DECKS.index("b_black")].mean()) if (deck == DECKS.index("b_black")).any() else 0.0,
             forecast=float(d["win"][closed].mean()), truth=float(d["won"][closed].mean()),
-            play=t1 - t0, prepare=t2 - t1, learn=time.time() - t2, **stats,
+            play=played, wait=t1 - t0, prepare=t2 - t1, learn=time.time() - t2, **stats,
         )
         if (u + 1) % plan.check == 0 or u + 1 == plan.updates:
             t3 = time.time()

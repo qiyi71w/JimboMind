@@ -2,8 +2,8 @@
 
 mod blinds;
 mod odds;
-mod round;
 mod search;
+mod spoils;
 mod strategy;
 mod table;
 
@@ -161,106 +161,23 @@ impl Arena {
 		PyArray2::from_vec2(py, &rows).expect("rows of one length")
 	}
 
-	/// The solver's choice for the envs `ids`, all in a round: (is a play, positions as a bit mask, estimated chance to
-	/// clear, rollouts). See [`round::Budget::scaled`] for `effort`, `dollar` and `edge`.
-	#[allow(clippy::type_complexity)]
-	fn solve<'py>(
-		&self,
-		py: Python<'py>,
-		ids: Vec<usize>,
-		seed: u64,
-		effort: f64,
-		dollar: f64,
-		edge: f64,
-	) -> (
-		Bound<'py, PyArray1<bool>>,
-		Bound<'py, PyArray1<u32>>,
-		Bound<'py, PyArray1<f64>>,
-		Bound<'py, PyArray1<f64>>,
-	) {
-		let b = round::Budget::scaled(effort, dollar, edge);
-		let envs = &self.envs;
-		let out: Vec<round::Choice> = py.detach(|| {
-			ids.par_iter()
-				.map(|&i| round::decide(envs[i].game(), seed.wrapping_add(i as u64), &b))
-				.collect()
-		});
-		(
-			out.iter().map(|c| c.play).collect::<Vec<_>>().to_pyarray(py),
-			out.iter().map(|c| c.mask.bits()).collect::<Vec<_>>().to_pyarray(py),
-			out.iter().map(|c| c.clear).collect::<Vec<_>>().to_pyarray(py),
-			out.iter().map(|c| c.rollouts as f64).collect::<Vec<_>>().to_pyarray(py),
-		)
-	}
-
-	/// Plays the current blind of the envs `ids` to its end on copies, by the solver (`effort` > 0) or by its rules
-	/// of thumb alone (0). Returns (cleared, dollars after the payout, hands left).
-	#[allow(clippy::type_complexity)]
-	fn finish_blind<'py>(
-		&self,
-		py: Python<'py>,
-		ids: Vec<usize>,
-		seed: u64,
-		effort: f64,
-		dollar: f64,
-		edge: f64,
-	) -> (
-		Bound<'py, PyArray1<bool>>,
-		Bound<'py, PyArray1<f64>>,
-		Bound<'py, PyArray1<f64>>,
-	) {
-		let b = round::Budget::scaled(effort, dollar, edge);
-		let envs = &self.envs;
-		let out: Vec<(bool, f64, f64)> = py.detach(|| {
-			ids.par_iter()
-				.map(|&i| {
-					let mut g = envs[i].game().clone();
-					let mut k = seed.wrapping_add((i as u64) << 20);
-					if effort <= 0.0 {
-						round::thumb(&mut g, k);
-					} else {
-						while g.flow.phase == Phase::Round {
-							let c = round::decide(&g, k, &b);
-							k += 1;
-							let act = if c.play {
-								sim::Action::Play(c.mask)
-							} else {
-								sim::Action::Discard(c.mask)
-							};
-							if g.step(act).is_err() {
-								break;
-							}
-						}
-					}
-					let ok = !matches!(g.flow.phase, Phase::Round | Phase::GameOver);
-					(ok, g.run.dollars + g.round.cash_out, g.round.hands_left)
-				})
-				.collect()
-		});
-		(
-			out.iter().map(|o| o.0).collect::<Vec<_>>().to_pyarray(py),
-			out.iter().map(|o| o.1).collect::<Vec<_>>().to_pyarray(py),
-			out.iter().map(|o| o.2).collect::<Vec<_>>().to_pyarray(py),
-		)
-	}
-
 	/// The in-round player's move for the envs `ids`, all in a round: whether it is a play, and the hand positions
 	/// besides the forced ones, as a bit mask; no positions where the wrapper forbids its move (a play of fewer than
 	/// five cards against The Psychic). `effort`: see [`search::Effort`].
-	#[pyo3(signature = (ids, weights, seed, hand_worth, effort=None))]
+	#[pyo3(signature = (ids, weights, seed, dollar, effort=None))]
 	fn advise<'py>(
 		&self,
 		py: Python<'py>,
 		ids: Vec<usize>,
 		weights: PyReadonlyArray1<'py, f32>,
 		seed: u64,
-		hand_worth: f32,
+		dollar: f32,
 		effort: Option<(usize, usize)>,
 	) -> PyResult<(Bound<'py, PyArray1<bool>>, Bound<'py, PyArray1<u32>>)> {
 		let effort = effort.map(search::Effort::from);
 		let player = odds::Player {
 			estimate: blinds::estimate(&weights)?,
-			hand_worth,
+			dollar,
 			effort,
 		};
 		let envs = &self.envs;
@@ -298,6 +215,10 @@ fn jimbomind_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
 	m.add("N_ACTIONS", N_ACTIONS)?;
 	m.add("FEATURES", odds::FEATURES)?;
 	m.add("HIDDEN", odds::HIDDEN)?;
+	m.add(
+		"JOKERS",
+		sim::data::ALL_JOKERS.iter().map(|j| j.name()).collect::<Vec<_>>(),
+	)?;
 	m.add_class::<table::Table>()?;
 	m.add("GLOBAL", strategy::GLOBAL)?;
 	m.add("ITEM", strategy::ITEM)?;

@@ -15,7 +15,6 @@ use sim::rng::{PseudoRandom, Xorshift, splitmix64};
 use sim::{Action, CardMask, Game, Stake};
 
 use crate::odds::{Estimate, FEATURES, Player, Row, Work};
-use crate::round;
 use crate::search::Effort;
 
 fn uniform(r: &mut Xorshift) -> f64 {
@@ -189,7 +188,7 @@ impl Blinds {
 	/// the moves is sampled; with an `effort` (see [`Effort`]) none is. Returns per blind whether it was cleared, the
 	/// hands left and the dollars gained, and with `rows` the inputs of every estimated move and the blind each
 	/// belongs to.
-	#[pyo3(signature = (weights, n, seed, first=0, explore=0.0, hand_worth=0.004, rows=false, effort=None))]
+	#[pyo3(signature = (weights, n, seed, first=0, explore=0.0, dollar=0.004, rows=false, effort=None))]
 	#[allow(clippy::too_many_arguments)]
 	fn play<'py>(
 		&self,
@@ -199,13 +198,13 @@ impl Blinds {
 		seed: u64,
 		first: usize,
 		explore: f64,
-		hand_worth: f32,
+		dollar: f32,
 		rows: bool,
 		effort: Option<(usize, usize)>,
 	) -> PyResult<Bound<'py, PyDict>> {
 		let player = Player {
 			estimate: estimate(&weights)?,
-			hand_worth,
+			dollar,
 			effort: effort.map(Effort::from),
 		};
 		if self.games.is_empty() {
@@ -276,40 +275,6 @@ impl Blinds {
 		Ok(d)
 	}
 
-	/// Whether the search clears each of `n` blinds, dealt as [`Blinds::play`] deals them for the same `seed`; the
-	/// rules of thumb alone with `effort` 0.
-	fn search<'py>(&self, py: Python<'py>, n: usize, seed: u64, effort: f64, edge: f64) -> Bound<'py, PyArray1<bool>> {
-		let budget = round::Budget::scaled(effort, 0.0, edge);
-		let cleared: Vec<bool> = py.detach(|| {
-			(0..n)
-				.into_par_iter()
-				.map(|k| {
-					let mut g = self.games[k % self.games.len()].clone();
-					let deal = splitmix64(seed ^ splitmix64(k as u64));
-					g.resample_hidden(&format!("d{deal:x}"));
-					if effort <= 0.0 {
-						round::thumb(&mut g, deal);
-					}
-					let mut turn = 0;
-					while g.flow.phase == Phase::Round && turn < 40 {
-						let c = round::decide(&g, deal.wrapping_add(turn), &budget);
-						let act = if c.play {
-							Action::Play(c.mask)
-						} else {
-							Action::Discard(c.mask)
-						};
-						if g.step(act).is_err() {
-							break;
-						}
-						turn += 1;
-					}
-					!matches!(g.flow.phase, Phase::Round | Phase::GameOver)
-				})
-				.collect()
-		});
-		cleared.to_pyarray(py)
-	}
-
 	/// Per blind: ante, chips needed, whether it is a boss, hands and discards at its start, jokers, deck, blind kind.
 	fn table<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
 		let rows: Vec<Vec<f64>> = self
@@ -326,6 +291,30 @@ impl Blinds {
 					g.setup.back.index() as f64,
 					g.blind.kind.map_or(-1.0, |k| k.index() as f64),
 				]
+			})
+			.collect();
+		PyArray2::from_vec2(py, &rows).expect("rows of one length")
+	}
+
+	/// Per blind: how many of each joker the build has, then its cards by enhancement and by seal.
+	fn builds<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f32>> {
+		let rows: Vec<Vec<f32>> = self
+			.games
+			.iter()
+			.map(|g| {
+				let mut row = vec![0.0; ALL_JOKERS.len() + Enhancement::ALL.len() + Seal::ALL.len()];
+				for c in g.areas.jokers.iter() {
+					if let Some(k) = ALL_JOKERS.iter().position(|&j| c.is_active_joker(j)) {
+						row[k] += 1.0;
+					}
+				}
+				for c in g.areas.deck.iter().chain(&g.areas.hand.cards) {
+					row[ALL_JOKERS.len() + c.enhancement.index()] += 1.0;
+					if let Some(k) = Seal::ALL.iter().position(|&s| c.seal == Some(s)) {
+						row[ALL_JOKERS.len() + Enhancement::ALL.len() + k] += 1.0;
+					}
+				}
+				row
 			})
 			.collect();
 		PyArray2::from_vec2(py, &rows).expect("rows of one length")

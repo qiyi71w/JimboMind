@@ -73,7 +73,7 @@ impl Table {
 #[pymethods]
 impl Table {
 	#[new]
-	#[pyo3(signature = (seats, weights, first, decks, games=None, hand_worth=0.004, record=0.0, effort=None))]
+	#[pyo3(signature = (seats, weights, first, decks, games=None, dollar=0.004, record=0.0, effort=None))]
 	#[allow(clippy::too_many_arguments)]
 	fn new(
 		py: Python<'_>,
@@ -82,7 +82,7 @@ impl Table {
 		first: u64,
 		decks: Vec<String>,
 		games: Option<u64>,
-		hand_worth: f32,
+		dollar: f32,
 		record: f64,
 		effort: Option<(usize, usize)>,
 	) -> PyResult<Table> {
@@ -95,7 +95,7 @@ impl Table {
 		}
 		let player = Player {
 			estimate: estimate(&weights)?,
-			hand_worth,
+			dollar,
 			effort: effort.map(Effort::from),
 		};
 		let mut table = Table {

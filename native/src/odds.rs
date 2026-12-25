@@ -14,6 +14,8 @@ use sim::rng::{PseudoRandom, Xorshift};
 use sim::{Action, CardMask, Game, PlayingCard};
 
 use crate::search::Effort;
+use crate::spoils::Spoils;
+use crate::strategy::{PLACES, place};
 
 /// Hand positions the player considers; a longer hand's last cards are only ever held.
 const WIDTH: usize = 10;
@@ -31,6 +33,11 @@ type Reach = [Lane; 2];
 const BOSSES: usize = 14;
 /// Inputs of the estimate, see [`Position::row`].
 pub const FEATURES: usize = 88;
+/// The inputs that differ between hands of a decision with the same hands, discards and chips left.
+const OWN: [usize; 32] = [
+	11, 12, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65,
+	66, 83, 84,
+];
 pub const HIDDEN: [usize; 2] = [96, 48];
 pub type Row = [f32; FEATURES];
 
@@ -222,6 +229,11 @@ impl Typical {
 		}
 	}
 
+	/// Cards a straight or a flush takes.
+	fn run_size(&self) -> usize {
+		if self.flags.four_fingers { 4 } else { 5 }
+	}
+
 	/// What a pair of rank `rank` scores.
 	pub fn pair(&self, rank: usize) -> f32 {
 		self.of_kind[1][rank]
@@ -383,6 +395,138 @@ pub struct Ahead {
 	pub size: usize,
 }
 
+/// Cards of one rank told apart when held; more count as this many.
+const HELD: usize = 5;
+
+/// Cards that can come up of those `n` still in the deck, as far as [`Tails`] goes.
+fn outs(n: u8) -> usize {
+	usize::from(n).min(Tails::HITS)
+}
+
+/// A rank's part in [`Position::reach`]: the chances that its cards miss each share of the chips, and to come to two
+/// and to three of them.
+#[derive(Clone, Copy, Default)]
+struct Kind {
+	miss: Reach,
+	twos: [f32; 2],
+	threes: [f32; 2],
+}
+
+/// What hands share that draw as many cards next and with all discards: worked out as it comes up.
+struct Draw {
+	tails: [&'static [[f32; LONGEST + 1]; Tails::HITS + 1]; 2],
+	/// By rank and the cards of it held, for the chips to score and the typical scores since [`Draws::aim`].
+	kinds: [[Kind; HELD + 1]; 15],
+	kinds_known: [u8; 15],
+	/// By lowest rank and the ranks missing: the chances not to complete that straight.
+	runs: [[[f32; 2]; 32]; 11],
+	runs_known: [u32; 11],
+}
+
+impl Draw {
+	fn kind(&mut self, p: &Position<'_>, r: usize, c: usize, bar: &Lane) -> &Kind {
+		let kind = &mut self.kinds[r][c];
+		if self.kinds_known[r] >> c & 1 == 1 {
+			return kind;
+		}
+		self.kinds_known[r] |= 1 << c;
+		let left = outs(p.deck.rank[r]);
+		*kind = Kind {
+			miss: [[1.0; 8]; 2],
+			..Kind::default()
+		};
+		if c + left == 0 {
+			return kind;
+		}
+		for want in (c.max(1)..=4).rev() {
+			let value = p.typical.of_kind[want - 1][r];
+			for (lane, tails) in kind.miss.iter_mut().zip(self.tails) {
+				let p = tails[left][want.saturating_sub(c)];
+				for (f, b) in lane.iter_mut().zip(bar) {
+					*f = if value >= *b { 1.0 - p } else { *f };
+				}
+			}
+		}
+		if c < 2 {
+			kind.twos = self.tails.map(|t| t[left][2 - c]);
+		}
+		if c < 3 {
+			kind.threes = self.tails.map(|t| t[left][3 - c]);
+		}
+		kind
+	}
+
+	/// The chances not to complete the straight from rank `first` (1 for the ace) with the ranks `missing`, one bit
+	/// each.
+	fn run(&mut self, p: &Position<'_>, first: usize, missing: u32) -> [f32; 2] {
+		let run = &mut self.runs[first][missing as usize];
+		if self.runs_known[first] >> missing & 1 == 1 {
+			return *run;
+		}
+		self.runs_known[first] |= 1 << missing;
+		let (mut hits, mut k) = ([0usize; LONGEST], 0);
+		for i in (0..LONGEST).filter(|i| missing >> i & 1 == 1) {
+			hits[k] = outs(p.deck.rank[if first + i == 1 { 14 } else { first + i }]);
+			k += 1;
+		}
+		let hits = &mut hits[..k];
+		hits.sort_unstable_by(|a, b| b.cmp(a));
+		let k = k.saturating_sub(LONGEST - p.typical.run_size());
+		*run = self.tails.map(|t| {
+			let any = |n: usize| t[n.min(Tails::HITS)][1];
+			let all = match hits[..k] {
+				[] => 1.0,
+				[a] => any(a),
+				[a, b] => any(a) + any(b) - any(a + b),
+				[a, b, c] => any(a) + any(b) + any(c) - any(a + b) - any(a + c) - any(b + c) + any(a + b + c),
+				_ => hits[..k].iter().map(|&a| any(a)).product(),
+			};
+			1.0 - all
+		});
+		*run
+	}
+}
+
+/// The [`Draw`]s of a decision, by the number of cards drawn next.
+#[derive(Default)]
+struct Draws(Vec<(usize, Draw)>);
+
+impl Draws {
+	/// Hands that draw `near` cards next and may then make `discards` more discards, the same for all of these.
+	fn of(&mut self, p: &Position<'_>, near: usize, discards: usize) -> &mut Draw {
+		let k = self.0.iter().position(|d| d.0 == near).unwrap_or_else(|| {
+			let each = if p.serpent { 3 } else { LONGEST };
+			let draw = Draw {
+				tails: [near, near + each * discards].map(|d| Tails::of(p.deck.n, d)),
+				kinds: [[Kind::default(); HELD + 1]; 15],
+				kinds_known: [0; 15],
+				runs: [[[0.0; 2]; 32]; 11],
+				runs_known: [0; 11],
+			};
+			self.0.push((near, draw));
+			self.0.len() - 1
+		});
+		&mut self.0[k].1
+	}
+
+	/// Other chips to score or other typical scores from here on.
+	fn aim(&mut self) {
+		for (_, d) in &mut self.0 {
+			d.kinds_known = [0; 15];
+		}
+	}
+}
+
+/// What hands share that leave the same hands, discards and chips to score: the estimate's inputs but for [`OWN`].
+struct Frame {
+	x: Row,
+	discards: usize,
+	need: f32,
+}
+
+/// The sums of the estimate's first layer.
+type Sums = [f32; HIDDEN[0]];
+
 /// A decision: what every move's estimate shares.
 #[derive(Clone, Copy)]
 struct Position<'a> {
@@ -491,14 +635,12 @@ impl Position<'_> {
 		}
 	}
 
-	/// The chance that the best hand among `held` and `draws` more cards scores each share of `need`, poker hands
+	/// The chance that the best hand among `held` and the cards of `draw` scores each share of `need`, poker hands
 	/// taken as independent of each other. `made` is the best score `held` already holds.
-	fn reach(&self, held: &Counts, draws: [usize; 2], need: f32, made: f32) -> Reach {
+	fn reach(&self, held: &Counts, draw: &mut Draw, need: f32, made: f32) -> Reach {
 		let bar = SHARES.map(|s| s * need);
 		let low = bar[7];
 		let t = self.typical;
-		let tails = draws.map(|d| Tails::of(self.deck.n, d));
-		let outs = |n: u8| usize::from(n).min(Tails::HITS);
 		let mut miss: Reach = [[1.0; 8]; 2];
 		let goal = |miss: &mut Reach, value: f32, p: [f32; 2]| {
 			for (lane, p) in miss.iter_mut().zip(p) {
@@ -512,36 +654,19 @@ impl Position<'_> {
 		}
 		// Cards of a kind; along the way, the expected number of ranks that come to two and to three cards.
 		let (mut twos, mut threes) = ([0.0f32; 2], [0.0f32; 2]);
-		let (mut pairs, mut trips) = (0usize, 0usize);
+		let (mut pairs, mut trips, mut present) = (0usize, 0usize, 0u32);
 		for r in 2..15 {
-			let c = usize::from(held.rank[r]);
-			let left = outs(self.deck.rank[r]);
-			if c + left == 0 {
-				continue;
-			}
+			let c = usize::from(held.rank[r]).min(HELD);
 			pairs += usize::from(c >= 2);
 			trips += usize::from(c >= 3);
-			let mut fac: Reach = [[1.0; 8]; 2];
-			for want in (c.max(1)..=4).rev() {
-				let p = tails.map(|t| t[left][want.saturating_sub(c)]);
-				let value = t.of_kind[want - 1][r];
-				if value < low {
-					continue;
-				}
-				for (lane, p) in fac.iter_mut().zip(p) {
-					for (f, b) in lane.iter_mut().zip(bar) {
-						*f = if value >= b { 1.0 - p } else { *f };
-					}
-				}
-			}
-			for (lane, f) in miss.iter_mut().zip(fac) {
-				for (m, f) in lane.iter_mut().zip(f) {
+			present |= u32::from(c > 0) << r;
+			let kind = draw.kind(self, r, c, &bar);
+			for h in 0..2 {
+				for (m, f) in miss[h].iter_mut().zip(&kind.miss[h]) {
 					*m *= f;
 				}
-			}
-			for h in 0..2 {
-				twos[h] += if c < 2 { tails[h][left][2 - c] } else { 0.0 };
-				threes[h] += if c < 3 { tails[h][left][3 - c] } else { 0.0 };
+				twos[h] += kind.twos[h];
+				threes[h] += kind.threes[h];
 			}
 		}
 		let none = |mean: f32| (-mean).exp();
@@ -561,110 +686,85 @@ impl Position<'_> {
 			});
 			goal(&mut miss, t.full_house, p);
 		}
-		let size = if t.flags.four_fingers { 4 } else { 5 };
+		let size = t.run_size();
 		for s in 0..4 {
 			if t.flush[s] >= low {
 				let want = size - size.min(usize::from(held.suit[s]));
-				goal(&mut miss, t.flush[s], tails.map(|t| t[outs(self.deck.suit[s])][want]));
+				goal(
+					&mut miss,
+					t.flush[s],
+					draw.tails.map(|t| t[outs(self.deck.suit[s])][want]),
+				);
 			}
 		}
 		if t.straight >= low {
-			for first in 1..=10usize {
-				let (mut hits, mut k) = ([0usize; LONGEST], 0);
-				for i in 0..LONGEST {
-					let r = if first + i == 1 { 14 } else { first + i };
-					if held.rank[r] == 0 {
-						hits[k] = outs(self.deck.rank[r]);
-						k += 1;
-					}
-				}
-				let hits = &mut hits[..k];
-				hits.sort_unstable_by(|a, b| b.cmp(a));
-				let k = k.saturating_sub(LONGEST - size);
-				let p = tails.map(|t| {
-					let any = |n: usize| t[n.min(Tails::HITS)][1];
-					match hits[..k] {
-						[] => 1.0,
-						[a] => any(a),
-						[a, b] => any(a) + any(b) - any(a + b),
-						[a, b, c] => any(a) + any(b) + any(c) - any(a + b) - any(a + c) - any(b + c) + any(a + b + c),
-						_ => hits[..k].iter().map(|&a| any(a)).product(),
-					}
-				});
-				goal(&mut miss, t.straight, p);
+			let present = present | present >> 14 << 1;
+			let mut fail = [1.0f32; 2];
+			for first in 1..=10 {
+				let run = draw.run(self, first, !present >> first & 31);
+				fail = [fail[0] * run[0], fail[1] * run[1]];
 			}
+			goal(&mut miss, t.straight, fail.map(|f| 1.0 - f));
 		}
 		miss.map(|lane| lane.map(|m| 1.0 - m))
 	}
 
-	/// The inputs of the estimate for a hand that holds `held` and draws `draws` more cards: `hands` and `discards`
-	/// are what is left then, `fresh` the reach of an empty hand for the same `need`.
-	#[allow(clippy::too_many_arguments)]
-	fn row(
-		&self,
-		(held, draws): (Counts, usize),
-		hands: usize,
-		discards: usize,
-		need: f32,
-		made: f32,
-		fresh: &Reach,
-	) -> Row {
-		let near = self.reach(&held, [draws, draws + 5 * discards], need, made);
+	/// What hands share that leave `hands`, `discards` and `need` chips to score.
+	fn frame(&self, hands: usize, discards: usize, need: f32, draws: &mut Draws) -> Frame {
+		// What an empty hand would reach.
+		let fresh = self.reach(&Counts::default(), draws.of(self, self.size, discards), need, 0.0);
 		let mut x = [0.0; FEATURES];
 		x[hands.clamp(1, 5) - 1] = 1.0;
 		x[5 + discards.min(5)] = 1.0;
-		x[11] = draws as f32 / 8.0;
-		x[12] = held.n as f32 / 8.0;
 		x[13] = self.deck.n as f32 / 52.0;
 		x[14] = self.size as f32 / 8.0;
-		x[15..23].copy_from_slice(&near[0]);
-		x[23..31].copy_from_slice(&near[1]);
 		x[31..39].copy_from_slice(&fresh[0]);
 		x[39..47].copy_from_slice(&fresh[1]);
 		let level = need.max(1.0).log2();
 		for (x, l) in x[47..55].iter_mut().zip(self.levels) {
 			*x = ((l - level) / 4.0).clamp(-2.0, 1.0);
 		}
-		x[55] = ((made.max(1.0).log2() - level) / 4.0).clamp(-2.0, 1.0);
-		let mut of = [0.0f32; 5];
+		x[67..67 + BOSSES].copy_from_slice(&self.boss);
+		x[67 + BOSSES] = (self.typical.last / 2.0).clamp(-1.0, 1.0);
+		x[68 + BOSSES] = (self.typical.dry / 2.0).clamp(-1.0, 1.0);
+		Frame { x, discards, need }
+	}
+
+	/// All inputs of the estimate for a hand that holds `held` and draws `near` more cards.
+	fn row(&self, frame: &Frame, (held, near): (Counts, usize), made: f32, draws: &mut Draws) -> Row {
+		let reach = self.reach(&held, draws.of(self, near, frame.discards), frame.need, made);
+		let mut x = frame.x;
+		x[11] = near as f32 / 8.0;
+		x[12] = held.n as f32 / 8.0;
+		x[15..23].copy_from_slice(&reach[0]);
+		x[23..31].copy_from_slice(&reach[1]);
+		x[55] = ((made.max(1.0) / frame.need.max(1.0)).log2() / 4.0).clamp(-2.0, 1.0);
+		let (mut of, mut present) = ([0.0f32; 5], 0u32);
 		for r in 2..15 {
 			of[usize::from(held.rank[r]).min(4)] += 1.0;
+			present |= u32::from(held.rank[r] > 0) << r;
 		}
 		x[56..59].copy_from_slice(&[of[2] / 3.0, of[3], of[4]]);
 		let suited = held.suit.into_iter().max().unwrap_or(0);
 		x[59 + usize::from(suited.clamp(2, 5)) - 2] = 1.0;
-		let present = (2..15).filter(|&r| held.rank[r] > 0).fold(0u32, |m, r| m | 1 << r);
 		let present = present | present >> 14 << 1;
 		let run = (1..=10)
 			.map(|low| (present >> low & 31).count_ones())
 			.max()
 			.unwrap_or(0);
 		x[63 + (run.clamp(2, 5) - 2) as usize] = 1.0;
-		x[67..67 + BOSSES].copy_from_slice(&self.boss);
-		let rest = &mut x[67 + BOSSES..];
-		rest[0] = (self.typical.last / 2.0).clamp(-1.0, 1.0);
-		rest[1] = (self.typical.dry / 2.0).clamp(-1.0, 1.0);
-		rest[2] = f32::from(u8::from(held.n == 0));
-		rest[3] = f32::from(held.rank[0]) / 4.0;
+		x[69 + BOSSES] = f32::from(u8::from(held.n == 0));
+		x[70 + BOSSES] = f32::from(held.rank[0]) / 4.0;
 		x
 	}
 
-	fn fresh(&self, need: f32, discards: usize) -> Reach {
-		self.reach(&Counts::default(), [self.size, self.size + 5 * discards], need, 0.0)
-	}
-
 	/// The inputs of the estimate for the blind before its first hand is dealt.
-	fn start(&self) -> Row {
-		let draws = self.size.min(self.deck.n);
-		let fresh = self.fresh(self.need, self.discards);
-		self.row(
-			(Counts::default(), draws),
-			self.hands,
-			self.discards,
-			self.need,
-			0.0,
-			&fresh,
-		)
+	fn start(&self) -> (Frame, Row) {
+		let mut draws = Draws::default();
+		let near = self.size.min(self.deck.n);
+		let frame = self.frame(self.hands, self.discards, self.need, &mut draws);
+		let row = self.row(&frame, (Counts::default(), near), 0.0, &mut draws);
+		(frame, row)
 	}
 }
 
@@ -702,12 +802,26 @@ impl Estimate {
 		})
 	}
 
-	fn of(&self, x: &Row) -> [f32; 2] {
+	/// The first layer's sums for the inputs hands share.
+	fn shared(&self, frame: &Frame) -> Sums {
 		let mut a = self.first_bias;
-		for (x, w) in x.iter().zip(&self.first) {
+		for (x, w) in frame.x.iter().zip(&self.first) {
 			if *x != 0.0 {
 				for (a, w) in a.iter_mut().zip(w) {
 					*a += x * w;
+				}
+			}
+		}
+		a
+	}
+
+	/// The estimate for the inputs `x`, those of [`OWN`] added to the sums `shared` of the rest.
+	fn of(&self, shared: &Sums, x: &Row) -> [f32; 2] {
+		let mut a = *shared;
+		for i in OWN {
+			if x[i] != 0.0 {
+				for (a, w) in a.iter_mut().zip(&self.first[i]) {
+					*a += x[i] * w;
 				}
 			}
 		}
@@ -728,15 +842,16 @@ impl Estimate {
 }
 
 /// A set of cards that scores as a poker hand, without idle cards.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Core {
 	mask: u32,
 	/// The selection that plays it: with idle cards where the boss asks for five.
 	play: u32,
 	hand: usize,
 	estimate: f32,
-	/// The engine's score, for the best few.
+	/// The engine's score, for the best few, and the money it makes.
 	score: f32,
+	paid: f32,
 }
 
 #[derive(Default)]
@@ -753,10 +868,16 @@ pub struct Work {
 pub struct Move {
 	pub play: bool,
 	pub mask: u32,
-	/// The estimated chance to clear the blind, plus what the hands left over are worth.
+	/// The part of a play that scores.
+	core: u32,
+	/// The estimated chance to clear the blind.
+	clear: f32,
+	/// That and what the money made on the way is worth.
 	pub worth: f32,
 	/// What a play scores without luck.
 	score: f32,
+	/// The money it makes at once.
+	pub(crate) paid: f32,
 	/// The poker hand a play makes, as an index.
 	hand: usize,
 	/// The best score among the cards it leaves in hand.
@@ -789,18 +910,20 @@ impl Luck {
 	}
 }
 
-/// The player: the estimate, what a hand left over is worth beside clearing the blind, and how closely it looks at
-/// each decision, if it does.
+/// The player: the estimate, what a dollar is worth beside clearing the blind, and how closely it looks at each
+/// decision, if it does.
 #[derive(Clone)]
 pub struct Player {
 	pub estimate: Estimate,
-	pub hand_worth: f32,
+	pub dollar: f32,
 	pub effort: Option<Effort>,
 }
 
 /// Cores scored by the engine at each decision, and plays scored again with the cards thrown along.
 const SCORED: usize = 14;
 const CHECKED: usize = 4;
+/// Dollars that make a discard worth its while before a play that clears the blind anyway.
+const LEAST_GAIN: f32 = 0.25;
 
 /// Every selection of one to five of the first [`WIDTH`] cards with the forced ones, and the part of it that scores
 /// (forced cards included, face-down cards never).
@@ -871,7 +994,7 @@ fn selections(g: &Game, picks: &mut Vec<(u32, u32)>, cores: &mut Vec<Core>) {
 				play: core,
 				hand: kind,
 				estimate,
-				score: 0.0,
+				..Core::default()
 			});
 		}
 	}
@@ -903,6 +1026,13 @@ pub fn assumed<'a>(g: &'a Game, copy: &'a mut Option<Game>, seed: &str) -> &'a G
 }
 
 impl Player {
+	/// What a dollar made in the round of `g` is worth where clearing the blind is worth 1: less near the end of the
+	/// run, when little is left to buy.
+	pub(crate) fn worth_of_a_dollar(&self, g: &Game) -> f32 {
+		let later = PLACES.saturating_sub(place(g) + 1);
+		self.dollar * (later as f32 / 8.0).min(1.0)
+	}
+
 	/// Rates every move worth a look in `g`, whose hidden state is taken as the player may assume it (see
 	/// [`assumed`]), into `w.moves`. Returns the move to make at once if there is one: a play that clears the blind
 	/// for certain, or the only thing left to do.
@@ -921,15 +1051,23 @@ impl Player {
 		let chancy = misprint || any(Joker::Bloodstone) || any(Joker::Space) || g.areas.hand.cards.iter().any(lucky);
 		let hidden = g.areas.hand.cards.iter().any(|c| c.core.face_down);
 		let five = g.blind.active(BlindKind::Psychic) && g.areas.hand.cards.len() >= LONGEST;
-		// What a play scores when every chance effect fails.
-		let sure = |scratch: &mut Scratch, mask: u32| -> f32 {
+		let spoils = Spoils::new(g);
+		let dollar = self.worth_of_a_dollar(g);
+		// Every hand type's best first, then the strongest of the rest.
+		let mut seen = [false; KINDS];
+		cores.sort_by_cached_key(|c| std::mem::replace(&mut seen[c.hand], true));
+		cores.truncate(SCORED);
+		// What a play scores when every chance effect fails, and the money it makes then.
+		let sure = |scratch: &mut Scratch, mask: u32| -> (f32, f32) {
 			let streams = if misprint { 2 } else { 1 };
 			let score = |l| {
 				let copy = scratch.copy(g, l);
 				copy.run.probabilities = 0.0;
-				copy.preview_play(CardMask::from_bits(mask)).unwrap_or(-1.0) as f32
+				let score = copy.preview_hand(CardMask::from_bits(mask)).unwrap_or(-1.0) as f32;
+				(score, (copy.run.dollars - g.run.dollars) as f32)
 			};
-			luck.0[..streams].iter().map(score).fold(f32::MAX, f32::min)
+			let least = luck.0[..streams].iter().map(score).min_by(|a, b| a.0.total_cmp(&b.0));
+			least.expect("a stream")
 		};
 		// How often it clears the blind with them.
 		let clears = |scratch: &mut Scratch, mask: u32| -> f32 {
@@ -942,108 +1080,224 @@ impl Player {
 			};
 			luck.0.iter().filter(hit).count() as f32 / luck.0.len() as f32
 		};
-		// Every hand type's best first, then the strongest of the rest.
-		let mut seen = [false; KINDS];
-		cores.sort_by_cached_key(|c| std::mem::replace(&mut seen[c.hand], true));
-		cores.truncate(SCORED);
-		let mut best: Option<Core> = None;
 		for c in cores.iter_mut() {
-			c.score = sure(scratch, c.play);
-			if best.is_none_or(|b| c.score > b.score) {
-				best = Some(*c);
-			}
+			let (score, money) = sure(scratch, c.play);
+			c.score = score;
+			c.paid = money + spoils.play(c.mask);
 		}
-		let won = 1.0 + self.hand_worth * (p.hands as f32 - 1.0);
-		let done = |mask: u32, hand: usize, worth: f32| Move {
+		let best = cores.iter().max_by(|a, b| a.score.total_cmp(&b.score)).copied();
+		let won = 1.0 + dollar * spoils.hand * (p.hands as f32 - 1.0);
+		let done = |c: &Core, clear: f32, worth: f32| Move {
 			play: true,
-			mask,
+			mask: c.play,
+			core: c.mask,
+			clear,
 			worth,
 			score: 0.0,
-			hand,
+			paid: c.paid,
+			hand: c.hand,
 			made: 0.0,
 		};
-		if let Some(b) = best.filter(|b| b.score >= p.need && !misprint) {
-			return Some(done(b.play, b.hand, won));
+		if !misprint && best.is_some_and(|b| b.score >= p.need) {
+			// The order of face-down jokers is a guess: nothing but the highest score will do.
+			let guess = g.areas.jokers.iter().any(|c| c.core.face_down);
+			let brings = |c: &Core| if guess { 0.0 } else { c.paid + spoils.held(c.play) };
+			let core = cores
+				.iter()
+				.filter(|c| c.score >= p.need)
+				.max_by(|a, b| brings(a).total_cmp(&brings(b)).then(a.score.total_cmp(&b.score)))?;
+			let worth = won + dollar * brings(core);
+			if let Some(first) = self.milk(g, &p, &spoils, picks, core, luck, scratch) {
+				return Some(Move {
+					worth: worth + dollar * first.worth,
+					..first
+				});
+			}
+			return Some(done(core, 1.0, worth));
 		}
 		let made = |thrown: u32, counts: &dyn Fn(usize) -> bool| {
 			let left = cores.iter().filter(|c| c.mask & thrown == 0 && counts(c.hand));
 			left.map(|c| c.score).fold(0.0, f32::max)
 		};
-		let value = |row: Row| {
-			let out = self.estimate.of(&row);
-			1.0 / (1.0 + (-out[0]).exp()) + self.hand_worth * out[1]
+		let value = |out: [f32; 2], bonus: f32| {
+			let clear = 1.0 / (1.0 + (-out[0]).exp());
+			(clear, clear * (1.0 + dollar * bonus) + dollar * spoils.hand * out[1])
 		};
 		moves.clear();
 		if p.discards > 0 {
-			let fresh = p.fresh(p.need, p.discards - 1);
+			let mut draws = Draws::default();
+			let frame = p.frame(p.hands, p.discards - 1, p.need, &mut draws);
+			let shared = self.estimate.shared(&frame);
 			moves.extend(picks.iter().map(|&(mask, _)| {
 				let made = made(mask, &|_| true);
-				let row = p.row(p.after(mask, false), p.hands, p.discards - 1, p.need, made, &fresh);
+				let after = p.after(mask, false);
+				let paid = spoils.discard(mask);
+				let bonus = paid + spoils.held(mask) + spoils.draw * after.1 as f32;
+				let row = p.row(&frame, after, made, &mut draws);
+				let (clear, worth) = value(self.estimate.of(&shared, &row), bonus);
 				Move {
 					play: false,
 					mask,
-					worth: value(row),
+					core: 0,
+					clear,
+					worth,
 					score: 0.0,
+					paid,
 					hand: KINDS,
 					made,
 				}
 			}));
 		}
-		// What playing `hand` for `score` leaves: the boss may bar hands from then on.
-		let after_play = |mask: u32, hand: usize, score: f32, q: &Position<'_>, fresh: &Reach| {
-			let made = made(mask, &|h| !(p.eye && h == hand || p.mouth && h != hand));
-			let need = (p.need - score.max(0.0)).max(1.0);
-			let worth = value(q.row(q.after(mask, true), p.hands - 1, p.discards, need, made, fresh));
+		// What playing `c` with the positions `mask` leaves: the boss may bar hands from then on.
+		let after_play = |mask: u32, c: &Core, q: &Position<'_>, frame: &Frame, shared: &Sums, draws: &mut Draws| {
+			let made = made(mask, &|h| !(p.eye && h == c.hand || p.mouth && h != c.hand));
+			let after = q.after(mask, true);
+			let bonus = c.paid + spoils.held(mask) + spoils.draw * after.1 as f32;
+			let (clear, worth) = value(self.estimate.of(shared, &q.row(frame, after, made, draws)), bonus);
 			Move {
 				play: true,
 				mask,
+				core: c.mask,
+				clear,
 				worth,
-				score,
-				hand,
+				score: c.score,
+				paid: c.paid,
+				hand: c.hand,
 				made,
 			}
 		};
+		let mut draws = Draws::default();
 		if p.hands > 1 {
 			for c in cores.iter().filter(|c| c.score > 0.0 || p.discards == 0) {
 				let mut changed = None;
 				let q = p.barred(c.hand, &mut changed);
-				let fresh = q.fresh((p.need - c.score.max(0.0)).max(1.0), p.discards);
+				draws.aim();
+				let frame = q.frame(
+					p.hands - 1,
+					p.discards,
+					(p.need - c.score.max(0.0)).max(1.0),
+					&mut draws,
+				);
+				let shared = self.estimate.shared(&frame);
 				let with = picks
 					.iter()
 					.filter(|p| p.1 == c.mask && (!five || p.0.count_ones() as usize == LONGEST));
-				moves.extend(with.map(|&(mask, _)| after_play(mask, c.hand, c.score, &q, &fresh)));
+				moves.extend(with.map(|&(mask, _)| after_play(mask, c, &q, &frame, &shared, &mut draws)));
 			}
 		} else if chancy {
 			moves.extend(cores.iter().map(|c| Move {
 				score: c.score,
-				..done(c.play, c.hand, 0.0)
+				..done(c, 0.0, 0.0)
 			}));
 		}
 		if moves.is_empty() {
 			// The last hand does not clear the blind, or every card is face down.
 			let any = picks.iter().map(|p| p.0).max_by_key(|m| m.count_ones()).unwrap_or(1);
-			return Some(best.map_or(done(any, KINDS, 0.0), |b| done(b.play, b.hand, 0.0)));
+			let blind = Core {
+				play: any,
+				hand: KINDS,
+				..Core::default()
+			};
+			return Some(done(&best.unwrap_or(blind), 0.0, 0.0));
 		}
 		// Cards thrown along can matter to the score (steel, held-card jokers), and chance can clear the blind: look
 		// at the best plays again as they are.
 		moves.sort_unstable_by(|a, b| b.worth.total_cmp(&a.worth).then(b.score.total_cmp(&a.score)));
 		for v in moves.iter_mut().filter(|v| v.play).take(CHECKED) {
-			let score = if hidden { v.score } else { sure(scratch, v.mask) };
+			let (score, money) = if hidden {
+				(v.score, v.paid)
+			} else {
+				sure(scratch, v.mask)
+			};
+			let paid = if hidden { money } else { money + spoils.play(v.core) };
+			let cleared = won + dollar * (paid + spoils.held(v.mask));
 			if score >= p.need && !misprint {
-				return Some(done(v.mask, v.hand, won));
+				return Some(Move {
+					clear: 1.0,
+					worth: cleared,
+					paid,
+					..*v
+				});
 			}
-			if p.hands > 1 && (score - v.score).abs() > 0.01 * v.score.abs() {
+			if p.hands > 1 && ((score - v.score).abs() > 0.01 * v.score.abs() || (paid - v.paid).abs() > 0.1) {
+				let core = Core {
+					mask: v.core,
+					hand: v.hand,
+					score,
+					paid,
+					..Core::default()
+				};
 				let mut changed = None;
 				let q = p.barred(v.hand, &mut changed);
-				let fresh = q.fresh((p.need - score.max(0.0)).max(1.0), p.discards);
-				*v = after_play(v.mask, v.hand, score, &q, &fresh);
+				draws.aim();
+				let frame = q.frame(p.hands - 1, p.discards, (p.need - score.max(0.0)).max(1.0), &mut draws);
+				let shared = self.estimate.shared(&frame);
+				*v = after_play(v.mask, &core, &q, &frame, &shared, &mut draws);
 			}
 			if chancy {
 				let hit = clears(scratch, v.mask);
-				v.worth = hit * won + (1.0 - hit) * v.worth;
+				v.clear = hit + (1.0 - hit) * v.clear;
+				v.worth = hit * cleared + (1.0 - hit) * v.worth;
 			}
 		}
 		None
+	}
+
+	/// With the play `core` at hand that clears the blind for certain: a discard to make first because it pays, if it
+	/// leaves that play as good.
+	#[allow(clippy::too_many_arguments)]
+	fn milk(
+		&self,
+		g: &Game,
+		p: &Position<'_>,
+		spoils: &Spoils,
+		picks: &[(u32, u32)],
+		core: &Core,
+		luck: &Luck,
+		scratch: &mut Scratch,
+	) -> Option<Move> {
+		// What is drawn could spoil the play here.
+		let risky = g.blind.active(BlindKind::FinalBell)
+			|| g.areas.jokers.iter().any(|c| {
+				c.core.face_down || c.is_active_joker(Joker::Blackboard) || c.is_active_joker(Joker::RaisedFist)
+			});
+		if p.discards == 0 || risky {
+			return None;
+		}
+		let gain = |mask: u32| {
+			spoils.discard(mask) + spoils.held(mask) - spoils.held(0) + spoils.draw * p.after(mask, false).1 as f32
+		};
+		let idle = picks.iter().filter(|m| m.0 & core.play == 0);
+		let mut worthwhile: Vec<(f32, u32)> = idle.map(|m| (gain(m.0), m.0)).filter(|m| m.0 >= LEAST_GAIN).collect();
+		worthwhile.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+		let old: Vec<_> = g.areas.hand.cards.iter().map(|c| c.core.id).collect();
+		let mut still_clears = |mask: u32| {
+			let copy = scratch.copy(g, luck.first());
+			copy.run.probabilities = 0.0;
+			if copy.step(Action::Discard(CardMask::from_bits(mask))).is_err() {
+				return false;
+			}
+			copy.areas.hand.cards.retain(|c| old.contains(&c.core.id));
+			let mut again = CardMask::EMPTY;
+			for (i, c) in copy.areas.hand.cards.iter().enumerate() {
+				if (0..old.len()).any(|k| core.play >> k & 1 == 1 && old[k] == c.core.id) {
+					again.insert(i);
+				}
+			}
+			copy.preview_play(again).is_ok_and(|score| score as f32 >= p.need)
+		};
+		let &(gain, mask) = worthwhile.iter().take(CHECKED).find(|m| still_clears(m.1))?;
+		Some(Move {
+			play: false,
+			mask,
+			core: 0,
+			clear: 1.0,
+			worth: gain,
+			score: 0.0,
+			paid: spoils.discard(mask),
+			hand: KINDS,
+			made: core.score,
+		})
 	}
 
 	/// The best-rated move. With `noise`, one sampled around it.
@@ -1055,9 +1309,9 @@ impl Player {
 		let key = |m: &Move| match &mut noise {
 			None => m.worth,
 			Some(rng) => {
-				// Gumbel noise on the log-odds: a softmax sample.
+				// Gumbel noise on the log-odds to clear: a softmax sample.
 				let u = ((rng.next_u64() >> 11) as f32 / (1u64 << 53) as f32).clamp(1e-9, 1.0 - 1e-6);
-				let clear = m.worth.clamp(1e-4, 1.0 - 1e-4);
+				let clear = m.clear.clamp(1e-4, 1.0 - 1e-4);
 				(clear / (1.0 - clear)).ln() - 0.25 * (-u.ln()).ln()
 			}
 		};
@@ -1079,7 +1333,8 @@ impl Player {
 			p.need = b.chips;
 			(p.hands, p.discards, p.size) = (b.hands, b.discards, b.size);
 			p.boss = traits(|k| b.boss == Some(k));
-			*out = 1.0 / (1.0 + (-self.estimate.of(&p.start())[0]).exp());
+			let (shared, x) = p.start();
+			*out = 1.0 / (1.0 + (-self.estimate.of(&self.estimate.shared(&shared), &x)[0]).exp());
 		}
 		p.levels
 	}
@@ -1116,7 +1371,7 @@ impl Player {
 				for c in view.areas.hand.cards.iter().filter(|c| !c.core.face_down) {
 					whole.deck.add(Face::of(c, t.flags.smeared));
 				}
-				log(&whole.start());
+				log(&whole.start().1);
 			}
 			let m = match self.effort {
 				Some(effort) => self.look(g, view, t, &luck, seed ^ turn, effort, w),
@@ -1139,14 +1394,9 @@ impl Player {
 				} else {
 					(p.hands, p.discards.saturating_sub(1))
 				};
-				log(&q.row(
-					q.after(m.mask, m.play),
-					hands,
-					discards,
-					need,
-					m.made,
-					&q.fresh(need, discards),
-				));
+				let mut draws = Draws::default();
+				let frame = q.frame(hands, discards, need, &mut draws);
+				log(&q.row(&frame, q.after(m.mask, m.play), m.made, &mut draws));
 			}
 			if m.play {
 				typical = None;
@@ -1171,7 +1421,7 @@ mod tests {
 			.collect();
 		Player {
 			estimate: Estimate::new(&w).unwrap(),
-			hand_worth: 0.004,
+			dollar: 0.004,
 			effort: None,
 		}
 	}

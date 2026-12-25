@@ -1171,7 +1171,7 @@ mod tests {
 			.collect();
 		Player {
 			estimate: Estimate::new(&w).unwrap(),
-			hand_worth: 0.004,
+			dollar: 0.004,
 			effort: None,
 		}
 	}

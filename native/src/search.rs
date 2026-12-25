@@ -5,6 +5,7 @@ use sim::Game;
 use sim::game::Phase;
 
 use crate::odds::{Luck, Move, Player, Typical, Work, assumed};
+use crate::spoils::Spoils;
 
 /// How many moves to try, and on how many deals.
 #[derive(Clone, Copy, Debug)]
@@ -60,6 +61,7 @@ impl Player {
 			return m;
 		}
 		w.moves.sort_unstable_by(|a, b| b.worth.total_cmp(&a.worth));
+		let (spoils, dollar) = (Spoils::new(view), self.worth_of_a_dollar(g));
 		let mut trials: Vec<Trial> = w
 			.moves
 			.iter()
@@ -89,10 +91,14 @@ impl Player {
 				for deal in &deals[from.min(to)..to] {
 					let after = next.get_or_insert_with(|| deal.clone());
 					after.clone_from(deal);
-					let worth = if after.step(trial.m.action()).is_err() {
-						0.0
-					} else {
-						self.stand(after, t, trial.m.play, &mut trial.typical, luck, w)
+					let m = trial.m;
+					let paid = dollar * m.paid;
+					let worth = match after.step(m.action()).map(|()| after.flow.phase) {
+						Err(_) | Ok(Phase::GameOver) => 0.0,
+						Ok(Phase::Round) => (1.0 + paid) * self.stand(after, t, m.play, &mut trial.typical, luck, w),
+						Ok(_) => {
+							1.0 + paid + dollar * (spoils.hand * after.round.hands_left as f32 + spoils.held(m.mask))
+						}
 					};
 					trial.worth.push(worth);
 				}
@@ -109,7 +115,7 @@ impl Player {
 		better.max_by(|a, b| a.0.total_cmp(&b.0)).map_or(own, |(_, t)| t).m
 	}
 
-	/// What `g` is worth to the player: the rating of the best it can do there.
+	/// What `g`, a round, is worth to the player: the rating of the best it can do there.
 	fn stand(
 		&self,
 		g: &Game,
@@ -119,11 +125,6 @@ impl Player {
 		luck: &Luck,
 		w: &mut Work,
 	) -> f32 {
-		match g.flow.phase {
-			Phase::GameOver => return 0.0,
-			Phase::Round => {}
-			_ => return 1.0 + self.hand_worth * g.round.hands_left as f32,
-		}
 		let mut copy = None;
 		// A deal is a guess already; what lies face down in it stays unknown to the player.
 		let view = assumed(g, &mut copy, "stand");
