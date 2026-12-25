@@ -601,6 +601,15 @@ def main() -> None:
             keep("last.pt", *([f"at-{u + 1}.pt"] if (u + 1) % (4 * plan.check) == 0 else []))
     if stop.is_set():
         keep("last.pt")
+    # The players end by themselves: one cut off at work could take others on the same GPU down with it.
+    for q in orders:
+        q.put(None)
+    until = time.time() + 60
+    while any(w.is_alive() for w in workers) and time.time() < until:
+        try:
+            rounds.get(timeout=1)
+        except queue.Empty:
+            pass
 
 
 if __name__ == "__main__":
