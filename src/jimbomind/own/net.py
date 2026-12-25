@@ -37,6 +37,7 @@ class Batch:
     offered: Tensor
     place: Tensor
     came: Tensor
+    hint: Tensor | None = None  # by action, what the network said of where it leads, if it was asked (see `train.hint`)
 
     def __len__(self) -> int:
         return len(self.counts)
@@ -49,11 +50,13 @@ class Batch:
         at = send(i, self.ids.device)
         return Batch(
             self.world[at], self.items[rows], self.ids[rows], self.areas[rows], n, self.offered[at], self.place[at], self.came[at],
+            None if self.hint is None else self.hint[at],
         )
 
     @staticmethod
     def cat(parts: list["Batch"]) -> "Batch":
-        return Batch(*(torch.cat([getattr(p, k) for p in parts]) for k in Batch.__dataclass_fields__))
+        columns = ([getattr(p, k) for p in parts] for k in Batch.__dataclass_fields__)
+        return Batch(*(None if c[0] is None else torch.cat(c) for c in columns))
 
     @staticmethod
     def of(view: dict, device: torch.device) -> "Batch":
@@ -119,13 +122,16 @@ class Net(nn.Module):
         self.weigh = nn.Linear(w, J.EFFECT, bias=False)
         self.scene, self.thing = nn.Linear(w, w), nn.Linear(w, w, bias=False)
         self.change, self.rate = nn.Linear(J.EFFECT + 1, w, bias=False), nn.Linear(w, 2)
+        # How far to go by its own word on where the actions lead.
+        self.heed = nn.Linear(w, 1)
         for table in (self.id, self.area, self.came):
             nn.init.normal_(table.weight, std=0.05)
         for m in (self.verbs, self.acts, self.rate):
             nn.init.normal_(m.weight, std=0.01)
             nn.init.zeros_(m.bias)
-        for m in (self.weigh, self.passing, self.trust, self.strength):
+        for m in (self.weigh, self.passing, self.trust, self.strength, self.heed):
             nn.init.zeros_(m.weight)
+        nn.init.zeros_(self.heed.bias)
         nn.init.constant_(self.passing.bias, 1.5)
         self.register_buffer("seen", (torch.arange(J.TOLD) != J.WEAKEST).float(), persistent=False)
 
@@ -177,6 +183,8 @@ class Net(nn.Module):
         logits = x.new_zeros((n, J.ACTIONS), dtype=torch.float32)
         logits[:, : J.VERBS] = self.verbs(state).float()
         logits[:, J.VERBS : J.VERBS + 2 * longest] = acts.new_zeros(n * longest, 2).index_copy(0, at, acts).view(n, -1)
+        if b.hint is not None:
+            logits = logits + self.heed(state).float().exp() * b.hint
         return logits.masked_fill(~b.offered, -torch.inf), self._chances(b, x), self.strength(x[:, 1]).float()
 
 

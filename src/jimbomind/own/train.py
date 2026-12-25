@@ -60,6 +60,7 @@ class Plan:
     deals: int = 2  # how often one is tried that puts unseen cards on the table
     lead: float = 1.0  # weight of what those looks teach
     heat: float = 0.02  # share of all prizes an action has to promise more for the looks to ask for it e times as often
+    foresee: int = 0  # how often what puts unseen cards on the table is tried before every choice, to heed where actions lead; or not
     clip: float = 0.2
     entropy: float = 0.01
     entropy_end: float = 0.004
@@ -97,7 +98,8 @@ class Rollout:
     what it chose, the log-probability the policy gave that, what came of it by [step, seat], and what the side saw when it
     stopped. `chances` are the chances to pass every blind the network gave all of that, [step, seat, blind] and one row
     more. `looked` tells where every `action` of some decisions leads, those `at` step * seats + seat: the `place` and the
-    `chances` there; `dealt` the same of what other deals would have led to."""
+    `chances` there; `dealt` the same of what other deals would have led to. `hint` holds one row for each decision (see
+    [`hint`])."""
 
     seen: dict[str, Tensor]
     action: Tensor
@@ -107,23 +109,47 @@ class Rollout:
     chances: Tensor
     looked: dict[str, Tensor] | None
     dealt: dict[str, Tensor] | None
+    hint: Tensor | None
+
+
+def choices(view: dict) -> np.ndarray:
+    """The seats that have a choice in a shop or a pack."""
+    return np.flatnonzero((view["global"][:, 1:3].sum(1) > 0) & (view["offered"].sum(1) > 1))
+
+
+def hint(b: Batch, ahead: dict, chances: Tensor, prizes: Tensor, heat: float) -> Tensor:
+    """By action, how much more a run is worth where it leads than after the others offered, `heat` of all prizes as 1. `ahead`
+    are the decisions the actions of those in `b` lead to (see `Table.peek`), `chances` what the network says of them."""
+    seat, action, place, over = (send(torch.from_numpy(ahead[k]), prizes.device) for k in ("seat", "action", "place", "over"))
+    best = torch.maximum(b.place[seat], place)
+    worth = value.paid(best, prizes) + value.worth(chances.float().masked_fill(over[:, None], 0.0), place, best, prizes)
+    total = torch.zeros(len(b), J.ACTIONS, device=prizes.device).index_put_((seat, action), worth, accumulate=True)
+    tries = torch.zeros_like(total).index_put_((seat, action), torch.ones_like(worth), accumulate=True)
+    mean, tried = total / tries.clamp_min(1), tries > 0
+    middle = mean.sum(-1, keepdim=True) / tried.sum(-1, keepdim=True).clamp_min(1)
+    return ((mean - middle) * tried / heat).clamp(-20, 20).half()
 
 
 class Side:
     """Half of a player's seats: while its games play on, the network looks at the other half."""
 
-    def __init__(self, table: "J.Table", pool: ThreadPoolExecutor, net: Net) -> None:
-        self.table, self.pool, self.net = table, pool, net
+    def __init__(self, table: "J.Table", net: Net, plan: Plan, seed: int) -> None:
+        self.table, self.net, self.plan = table, net, plan
+        self.pool, self.dice = ThreadPoolExecutor(1), np.random.default_rng(seed)
         self.device = next(net.parameters()).device
-        self.next = None
+        self.prizes, self.next = prize(plan.rise, self.device), None
         self.arrive(table.observe())
         self.clear()
 
-    def arrive(self, view: dict) -> None:
+    def arrive(self, view: dict, ahead: dict | None = None, chances: Tensor | None = None) -> None:
         self.view, self.batch = view, Batch.of(view, self.device)
+        if ahead:
+            self.batch.hint = hint(self.batch, ahead, chances, self.prizes, self.plan.heat)
+        elif self.plan.foresee:
+            self.batch.hint = torch.zeros(len(self.batch), J.ACTIONS, dtype=torch.half, device=self.device)
 
     def clear(self) -> None:
-        self.views, self.chosen, self.ends, self.looked, self.dealt = [], [], [], [], []
+        self.views, self.chosen, self.ends, self.looked, self.dealt, self.hints = [], [], [], [], [], []
 
     def choose(self) -> np.ndarray:
         """Draws an action for every decision at hand."""
@@ -132,36 +158,45 @@ class Side:
         a = (logits - torch.empty_like(logits).exponential_().log()).argmax(-1)
         self.views.append(self.view)
         self.chosen.append((a, logits.log_softmax(-1).gather(1, a[:, None])[:, 0], passing.sigmoid().half()))
+        if self.plan.foresee:
+            self.hints.append(self.batch.hint)
         return a.cpu().numpy()
 
-    def play(self, actions: np.ndarray, looks: float, deals: int, dice: np.random.Generator) -> None:
-        """Takes the actions, after a look at all actions of `looks` of the decisions in shops and packs."""
-        v, seats, seed = self.view, [], 0
-        if looks:
-            choices = np.flatnonzero((v["global"][:, 1:3].sum(1) > 0) & (v["offered"].sum(1) > 1))
-            seats = dice.choice(choices, min(len(choices), round(looks * len(actions))), replace=False).tolist()
-            seed = int(dice.integers(1 << 62))
+    def peek(self, view: dict, share: float, deals: int) -> dict | None:
+        """Where all actions lead, for `share` of the seats, out of those that have a choice in a shop or a pack."""
+        seats = choices(view)
+        if share < 1:
+            seats = self.dice.choice(seats, min(len(seats), round(share * len(view["counts"]))), replace=False)
+        return self.table.peek(seats.tolist(), int(self.dice.integers(1 << 62)), deals) if len(seats) else None
 
-        def run():
-            looked = self.table.peek(seats, seed, deals) if seats else None
-            return self.table.step(actions), self.table.observe(), looked, self.table.others()
+    def play(self, actions: np.ndarray) -> None:
+        """Takes the actions, after a look at where all actions of some decisions lead."""
+
+        def run() -> tuple:
+            looked = self.peek(self.view, self.plan.looks, self.plan.deals)
+            ends, view = self.table.step(actions), self.table.observe()
+            return ends, view, looked, self.table.others(), self.peek(view, 1.0, self.plan.foresee) if self.plan.foresee else None
 
         self.next = self.pool.submit(run)
 
     def catch_up(self) -> None:
         if self.next is None:
             return
-        ends, view, *more = self.next.result()
+        ends, view, *asked = self.next.result()
         self.next = None
-        there = [(x, to) for x, to in zip(more, (self.looked, self.dealt)) if x and len(x["seat"])]
-        if there:
-            told = judge(self.net, Batch.cat([Batch.of(x, self.device) for x, _ in there])).half()
-            for (x, to), chances in zip(there, told.split([len(x["seat"]) for x, _ in there])):
+        asked = [x if x and len(x["seat"]) else None for x in asked]
+        there = [x for x in asked if x]
+        told = judge(self.net, Batch.cat([Batch.of(x, self.device) for x in there])).half().split([len(x["seat"]) for x in there]) if there else ()
+        told = iter(told)
+        looked, dealt, ahead = ((x, next(told)) if x else None for x in asked)
+        for got, to in ((looked, self.looked), (dealt, self.dealt)):
+            if got:
+                x, chances = got
                 at = len(self.ends) * len(view["counts"]) + x["seat"]
                 # A run that is over gets past nothing more.
                 chances = chances.masked_fill(send(torch.from_numpy(x["over"]), self.device)[:, None], 0.0)
                 to.append({k: torch.from_numpy(x[k]) for k in ("action", "place") if k in x} | {"at": torch.from_numpy(at), "chances": chances})
-        self.arrive(view)
+        self.arrive(view, *(ahead or ()))
         self.ends.append(ends)
 
     def take(self) -> Rollout:
@@ -173,6 +208,7 @@ class Side:
             join(self.views, np.concatenate), torch.cat(action).cpu(), torch.cat(logp).cpu(), join(self.ends, np.stack),
             {k: torch.from_numpy(v) for k, v in self.view.items()},
             torch.stack([*chances, judge(self.net, self.batch).half()]).cpu(), joined(self.looked), joined(self.dealt),
+            torch.cat(self.hints).cpu() if self.hints else None,
         )
         self.clear()
         return out
@@ -184,11 +220,11 @@ def quicken(*nets: Net) -> None:
 
 
 @torch.no_grad()
-def collect(sides: list[Side], steps: int, looks: float = 0.0, deals: int = 1, dice: np.random.Generator | None = None) -> list[Rollout]:
+def collect(sides: list[Side], steps: int) -> list[Rollout]:
     for _ in range(steps):
         for s in sides:
             s.catch_up()
-            s.play(s.choose(), looks, deals, dice)
+            s.play(s.choose())
     return [s.take() for s in sides]
 
 
@@ -216,8 +252,7 @@ def player(
     torch.backends.cuda.matmul.allow_tf32 = True
     net = Net(shape).to(device).requires_grad_(False)
     quicken(net)
-    sides = [Side(t, ThreadPoolExecutor(1), net) for t in tables(plan, estimate, first, record, halvings, skips)]
-    dice = np.random.default_rng(first)
+    sides = [Side(t, net, plan, first + k) for k, t in enumerate(tables(plan, estimate, first, record, halvings, skips))]
     while (order := orders.get()) is not None:
         t = time.time()
         net.load_state_dict(order["net"])
@@ -226,7 +261,7 @@ def player(
             s.table.set_ease(plan.easy, order["halvings"])
             if order["estimate"] is not None:
                 s.table.set_estimate(order["estimate"].numpy())
-        played = collect(sides, plan.steps, plan.looks, plan.deals, dice)
+        played = collect(sides, plan.steps)
         kept = [{k: torch.from_numpy(v) for k, v in s.table.rounds().items()} for s in sides] if record else []
         rounds.put((which, played, kept, max(s.table.dealt() for s in sides), time.time() - t))
 
@@ -247,6 +282,8 @@ class Lesson:
         over, share, plays = (send(r.ends[k], device) for k in ("over", "share", "plays"))
         t, n = over.shape
         self.batch = Batch.of(r.seen, device)
+        if r.hint is not None:
+            self.batch.hint = send(r.hint, device)
         places = torch.cat([self.batch.place, send(r.last["place"], device)]).view(t + 1, n)
         place, chances = places[:-1], send(r.chances, device).float()
         # How well a blind went is mostly luck, which the decisions before it need not learn from.
@@ -377,16 +414,22 @@ def recall(net: Net, anchor: Net, opt: Optimizer, memory: Sequence[dict], plan: 
 @torch.no_grad()
 def check(
     net: Net, estimate: np.ndarray, games: int, device: torch.device, first: int = CHECK_SEEDS, seats: int = 1500, skips: bool = True,
+    plan: Plan | None = None,
 ) -> dict:
     """Plays fixed games by the best-rated action, as many on every deck: wins and games per deck, the mean of the decks'
     win rates, and the mean blind reached."""
-    table = J.Table(min(seats, games), estimate, first, DECKS, games=games, skips=skips)
+    plan = plan or Plan()
+    prizes = prize(plan.rise, device)
+    table = J.Table(min(seats, games), estimate, first, DECKS, games=games, skips=skips, pause=plan.foresee > 0)
     wins, played, places = np.zeros(len(DECKS), int), np.zeros(len(DECKS), int), []
-    left = games
+    left, turn = games, 0
     while left:
-        view = table.observe()
+        view, turn = table.observe(), turn + 1
         live = np.flatnonzero(view["counts"] > 0)
         b = Batch.of(view, device)
+        if plan.foresee and len(seats_ := choices(view)):
+            ahead = table.peek(seats_.tolist(), turn, plan.foresee)
+            b.hint = hint(b, ahead, judge(net, Batch.of(ahead, device)), prizes, plan.heat)
         actions = np.zeros(len(view["counts"]), np.int64)
         with torch.autocast("cuda", torch.bfloat16):
             logits, *_ = net(b.take(torch.from_numpy(live)))
@@ -551,7 +594,7 @@ def main() -> None:
         )
         if (u + 1) % plan.check == 0 or u + 1 == plan.updates:
             t4 = time.time()
-            r = check(average, estimate, plan.check_games, device, skips=u >= plan.skip_after * plan.updates)
+            r = check(average, estimate, plan.check_games, device, skips=u >= plan.skip_after * plan.updates, plan=plan)
             note("check", **done, **r, seconds=time.time() - t4)
             print(f"update {u + 1}  games {done['games']}  win {100 * r['win']:.2f}%  black {100 * r['wins'][4] / r['played'][4]:.1f}%"
                   f"  blinds {r['blinds']:.2f}", flush=True)
