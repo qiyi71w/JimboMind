@@ -78,20 +78,21 @@ pub struct Table {
 	/// ante 1; the others have a made-up build that can stand there.
 	late: f64,
 	relive: f64,
-	/// By ante, the last runs that came to its first shop.
-	past: [Vec<Game>; 9],
+	/// By deck and ante, the last runs that came to its first shop.
+	past: Vec<[Vec<Game>; 9]>,
 }
 
 /// The antes at which late games begin.
 const LATER: std::ops::RangeInclusive<usize> = 3..=8;
-/// Runs remembered for each of them.
-const REMEMBERED: usize = 256;
+/// Runs remembered for each of them on every deck.
+const REMEMBERED: usize = 32;
 
 impl Table {
 	/// Game `k` for a seat, played to its first decision.
 	fn deal(&self, k: u64, desk: &mut Desk) -> Seat {
 		let idle = self.games.is_some_and(|n| k >= n);
-		let back = self.decks[(k % self.decks.len() as u64) as usize];
+		let deck = (k % self.decks.len() as u64) as usize;
+		let back = self.decks[deck];
 		let index = self.first + k;
 		let mut game = Game::new_run(&seed_from_index(index), back, Stake::Gold);
 		let chance = |salt: u64| splitmix64(index ^ splitmix64(salt)) as f64 / u64::MAX as f64;
@@ -99,9 +100,10 @@ impl Table {
 		let halvings = if !late && chance(1) < self.ease.0 { chance(2) * self.ease.1 } else { 0.0 };
 		game.setup.starting_params.ante_scaling *= (-halvings).exp2();
 		if late {
-			let stood = &self.past[LATER.start() + (splitmix64(index ^ splitmix64(4)) % LATER.count() as u64) as usize];
+			let ante = LATER.start() + (splitmix64(index ^ splitmix64(4)) % LATER.count() as u64) as usize;
+			let stood = &self.past[deck][ante];
 			game = if stood.is_empty() || chance(5) >= self.relive {
-				self.begin_late(&game, index, desk)
+				self.begin_late(&game, ante, index, desk)
 			} else {
 				let mut g = stood[(splitmix64(index ^ splitmix64(6)) % stood.len() as u64) as usize].clone();
 				g.resample_hidden(&format!("again{index:x}"));
@@ -128,11 +130,10 @@ impl Table {
 		}
 	}
 
-	/// `new` at the start of a later ante, with the most promising of a few made-up builds. That is made stronger, by
+	/// `new` at the start of ante `ante`, with the most promising of a few made-up builds. That is made stronger, by
 	/// levels for its hand and by changed cards, until its chance to get past the ante is what the draw asks for.
-	fn begin_late(&self, new: &Game, index: u64, desk: &mut Desk) -> Game {
+	fn begin_late(&self, new: &Game, ante: usize, index: u64, desk: &mut Desk) -> Game {
 		let mut r = Xorshift::new(splitmix64(index ^ 0x6c61_7465));
-		let ante = 3 + r.below(6);
 		let asked = 0.15 + 0.8 * r.below(1000) as f32 / 1000.0;
 		let mut best: Option<(f32, Game, Theme)> = None;
 		for _ in 0..4 {
@@ -299,6 +300,7 @@ impl Table {
 			seats: Vec::new(),
 			player,
 			first,
+			past: vec![Default::default(); decks.len()],
 			decks,
 			games,
 			next: seats as u64,
@@ -310,7 +312,6 @@ impl Table {
 			ease,
 			late,
 			relive,
-			past: Default::default(),
 		};
 		table.seats = py.detach(|| {
 			(0..seats)
@@ -380,7 +381,7 @@ impl Table {
 						let next = run.after(a, splitmix64(seed ^ splitmix64(salt)), true, &self.player, desk);
 						(i as i64, a as i64, next.glimpse())
 					};
-					let deals = |a| if run.view.chancy(a) { deals } else { 1 };
+					let deals = |a| if run.chancy(a) { deals } else { 1 };
 					let all = run.view.offered().flat_map(|a| (0..deals(a)).map(move |k| (a, k)));
 					all.map(go).collect::<Vec<_>>()
 				})
@@ -396,13 +397,14 @@ impl Table {
 	}
 
 	/// The decisions the last step would have led to on other deals of the shop, the pack or the hand it brought (see
-	/// [`show`]), told plainly, each with its `seat`. Seats whose step left nothing to chance have none.
+	/// [`show`]), told plainly, each with its `seat` and whether the run would be `over`. Seats whose step left nothing to
+	/// chance have none.
 	fn others<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-		let of = |(i, s): (usize, &'_ Seat)| (0..s.run.others.len()).map(move |_| i as i64);
-		let seats: Vec<i64> = self.seats.iter().enumerate().flat_map(of).collect();
-		let all: Vec<Option<Sight>> = self.seats.iter().flat_map(|s| s.run.others.iter().map(Sight::from)).collect();
+		let others = || self.seats.iter().enumerate().flat_map(|(i, s)| s.run.others.iter().map(move |g| (i as i64, g)));
+		let all: Vec<Option<Sight>> = others().map(|(_, g)| Sight::from(g)).collect();
 		let d = show(py, &all, TOLD)?;
-		d.set_item("seat", seats.to_pyarray(py))?;
+		d.set_item("seat", others().map(|(i, _)| i).collect::<Vec<_>>().to_pyarray(py))?;
+		d.set_item("over", others().map(|(_, g)| g.over).collect::<Vec<_>>().to_pyarray(py))?;
 		Ok(d)
 	}
 
@@ -447,7 +449,7 @@ impl Table {
 			ease: (0.0, 0.0),
 			late: 0.0,
 			relive: 0.0,
-			past: Default::default(),
+			past: Vec::new(),
 		})
 	}
 
@@ -458,8 +460,9 @@ impl Table {
 		if actions.len() != self.seats.len() {
 			return Err(PyValueError::new_err("one action per seat"));
 		}
-		let offers = |s: &Seat, a: i64| s.run.view.offered().any(|i| i as i64 == a);
-		if let Some(i) = (0..actions.len()).find(|&i| !self.seats[i].idle && !offers(&self.seats[i], actions[i])) {
+		// A run that ended before its first decision has none to take.
+		let takes = |s: &Seat, a: i64| s.idle || s.run.over.is_some() || s.run.view.offered().any(|i| i as i64 == a);
+		if let Some(i) = (0..actions.len()).find(|&i| !takes(&self.seats[i], actions[i])) {
 			return Err(PyValueError::new_err(format!("seat {i}: action {} is not offered", actions[i])));
 		}
 		let mut seats = std::mem::take(&mut self.seats);
@@ -506,7 +509,7 @@ impl Table {
 			for (seat, _) in seats.iter().zip(&ends).filter(|(s, e)| e.fought && !e.over && !s.late && s.halvings == 0.0) {
 				let (g, ante) = (&seat.run.game, seat.run.game.run.ante as usize);
 				if g.flow.phase == Phase::Shop && place(g) % 3 == 0 && LATER.contains(&ante) {
-					let past = &mut self.past[ante];
+					let past = &mut self.past[(seat.game % self.decks.len() as u64) as usize][ante];
 					if past.len() < REMEMBERED {
 						past.push(g.clone());
 					} else {

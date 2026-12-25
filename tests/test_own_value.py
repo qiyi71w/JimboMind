@@ -117,6 +117,25 @@ def test_the_luck_of_a_blind_is_kept_from_the_decisions_before_it():
     assert target[0, 0, 3].item() == pytest.approx(0.5)
 
 
+def test_the_luck_of_a_deal_is_kept_from_the_decision_that_brought_it():
+    """The first of two decisions at a blind leads to a shop that is worth more than such shops are on average."""
+    place, share = torch.tensor([[2], [2]]), torch.tensor([[1.0], [0.5]])
+    said = value.reach(torch.rand(3, 1, BLINDS, generator=torch.Generator().manual_seed(4)), torch.tensor([[2], [2], [3]]))
+    luck = torch.zeros(2, 1, BLINDS)
+    luck[0] = 0.1
+    plain, fair = (value.survival(place, share, share < 0, share, share, said, 1.0, x) for x in (None, luck))
+    for a, b in zip(plain, fair):
+        assert torch.allclose(b[0, 0, 2:], a[0, 0, 2:] - 0.1) and torch.equal(b[1], a[1])
+        assert torch.equal(b[0, 0, :2], a[0, 0, :2])
+
+
+def test_the_loss_draws_the_chances_to_the_share_that_passed():
+    logits = torch.tensor([[0.3, -1.0, 2.0], [0.0, 0.0, 0.0]], requires_grad=True)
+    got, past = torch.tensor([[1.0, 0.5, 0.0], [1.0, 1.1, 0.4]]), torch.tensor([[0.5, 0.4, 0.0], [1.1, 0.4, -0.1]])
+    value.passing_loss(logits, got, past).backward()
+    assert torch.allclose(logits.grad, (got * logits.detach().sigmoid() - past) / 2)
+
+
 @pytest.mark.parametrize("tries", [1, 4])
 def test_advantages_add_up_to_the_prize_and_average_to_nothing(chances, tries):
     generator = torch.Generator().manual_seed(3)

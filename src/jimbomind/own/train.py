@@ -10,7 +10,11 @@ import json
 import math
 import os
 import queue
+import signal
+import threading
 import time
+from collections import deque
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -36,6 +40,7 @@ class Plan:
     seats: int = 2048
     steps: int = 16
     minibatch: int = 2048
+    passes: int = 1  # over every rollout
     lr: float = 6e-4  # at the start; then what moves the policy as far as `drift` says
     drift: float = 0.03  # how far an update takes the policy, as a KL divergence, at the start
     drift_end: float = 0.01  # the same later on: ever more games decide on ever smaller steps
@@ -44,6 +49,9 @@ class Plan:
     trace: float = 0.95  # the same for the chances; the rest is what the network says of the next state, every step
     word: float = 0.75  # how far its word for the chance to clear a blind is taken, not the plays, before the blind
     fate: float = 0.5  # weight of learning the chances
+    strength: float = 0.0  # weight of learning how strong the build will be when it gets to each blind
+    again: int = 0  # minibatches more an update, of the last `memory` rollouts: they teach the chances, not the policy
+    memory: int = 8
     redeals: int = 4  # how often what a step brings is dealt again: the mean worth of these deals leaves out its luck
     looks: float = 0.0  # share of the decisions of which every action is tried, to see where it leads
     deals: int = 2  # how often one is tried that puts unseen cards on the table
@@ -61,8 +69,8 @@ class Plan:
     easy: float = 0.5  # share of the others that ask for fewer chips
     halvings: float = 4.0  # how often those halve the chips at most, at the start; then as often as they win `won`
     won: float = 0.5
-    average: float = 0.995  # decay of the averaged weights, per minibatch
-    skip_after: float = 0.0  # share of the updates after which blinds may be skipped
+    average: float = 0.95  # decay of the averaged weights, per update
+    skip_after: float = 1.0  # share of the updates after which blinds may be skipped
     updates: int = 1000
     check: int = 100  # updates between measurements
     check_games: int = 3000
@@ -117,7 +125,7 @@ class Side:
     def choose(self) -> np.ndarray:
         """Draws an action for every decision at hand."""
         with torch.autocast("cuda", torch.bfloat16):
-            logits, passing = self.net(self.batch)
+            logits, passing, _ = self.net(self.batch)
         a = (logits - torch.empty_like(logits).exponential_().log()).argmax(-1)
         self.views.append(self.view)
         self.chosen.append((a, logits.log_softmax(-1).gather(1, a[:, None])[:, 0], passing.sigmoid().half()))
@@ -147,6 +155,8 @@ class Side:
             told = judge(self.net, Batch.cat([Batch.of(x, self.device) for x, _ in there])).half()
             for (x, to), chances in zip(there, told.split([len(x["seat"]) for x, _ in there])):
                 at = len(self.ends) * len(view["counts"]) + x["seat"]
+                # A run that is over gets past nothing more.
+                chances = chances.masked_fill(send(torch.from_numpy(x["over"]), self.device)[:, None], 0.0)
                 to.append({k: torch.from_numpy(x[k]) for k in ("action", "place") if k in x} | {"at": torch.from_numpy(at), "chances": chances})
         self.arrive(view)
         self.ends.append(ends)
@@ -261,6 +271,17 @@ class Lesson:
         # What the decisions teach about the chances to pass, as far as the runs have gone by now.
         past, on = value.survival(place, share, over, passes, goes, said, plan.trace, luck)
         self.got, self.past = (x.flatten(0, 1) for x in value.labels(past, on, place))
+        # The log-odds worked out for each blind when a run stood before it; nothing where that is not known yet.
+        known = self.batch.world[:, J.LIKELY].view(t, n)
+        stands = self.batch.world[:, 0].view(t, n) > 0
+        ahead = torch.full((n, J.PLACES), torch.nan, device=device)
+        self.strong = torch.empty(t, n, J.PLACES, device=device)
+        j = torch.arange(J.PLACES, device=device)
+        for k in reversed(range(t)):
+            ahead = torch.where(over[k][:, None], torch.nan, ahead)
+            ahead = torch.where(j == place[k][:, None], torch.where(stands[k][:, None], known[k][:, None], ahead), torch.where(j < place[k][:, None], torch.nan, ahead))
+            self.strong[k] = ahead
+        self.strong = self.strong.flatten(0, 1)
         # What every action leads to beyond the mean of those offered, where that was looked at.
         self.lead = torch.zeros(t * n, J.ACTIONS, device=device)
         if r.looked:
@@ -273,23 +294,21 @@ class Lesson:
 
 
 def cat(lessons: list[Lesson]) -> dict:
-    out = {k: torch.cat([getattr(v, k) for v in lessons]) for k in ("advantage", "action", "logp", "lead", "got", "past")}
+    out = {k: torch.cat([getattr(v, k) for v in lessons]) for k in ("advantage", "action", "logp", "lead", "got", "past", "strong")}
     out["batch"] = Batch.cat([v.batch for v in lessons])
     return out
 
 
-def step(net: nn.Module, average: nn.Module, opt: Optimizer, loss: Tensor, limit: float, keep: float) -> Tensor:
+def step(net: nn.Module, opt: Optimizer, loss: Tensor, limit: float) -> Tensor:
     opt.zero_grad()
     loss.backward()
     norm = torch.nn.utils.clip_grad_norm_(net.parameters(), limit)
     opt.step()
-    with torch.no_grad():
-        torch._foreach_lerp_(list(average.parameters()), list(net.parameters()), 1 - keep)
     return norm
 
 
-def improve(net: Net, average: Net, opt: Optimizer, d: dict, plan: Plan, entropy: float) -> dict:
-    """One pass over the newest decisions."""
+def improve(net: Net, opt: Optimizer, d: dict, plan: Plan, entropy: float) -> dict:
+    """Learns from the newest decisions."""
     n = len(d["action"])
     free = (d["batch"].offered.sum(-1) > 1).float()  # not where a run only stops
     mean = lambda x: (x * free).sum() / free.sum().clamp_min(1)
@@ -299,13 +318,13 @@ def improve(net: Net, average: Net, opt: Optimizer, d: dict, plan: Plan, entropy
     looked = (lead != 0).any(-1)
     share = looked.float().mean().clamp_min(1 / n)
     size = min(plan.minibatch, n)
-    sums, kls = torch.zeros(7, device=adv.device), []
-    for some in torch.randperm(n).split(size):
+    sums, kls = torch.zeros(8, device=adv.device), []
+    for some in (x for _ in range(plan.passes) for x in torch.randperm(n).split(size)):
         if len(some) < size // 2:
             continue
         i = send(some, adv.device)
         with torch.autocast("cuda", torch.bfloat16):
-            logits, passing = net(d["batch"].take(some))
+            logits, passing, strong = net(d["batch"].take(some))
         logp_all = logits.log_softmax(-1)
         change = logp_all.gather(1, d["action"][i, None])[:, 0] - d["logp"][i]
         ratio, a = change.exp(), adv[i]
@@ -317,14 +336,36 @@ def improve(net: Net, average: Net, opt: Optimizer, d: dict, plan: Plan, entropy
         tilted = (logits.detach() + beyond.clamp(-5, 5)).log_softmax(-1)
         led = ((tilted.exp() * (tilted - logp_all).nan_to_num(0.0)).sum(-1) * looked[i]).sum() / (share * len(some))
         fate = value.passing_loss(passing, d["got"][i], d["past"][i])
-        loss = policy - entropy * spread + plan.lead * led + plan.fate * fate
-        norm = step(net, average, opt, loss, plan.grad, plan.average)
+        there = d["strong"][i]
+        off = nn.functional.smooth_l1_loss(strong, there.nan_to_num(0.0), reduction="none", beta=0.1) * ~there.isnan()
+        off = off.sum() / len(some)
+        loss = policy - entropy * spread + plan.lead * led + plan.fate * fate + plan.strength * off
+        norm = step(net, opt, loss, plan.grad)
         with torch.no_grad():
             kl = ((ratio - 1 - change) * w).sum()  # from the policy that played this, an update ago
-            sums += torch.stack([policy, spread, kl, (((ratio - 1).abs() > plan.clip) * w).sum(), norm, led, fate])
+            sums += torch.stack([policy, spread, kl, (((ratio - 1).abs() > plan.clip) * w).sum(), norm, led, fate, off])
         kls.append(kl)
-    names = ["policy", "entropy", "kl_mean", "clipped", "grad", "led", "fate"]
+    names = ["policy", "entropy", "kl_mean", "clipped", "grad", "led", "fate", "off"]
     return dict(zip(names, (sums / len(kls)).tolist())) | {"kl": float(torch.stack(kls[-4:]).mean())}
+
+
+def recall(net: Net, anchor: Net, opt: Optimizer, memory: Sequence[dict], plan: Plan) -> dict:
+    """Learns the chances from the decisions of earlier rollouts too, with the policy held to what it is now: `anchor`."""
+    anchor.load_state_dict(net.state_dict())
+    sums = torch.zeros(2, device=memory[0]["got"].device)
+    for _ in range(plan.again):
+        d = memory[int(torch.randint(len(memory), ()))]
+        some = torch.randint(len(d["got"]), (plan.minibatch,))
+        i, part = send(some, sums.device), d["batch"].take(some)
+        with torch.autocast("cuda", torch.bfloat16):
+            with torch.no_grad():
+                was = anchor(part)[0].log_softmax(-1)
+            logits, passing, _ = net(part)
+        moved = (was.exp() * (was - logits.log_softmax(-1)).nan_to_num(0.0)).sum(-1).mean()
+        fate = value.passing_loss(passing, d["got"][i], d["past"][i])
+        step(net, opt, plan.fate * fate + moved, plan.grad)
+        sums += torch.stack([fate, moved]).detach()
+    return dict(zip(("recalled", "moved"), (sums / plan.again).tolist()))
 
 
 @torch.no_grad()
@@ -342,7 +383,7 @@ def check(
         b = Batch.of(view, device)
         actions = np.zeros(len(view["counts"]), np.int64)
         with torch.autocast("cuda", torch.bfloat16):
-            logits, _ = net(b.take(torch.from_numpy(live)))
+            logits, *_ = net(b.take(torch.from_numpy(live)))
         actions[live] = logits.argmax(-1).cpu().numpy()
         r = table.step(actions)
         over = r["over"]
@@ -386,6 +427,7 @@ def main() -> None:
     net = Net(shape).to(device)
     # The average of its weights plays the measured games.
     average, opt = copy.deepcopy(net).requires_grad_(False), Optimizer(net, plan.lr, momentum=plan.momentum)
+    anchor, memory = copy.deepcopy(average) if plan.again else None, deque(maxlen=plan.memory)
     parts = {"net": net, "net_average": average, "net_opt": opt}
     for k, v in parts.items():
         if k in kept:
@@ -426,14 +468,24 @@ def main() -> None:
                 if not worker.is_alive():
                     raise SystemExit("the player's process has stopped")
 
+    def keep(*names: str) -> None:
+        # The player is a round ahead: in that, a seat begins one game a step at most.
+        ahead = done | {"dealt": done["dealt"] + plan.steps * (plan.seats // 2)}
+        state = {k: v.state_dict() for k, v in parts.items()} | {"done": ahead, "estimate": torch.from_numpy(estimate)}
+        for name in names:
+            save(args.out / name, shape, state)
+
+    # Asked to stop, it finishes the update at hand and keeps what it has.
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
     best = [torch.zeros(plan.seats // 2, dtype=torch.long, device=device) for _ in range(2)]
     prizes = prize(plan.rise, device)
-    quicken(net, average)
+    quicken(net, average, *([anchor] if anchor else []))
     play_on(done["update"])
-    while done["update"] < plan.updates:
+    while done["update"] < plan.updates and not stop.is_set():
         u = done["update"]
         # A new optimizer begins with small steps.
-        opt.set_lr(done["lr"] * (1.0 if kept else min(1.0, (u + 1) / 20)))
+        opt.set_lr(done["lr"] * min(1.0, (u + 1) / 20))
         t0 = time.time()
         rollouts, blinds_played, begun, played = next_round()
         t1 = time.time()
@@ -449,7 +501,12 @@ def main() -> None:
         d = cat(lessons)
         ends = {k: np.concatenate([r.ends[k].numpy().ravel() for r in rollouts]) for k in rollouts[0].ends}
         t2 = time.time()
-        stats = improve(net, average, opt, d, plan, plan.entropy + (plan.entropy_end - plan.entropy) * u / plan.updates)
+        stats = improve(net, opt, d, plan, plan.entropy + (plan.entropy_end - plan.entropy) * u / plan.updates)
+        if anchor:
+            memory.append({k: d[k] for k in ("batch", "got", "past")})
+            stats |= recall(net, anchor, opt, memory, plan)
+        with torch.no_grad():
+            torch._foreach_lerp_(list(average.parameters()), list(net.parameters()), 1 - plan.average)
         drift = max(plan.drift_end, plan.drift * math.exp(-u / plan.drift_fall))
         done["lr"] = min(max(done["lr"] * min(max((drift / max(stats["kl"], 1e-6)) ** 0.25, 0.8), 1.15), 1e-5), 2e-3)
         t3 = time.time()
@@ -483,12 +540,9 @@ def main() -> None:
             note("check", **done, **r, seconds=time.time() - t4)
             print(f"update {u + 1}  games {done['games']}  win {100 * r['win']:.2f}%  black {100 * r['wins'][4] / r['played'][4]:.1f}%"
                   f"  blinds {r['blinds']:.2f}", flush=True)
-            # The player is a round ahead: in that, a seat begins one game a step at most.
-            ahead = done | {"dealt": done["dealt"] + plan.steps * (plan.seats // 2)}
-            state = {k: v.state_dict() for k, v in parts.items()} | {"done": ahead, "estimate": torch.from_numpy(estimate)}
-            save(args.out / "last.pt", shape, state)
-            if (u + 1) % (4 * plan.check) == 0:
-                save(args.out / f"at-{u + 1}.pt", shape, state)
+            keep("last.pt", *([f"at-{u + 1}.pt"] if (u + 1) % (4 * plan.check) == 0 else []))
+    if stop.is_set():
+        keep("last.pt")
 
 
 if __name__ == "__main__":

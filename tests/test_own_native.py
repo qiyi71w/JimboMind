@@ -84,10 +84,10 @@ def test_some_games_begin_at_a_later_ante(weights):
 
 
 def test_late_games_go_on_from_where_earlier_runs_stood(weights):
-    """Buys whatever it can, which takes one run in ten to ante 3."""
+    """Buys whatever it can, which takes one run in ten to ante 3. Every game is played on the deck its number says."""
     seats = 256
     table = J.Table(seats, weights, 5000, DECKS, skips=False, pause=True, late=0.5, relive=1.0)
-    stood, again, late = {}, 0, np.zeros(seats, bool)
+    stood, again, late, backs = {}, 0, np.zeros(seats, bool), {}
     begun = np.ones(seats, bool)
     for _ in range(100):
         view = table.observe()
@@ -98,20 +98,37 @@ def test_late_games_go_on_from_where_earlier_runs_stood(weights):
         can = np.isin(view["areas"], (2, 5)) & view["offered"][seat, use]
         np.minimum.at(buys, seat[can], use[can])
         late = np.where(begun, view["place"] >= 6, late)
-        # Deck, ante, blind, money and every card on the table.
+        # Ante, blind, money and every card on the table, by deck and blind.
         told = {
-            i: (view["global"][i, 4:37].tobytes(), view["ids"][last[i] - view["counts"][i] : last[i]].tobytes())
+            i: (view["global"][i, 20:37].tobytes(), view["ids"][last[i] - view["counts"][i] : last[i]].tobytes())
             for i in np.flatnonzero((view["global"][:, 1] == 1) & (view["place"] >= 6) & (view["place"] % 3 == 0))
         }
+        where = {i: (int(view["global"][i, 4:20].argmax()), int(view["place"][i])) for i in told}
         for i in told:
             if not late[i]:
-                stood.setdefault(int(view["place"][i]), set()).add(told[i])
+                stood.setdefault(where[i], set()).add(told[i])
         for i in told:
-            if begun[i] and late[i] and int(view["place"][i]) in stood:
-                assert told[i] in stood[int(view["place"][i])]
+            if begun[i] and late[i] and where[i] in stood:
+                assert told[i] in stood[where[i]]
                 again += 1
-        begun = table.step(np.where(buys < J.ACTIONS, buys, view["offered"].argmax(1)))["over"]
+        r = table.step(np.where(buys < J.ACTIONS, buys, view["offered"].argmax(1)))
+        begun = r["over"]
+        for k, back in zip(r["game"][begun] % len(DECKS), r["deck"][begun]):
+            backs.setdefault(int(k), set()).add(int(back))
     assert again > 100
+    assert sorted(map(len, backs.values())) == [1, 1] and backs[0] != backs[1]
+
+
+def test_a_run_taken_up_where_it_is_lost_says_so(weights):
+    table = J.Table(64, weights, 6000, DECKS, skips=False, pause=True)
+    for _ in range(12):
+        table.step(table.observe()["offered"].argmax(1))
+    seats = np.flatnonzero(table.observe()["global"][:, 0] == 1).tolist()
+    on = table.fork(seats, [0] * len(seats), list(range(len(seats))))
+    lost = on.observe()["counts"] == 0
+    assert 0 < lost.sum() < len(seats)
+    r = on.step(on.observe()["offered"].argmax(1))
+    assert r["over"][lost].all() and not r["won"][lost].any() and (r["share"][lost] == 0).all()
 
 
 def test_ranges_of_made_up_builds_share_none_unless_they_meet(weights):
@@ -167,6 +184,9 @@ def test_other_deals_change_what_chance_brought_and_nothing_else(weights):
             alike += tokens(others, k) == tokens(after, i)
             compared += 1
     assert compared > 500 and alike < 0.2 * compared
+    # The deals differ from each other as well.
+    shops = [tokens(others, k) for k in range(len(others["seat"]))]
+    assert sum(a == b for a, b in zip(shops, shops[1:])) < 0.2 * len(shops)
 
 
 def test_chances_are_told_from_the_table_alone(weights):
@@ -174,7 +194,9 @@ def test_chances_are_told_from_the_table_alone(weights):
     from jimbomind.own.net import Batch, Net, Shape
 
     torch.manual_seed(0)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if not torch.cuda.is_available():
+        pytest.skip("states go to the GPU")
+    device = torch.device("cuda")
     net = Net(Shape(32, 1, 2)).to(device)
     for p in net.parameters():
         torch.nn.init.normal_(p, std=0.1)
@@ -185,17 +207,17 @@ def test_chances_are_told_from_the_table_alone(weights):
     batch = Batch.of(table.observe(), device)
     assert (batch.items[:, J.WEAKEST] > 0).any() and (batch.items[:, J.TOLD :] != 0).any()
     with torch.no_grad():
-        logits, chances = net(batch)
+        logits, chances, _ = net(batch)
         assert torch.isfinite(logits).equal(batch.offered)
         # A decision looks the same among others, however long those are, as alone.
         for i in (3, 1000, 2399):
-            one, told = net(batch.take(torch.tensor([i])))
+            one, told, _ = net(batch.take(torch.tensor([i])))
             assert torch.allclose(one[batch.offered[i : i + 1]], logits[i][batch.offered[i]], atol=1e-4)
             assert torch.allclose(told[0], chances[i], atol=1e-4)
         # What acting would change moves the actions' scores; the chances are the same without it.
         batch.items[:, J.TOLD :] += 1.0
         batch.items[:, J.WEAKEST] += 1.0
-        moved, told = net(batch)
+        moved, told, _ = net(batch)
         assert not torch.allclose(moved[batch.offered], logits[batch.offered], atol=1e-2) and torch.equal(told, chances)
         batch.items = batch.items[:, : J.TOLD]
         assert torch.allclose(net.foretell(batch), chances, atol=1e-4)

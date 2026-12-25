@@ -6,7 +6,7 @@
 use std::sync::LazyLock;
 
 use sim::actions::forced_mask;
-use sim::card::{Forced, SuitTest};
+use sim::card::{CardLike, Forced, SuitTest};
 use sim::data::{Back, BlindKind, Edition, Enhancement, HandType, HandType as H, Joker, Rank, Seal, Suit};
 use sim::game::{Phase, Scratch};
 use sim::hand_eval::{self, EvalFlags};
@@ -1121,9 +1121,11 @@ pub fn assumed<'a>(g: &'a Game, copy: &'a mut Option<Game>, seed: &str) -> &'a G
 	copy
 }
 
-/// Whether a joker bares the cards under stones, whose rank and suit nobody has seen.
+/// Whether a joker held or on offer bares the cards under stones, whose rank and suit nobody has seen.
 fn bares(g: &Game) -> bool {
-	g.areas.jokers.iter().any(|c| c.is_active_joker(Joker::Vampire))
+	let a = &g.areas;
+	let offered = a.shop_jokers.iter().chain(&a.pack_cards).filter_map(|c| c.as_card());
+	a.jokers.iter().chain(offered).any(|c| c.is_active_joker(Joker::Vampire))
 }
 
 /// Puts the same card under every stone that could be bared.
@@ -1254,8 +1256,10 @@ impl Player {
 			let left = cores.iter().filter(|c| c.mask & thrown == 0 && counts(c.hand));
 			left.map(|c| c.score).fold(0.0, f32::max)
 		};
+		// Against The Hook nothing is ever certain.
+		let most = if hook { 0.995 } else { 1.0f32 };
 		let value = |out: [f32; 2], bonus: f32| {
-			let clear = 1.0 / (1.0 + (-out[0]).exp());
+			let clear = most.min(1.0 / (1.0 + (-out[0]).exp()));
 			(clear, clear * (1.0 + dollar * bonus) + dollar * spoils.hand * out[1])
 		};
 		moves.clear();
@@ -1371,15 +1375,11 @@ impl Player {
 			}
 			if chancy {
 				let mut hit = clears(scratch, v.mask);
-				if hit == 1.0 {
-					// The few draws looked at do not tell how often it fails. Against The Hook nothing is ever certain.
-					hit -= match (certain(scratch, v.mask), hook) {
-						(true, false) => 0.0,
-						(true, true) => 0.005,
-						(false, _) => 0.5 / luck.0.len() as f32,
-					};
+				if hit == 1.0 && !certain(scratch, v.mask) {
+					// The few draws looked at do not tell how often it fails.
+					hit -= 0.5 / luck.0.len() as f32;
 				}
-				v.clear = hit + (1.0 - hit) * v.clear;
+				v.clear = most.min(hit + (1.0 - hit) * v.clear);
 				v.worth = hit * cleared + (1.0 - hit) * v.worth;
 			}
 		}
@@ -1721,6 +1721,19 @@ mod tests {
 		g.blind.chips = 52.0;
 		let m = player.decide(&g, 3, 0, &mut w);
 		assert!(m.play && (0.99..1.0).contains(&m.clear), "{m:?}");
+		// Not even to an estimate that is sure of the hands left.
+		let mut sure = vec![0.0; Estimate::PARAMETERS];
+		sure[Estimate::PARAMETERS - 2] = 40.0;
+		let sure = Player {
+			estimate: Estimate::new(&sure).unwrap(),
+			..player.clone()
+		};
+		for discards in [0.0, 2.0] {
+			(g.round.hands_left, g.round.discards_left) = (3.0, discards);
+			let m = sure.decide(&g, 3, 0, &mut w);
+			assert!(m.clear < 1.0, "{m:?}");
+		}
+		(g.round.hands_left, g.round.discards_left) = (1.0, 0.0);
 		// 150 need Blackboard, which one red card held turns off unless The Hook takes it.
 		g.inject(Inject::joker(Joker::Blackboard));
 		for (i, c) in g.areas.hand.cards.iter_mut().enumerate() {

@@ -2,6 +2,7 @@
 get past each one that is left."""
 
 from dataclasses import asdict, dataclass
+from pathlib import Path
 
 import torch
 from torch import Tensor, nn
@@ -112,6 +113,7 @@ class Net(nn.Module):
         # The chances, and how far each follows the one worked out for that blind: by its distance, and by the state.
         self.passing, self.trust = nn.Linear(w, J.PLACES), nn.Linear(w, J.PLACES, bias=False)
         self.follow = nn.Parameter(torch.zeros(J.AHEAD))
+        self.strength = nn.Linear(w, J.PLACES)
         # The actions: by the state or their token, and by what they change, which counts for more or less in this state.
         self.verbs, self.acts = nn.Linear(w, J.VERBS), nn.Linear(w, 2)
         self.weigh = nn.Linear(w, J.EFFECT, bias=False)
@@ -122,7 +124,7 @@ class Net(nn.Module):
         for m in (self.verbs, self.acts, self.rate):
             nn.init.normal_(m.weight, std=0.01)
             nn.init.zeros_(m.bias)
-        for m in (self.weigh, self.passing, self.trust):
+        for m in (self.weigh, self.passing, self.trust, self.strength):
             nn.init.zeros_(m.weight)
         nn.init.constant_(self.passing.bias, 1.5)
         self.register_buffer("seen", (torch.arange(J.TOLD) != J.WEAKEST).float(), persistent=False)
@@ -148,7 +150,8 @@ class Net(nn.Module):
         at = send(torch.repeat_interleave(gaps, b.counts) + torch.arange(int(b.counts.sum())), b.ids.device)
         there = torch.arange(STATE + longest, device=b.ids.device) < STATE + send(b.counts, b.ids.device)[:, None]
         tokens = self.id(b.ids) + self.area(b.areas) + self.item(b.items[:, : J.TOLD] * self.seen)
-        body = tokens.new_zeros(n * longest, tokens.shape[-1]).index_copy(0, at, tokens).view(n, longest, -1)
+        width = tokens.shape[-1]
+        body = tokens.new_zeros(n * longest, width).index_copy(0, at, tokens).view(n, longest, width)
         world = self.world(b.world).view(n, STATE, -1).to(tokens.dtype)
         last = (self.came(b.came[:, 0]) + self.id(b.came[:, 1])).to(tokens.dtype)
         x = torch.cat([world[:, :1], world[:, 1:] + last[:, None], body], 1)
@@ -174,8 +177,11 @@ class Net(nn.Module):
         logits = x.new_zeros((n, J.ACTIONS), dtype=torch.float32)
         logits[:, : J.VERBS] = self.verbs(state).float()
         logits[:, J.VERBS : J.VERBS + 2 * longest] = acts.new_zeros(n * longest, 2).index_copy(0, at, acts).view(n, -1)
-        return logits.masked_fill(~b.offered, -torch.inf), self._chances(b, x)
+        return logits.masked_fill(~b.offered, -torch.inf), self._chances(b, x), self.strength(x[:, 1]).float()
 
 
-def save(path, shape: Shape, state: dict) -> None:
-    torch.save({"shape": asdict(shape), **state}, path)
+def save(path: Path, shape: Shape, state: dict) -> None:
+    """In one go: whoever reads the file finds all of it."""
+    part = path.with_suffix(".part")
+    torch.save({"shape": asdict(shape), **state}, part)
+    part.replace(path)

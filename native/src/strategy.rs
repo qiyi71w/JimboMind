@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use sim::card::{AnyCard, Card, CardLike, Forced, Kind, Sticker, SuitTest};
 use sim::data::{
-	BlindKind, Booster, Edition, Enhancement, HandType, Joker, PackKind, Rank, Spectral, Suit, Tarot, VoucherSet,
+	BlindKind, Booster, Edition, Enhancement, HandType, Joker, PackKind, Rank, Spectral, Suit, TagKind, Tarot,
+	VoucherSet,
 };
 use sim::game::{Blind, BlindSlot, HandLevels, Limits, Phase, Round, State};
 use sim::rng::{PseudoRandom, splitmix64};
@@ -143,12 +144,6 @@ impl View {
 
 	pub fn offered(&self) -> impl Iterator<Item = usize> + '_ {
 		self.acts.iter().map(|&(i, _)| usize::from(i))
-	}
-
-	/// Whether chance decides what the action `index` brings to the table: a new shop, the cards of a pack.
-	pub fn chancy(&self, index: usize) -> bool {
-		let act = self.acts.iter().find(|&&(i, _)| usize::from(i) == index);
-		matches!(act, Some((_, Act::Game(Action::Reroll | Action::OpenBooster(_)))))
 	}
 }
 
@@ -439,17 +434,22 @@ fn against(
 		(t.total(), chance[0])
 	};
 	if boss == BlindKind::FinalHeart && !jokers.is_empty() {
-		// Every hand disables another joker, whichever.
+		// Every hand disables another joker, whichever still does something; the only one it always can.
 		let perished = |c: &Card| matches!(c.ability.sticker, Some(Sticker::Perishable { tally }) if tally <= 0.0);
-		let mut without = |k: usize| {
+		let mut without = |out: Option<usize>| {
 			let set = |stage: &mut Game| {
 				for (i, c) in stage.areas.jokers.iter_mut().enumerate() {
-					c.core.debuff = i == k || perished(c);
+					c.core.debuff = out == Some(i) || perished(c);
 				}
 			};
 			tried(&set, blind).1
 		};
-		return ((0..jokers.len()).map(&mut without).sum::<f32>() / jokers.len() as f32, None);
+		let open: Vec<usize> = (0..jokers.len()).filter(|&k| jokers.len() == 1 || !perished(&jokers[k])).collect();
+		let chance = match open.len() {
+			0 => without(None),
+			n => open.into_iter().map(|k| without(Some(k))).sum::<f32>() / n as f32,
+		};
+		return (chance, None);
 	}
 	let (mut best, mut sale) = (tried(&|stage| oppose(stage, boss), blind), None);
 	if boss == BlindKind::FinalLeaf {
@@ -920,14 +920,15 @@ pub struct Run {
 	pub record: bool,
 	/// Whether skipping a blind is offered.
 	pub skips: bool,
-	/// Whether to stop where a blind is chosen, even with nothing to decide: what the run is worth there tells the
-	/// decisions before the blind apart from the luck in it.
+	/// Whether to stop where a blind is chosen and before the hand dealt is played, even with nothing to decide: what
+	/// the run is worth there tells the decisions before the blind apart from the luck in it.
 	pub pause: bool,
 	/// Whether views only say what is on the table, not what acting on it would change: that takes most of the work.
 	pub plain: bool,
 	/// Plays of each blind at most: the run goes on from one that cleared it, for the share of those that did.
 	pub tries: u32,
-	/// The game before the blind was chosen, for playing it several times.
+	/// The game before the blind was chosen, for playing it several times, as long as nothing was decided on the hand
+	/// dealt.
 	eve: Option<Game>,
 	memo: Memo,
 	/// The estimated chance to clear the next blind, as last looked at.
@@ -998,11 +999,25 @@ impl Run {
 		run
 	}
 
+	/// Whether chance decides what the action `index` brings to the table: a new shop, the cards of a pack, a boss.
+	pub fn chancy(&self, index: usize) -> bool {
+		use TagKind as T;
+		let act = self.view.acts.iter().find(|&&(i, _)| usize::from(i) == index);
+		match act {
+			Some((_, Act::Game(Action::Reroll | Action::OpenBooster(_) | Action::RerollBoss))) => true,
+			Some((_, Act::Game(Action::SkipBlind))) => {
+				let b = &self.game.blind_select;
+				let tag = b.on_deck.and_then(|slot| b.skip_tags.of(slot));
+				tag.is_some_and(|t| matches!(t, T::Standard | T::Charm | T::Meteor | T::Buffoon | T::Ethereal | T::Boss))
+			}
+			_ => false,
+		}
+	}
+
 	/// Whether chance decides what the decision after the action `index` is about: also the hand something held may be
 	/// used on.
 	fn reveals(&self, index: usize) -> bool {
-		let plans = || self.game.areas.consumables.iter().any(|c| takes_cards(c.kind));
-		self.view.chancy(index) || index == 0 && self.game.flow.phase == Phase::BlindSelect && plans()
+		self.chancy(index) || index == 0 && self.game.flow.phase == Phase::BlindSelect && self.has_plans()
 	}
 
 	/// The seeds of this decision's other deals: the run's own choices stay what they are without them.
@@ -1068,8 +1083,8 @@ impl Run {
 
 	/// Plays the blind chosen, up to `tries` times on hidden cards dealt anew each time.
 	fn fight(&mut self, player: &Player, desk: &mut Desk) {
-		// A consumable used on the hand dealt fixes that hand; else every play begins with its own.
-		let eve = self.eve.take().filter(|_| !self.settled);
+		// The hand something was decided on stays; else every play begins with its own.
+		let eve = self.eve.take();
 		self.settled = false;
 		let seed = self.next_seed();
 		// More plays the less certain the outcome.
@@ -1122,6 +1137,9 @@ impl Run {
 		let jokers = |g: &Game| g.areas.jokers.iter().map(|c| c.core.id).collect::<Vec<_>>();
 		let before = jokers(&self.game);
 		self.settled |= matches!(act, Act::Play);
+		if self.game.flow.phase == Phase::Round {
+			self.eve = None;
+		}
 		match act {
 			Act::Game(Action::SelectBlind) if self.tries > 1 => self.eve = Some(self.game.clone()),
 			Act::Game(Action::SkipBlind) => self.passed += self.weight,
@@ -1170,7 +1188,11 @@ impl Run {
 					match self.view.acts[..] {
 						[] => self.over = Some(false),
 						// Learning takes the blinds one at a time.
-						[(_, only)] if !(self.pause && (self.share.is_some() || self.game.flow.phase == Phase::BlindSelect)) => {
+						[(_, only)]
+							if !(self.pause
+								&& (self.share.is_some()
+									|| matches!(self.game.flow.phase, Phase::BlindSelect | Phase::Round))) =>
+						{
 							self.apply(only, desk);
 						}
 						_ => return,
@@ -1180,16 +1202,11 @@ impl Run {
 		}
 	}
 
-	/// Whether something held could be used on the hand just dealt.
+	/// Whether something held could be used on the hand of the blind faced.
 	fn has_plans(&self) -> bool {
-		self.game.areas.consumables.iter().any(|c| takes_cards(c.kind))
-			|| self.game.blind.is_boss()
-				&& self
-					.game
-					.areas
-					.jokers
-					.iter()
-					.any(|c| c.is_active_joker(Joker::Luchador))
+		let a = &self.game.areas;
+		a.consumables.iter().any(|c| takes_cards(c.kind))
+			|| facing(&self.game) == BlindSlot::Boss && a.jokers.iter().any(|c| c.is_active_joker(Joker::Luchador))
 	}
 
 	/// Builds the view of the decision at hand.
@@ -1514,7 +1531,7 @@ fn aim(scene: &Scene<'_>, kind: Kind, pack: bool, index: u8, view: &mut View, de
 				for i in targets.indices() {
 					draw_face(&hand[i], 1.0 / n as f32, &mut x[face.clone()]);
 				}
-				x[22] = n as f32 / 3.0;
+				x[21] = n as f32 / 3.0;
 				let a = if pack {
 					Action::PickPackCard { index, targets }
 				} else {
@@ -1539,7 +1556,7 @@ fn aim(scene: &Scene<'_>, kind: Kind, pack: bool, index: u8, view: &mut View, de
 				}
 				draw_face(&hand[to], 1.0, &mut x[face.clone()]);
 				draw_face(&hand[from], -0.5, &mut x[face]);
-				x[22] = 1.0;
+				x[21] = 1.0;
 				Act::Copy {
 					pack,
 					index,
@@ -1790,7 +1807,126 @@ mod tests {
 		assert!(n > 1000 && deepest >= 4, "{n} decisions, ante {deepest}");
 	}
 
-	/// A plain view says the same of what is on the table and offers the same actions.
+	/// What Vampire on sale would score with stays the same whatever lies under the stones.
+	#[test]
+	fn a_view_ignores_what_lies_under_stones() {
+		let (player, mut desk) = (player(), Desk::default());
+		let mut g = Game::new_run("STONES", Back::Red, Stake::Gold);
+		for hand in HandType::ALL {
+			g.hands.level_up(hand, 30.0);
+		}
+		g.inject(Inject::joker(Joker::Splash));
+		let mut run = Run::new(g, 1);
+		run.advance(&player, &mut desk);
+		run.act(0, &player, &mut desk);
+		assert_eq!(run.game.flow.phase, Phase::Shop);
+		run.game.inject(Inject::joker(Joker::Vampire));
+		let mut vampire = run.game.areas.jokers.pop().unwrap();
+		vampire.core.cost = 1.0;
+		run.game.areas.shop_jokers[0] = AnyCard::Card(vampire);
+		let mut view = |k: usize| {
+			let mut g = run.game.clone();
+			for (i, c) in g.areas.deck.iter_mut().enumerate().filter(|(i, _)| i % 2 == 0) {
+				c.enhancement = Enhancement::Stone;
+				(c.rank, c.suit) = (Rank::ALL[(i + 5 * k) % 13], Suit::ALL[(i + k) % 4]);
+			}
+			let mut run = Run::new(g, 1);
+			run.look(&player, &mut desk);
+			let sale = run.view.tokens.iter().find(|t| t.id == Joker::Vampire.index() as u16).expect("Vampire is on sale");
+			assert_eq!(sale.x[side(0)][1], 1.0);
+			(run.view.global, run.view.tokens.iter().map(|t| t.x).collect::<Vec<_>>())
+		};
+		let first = view(0);
+		for k in 1..6 {
+			assert!(view(k) == first, "{k}");
+		}
+	}
+
+	/// What is done with the hand dealt stays done, however often the blind is played.
+	#[test]
+	fn a_blind_played_again_keeps_what_was_done_with_its_hand() {
+		let (player, mut desk) = (player(), Desk::default());
+		let (mut used, mut sold) = (0, 0);
+		for seed in 0..12 {
+			let mut g = Game::new_run(&format!("DONE{seed}"), Back::Red, Stake::Gold);
+			for hand in HandType::ALL {
+				g.hands.level_up(hand, 30.0);
+			}
+			let mut other = g.clone();
+			g.inject(Inject::Consumable {
+				card: Consumable::Tarot(Tarot::Chariot),
+				edition: None,
+			});
+			other.inject(Inject::joker(Joker::Luchador));
+			for slot in [BlindSlot::Small, BlindSlot::Big] {
+				other.blind_select.states[slot] = sim::game::BlindStatus::Defeated;
+			}
+			other.blind_select.states[BlindSlot::Boss] = sim::game::BlindStatus::Select;
+			other.blind_select.on_deck = Some(BlindSlot::Boss);
+			for (g, use_) in [(g, true), (other, false)] {
+				let mut run = Run::new(g, seed);
+				(run.tries, run.pause, run.skips) = (4, true, false);
+				run.advance(&player, &mut desk);
+				run.act(0, &player, &mut desk);
+				assert_eq!(run.game.flow.phase, Phase::Round);
+				let act = run.view.acts.iter().find(|(_, a)| match a {
+					Act::Game(Action::UseConsumable { .. }) => use_,
+					Act::Game(Action::SellJoker(_)) => !use_,
+					_ => false,
+				});
+				let index = usize::from(act.expect("something to do with the hand").0);
+				run.act(index, &player, &mut desk);
+				assert_eq!(run.plays, 4, "a blind of an uncertain end");
+				if run.over.is_some() {
+					continue;
+				}
+				let a = &run.game.areas;
+				if use_ {
+					let steel = a.deck.iter().filter(|c| c.enhancement == Enhancement::Steel).count();
+					assert_eq!((steel, a.consumables.len()), (1, 0));
+					used += 1;
+				} else {
+					assert!(a.jokers.is_empty());
+					sold += 1;
+				}
+			}
+		}
+		assert!(used > 6 && sold > 6, "{used} {sold}");
+	}
+
+	/// Other deals show what a step brought by luck: the hand something held can be used on, and packs from tags as well.
+	#[test]
+	fn whatever_chance_brings_is_dealt_again() {
+		let (player, mut desk) = (player(), Desk::default());
+		let new = |tag: TagKind| {
+			let mut g = Game::new_run("AGAIN", Back::Red, Stake::Gold);
+			g.blind_select.skip_tags.small = Some(tag);
+			g
+		};
+		let mut others = |mut g: Game, skip: bool| {
+			g.run.dollars = 20.0;
+			let mut run = Run::new(g, 1);
+			(run.pause, run.redeals) = (true, 3);
+			run.advance(&player, &mut desk);
+			let act = run.view.acts.iter().find(|(i, a)| if skip { matches!(a, Act::Game(Action::SkipBlind)) } else { *i == 0 });
+			let index = usize::from(act.unwrap().0);
+			run.act(index, &player, &mut desk);
+			run.others.iter().filter(|g| !g.over).count()
+		};
+		for tag in [TagKind::Charm, TagKind::Meteor, TagKind::Buffoon, TagKind::Standard, TagKind::Ethereal, TagKind::Boss] {
+			assert_eq!(others(new(tag), true), 3, "{tag:?}");
+		}
+		assert_eq!(others(new(TagKind::Economy), true), 0);
+		let mut g = new(TagKind::Economy);
+		g.inject(Inject::Consumable {
+			card: Consumable::Tarot(Tarot::Death),
+			edition: None,
+		});
+		assert_eq!(others(g, false), 3);
+	}
+
+	/// A plain view says the same of what is on the table and offers the same actions, but for the joker that makes room
+	/// for another.
 	#[test]
 	fn a_plain_view_leaves_out_only_what_acts_would_change() {
 		let mut n = 0;
@@ -1890,6 +2026,15 @@ mod tests {
 		};
 		let (one, two) = (pair([Joker::FourFingers, Joker::Joker]), pair([Joker::Joker, Joker::FourFingers]));
 		assert!((one - two).abs() < 1e-6, "{one} {two}");
+		// A joker that has perished already is none it can take away: the other one is, as if it were alone.
+		let mut two = Game::new_run("LAST", Back::Red, Stake::Gold);
+		for joker in [Joker::Jolly, Joker::Cavendish] {
+			two.inject(Inject::joker(joker));
+		}
+		two.areas.jokers[0].ability.sticker = Some(Sticker::Perishable { tally: 0.0 });
+		two.areas.jokers[0].core.debuff = true;
+		two.blind_select.boss = BlindKind::FinalHeart;
+		assert_eq!(chance(&two)[2], chance(&g)[2]);
 
 		g.inject(Inject::joker(Joker::Joker));
 		g.blind_select.boss = BlindKind::FinalLeaf;
@@ -1916,14 +2061,16 @@ mod tests {
 				if !matches!(run.game.flow.phase, Phase::Shop | Phase::Pack) {
 					return;
 				}
-				let now = power(&run.game, player, desk, &luck).0;
+				let mut copy = None;
+				let g = assumed(&run.game, &mut copy, "look");
+				let now = power(g, player, desk, &luck).0;
 				for &(index, act) in &run.view.acts {
 					let Some(k) = usize::from(index).checked_sub(VERBS) else { continue };
 					let x = &run.view.tokens[k / 2].x[side(k % 2)];
 					if x[1] != 1.0 {
 						continue;
 					}
-					let mut other = Run::new(run.game.clone(), run.seed);
+					let mut other = Run::new(g.clone(), run.seed);
 					other.apply(act, desk);
 					let then = power(&other.game, player, desk, &luck).0;
 					let stated: Vec<f32> = x[2..2 + LEVELS + AHEAD].to_vec();
