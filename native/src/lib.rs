@@ -7,7 +7,9 @@ mod spoils;
 mod strategy;
 mod table;
 
-use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadwriteArray2, PyReadwriteArray3, ToPyArray};
+use numpy::{
+	PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadwriteArray2, PyReadwriteArray3, PyUntypedArrayMethods, ToPyArray,
+};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -77,22 +79,23 @@ impl Arena {
 		mut specs: PyReadwriteArray3<'_, i32>,
 		mut hctx: PyReadwriteArray2<'_, i32>,
 	) -> PyResult<()> {
+		let n = self.envs.len();
+		let shapes = [
+			(obs.shape(), &[n, OBS_SIZE][..]),
+			(sel.shape(), &[n, SEL_F]),
+			(masks.shape(), &[n, N_ACTIONS]),
+			(specs.shape(), &[n, N_SEL_VERBS, SPEC_WIDTH]),
+			(hctx.shape(), &[n, HS_CTX]),
+		];
+		if let Some((is, should)) = shapes.iter().find(|(is, should)| is != should) {
+			return Err(bad(format!("an observation array of shape {is:?} instead of {should:?}")));
+		}
 		let obs = obs.as_slice_mut()?;
 		let sel = sel.as_slice_mut()?;
 		let masks = masks.as_slice_mut()?;
 		let specs = specs.as_slice_mut()?;
 		let hctx = hctx.as_slice_mut()?;
 		let envs = &mut self.envs;
-		let sizes = [
-			(obs.len(), OBS_SIZE),
-			(sel.len(), SEL_F),
-			(masks.len(), N_ACTIONS),
-			(specs.len(), N_SEL_VERBS * SPEC_WIDTH),
-			(hctx.len(), HS_CTX),
-		];
-		if sizes.iter().any(|&(len, row)| len != envs.len() * row) {
-			return Err(bad("observation arrays of another size"));
-		}
 		py.detach(|| {
 			envs.par_iter_mut()
 				.zip(obs.par_chunks_mut(OBS_SIZE))
@@ -112,12 +115,13 @@ impl Arena {
 		actions: PyReadonlyArray1<'py, i32>,
 		picks: PyReadonlyArray2<'py, i32>,
 	) -> PyResult<Bound<'py, PyDict>> {
+		let n = self.envs.len();
+		if actions.shape() != [n] || picks.shape() != [n, MAX_PICKS] {
+			return Err(bad("one action and one row of picks per env"));
+		}
 		let actions = actions.as_slice()?;
 		let picks = picks.as_slice()?;
 		let envs = &mut self.envs;
-		if actions.len() != envs.len() || picks.len() != envs.len() * MAX_PICKS {
-			return Err(bad("one action and one row of picks per env"));
-		}
 		let infos: Vec<BalStepInfo> = py.detach(|| {
 			envs.par_iter_mut()
 				.zip(actions)
@@ -254,5 +258,8 @@ fn jimbomind_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
 	m.add("PLACES", strategy::PLACES)?;
 	m.add("ROUND", strategy::ROUND)?;
 	m.add("WAYS", strategy::WAYS)?;
+	m.add("LIKELY", strategy::LIKELY)?;
+	m.add("AHEAD", strategy::AHEAD)?;
+	m.add("EFFECT", strategy::EFFECT)?;
 	Ok(())
 }

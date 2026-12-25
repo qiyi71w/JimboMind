@@ -22,7 +22,7 @@ pub const GLOBAL: usize = 256;
 pub const AHEAD: usize = 6;
 /// What an action would change: whether it is offered, whether its effect is known, the typical scores, the chances
 /// ahead, the money.
-const EFFECT: usize = 2 + LEVELS + AHEAD + 3;
+pub const EFFECT: usize = 2 + LEVELS + AHEAD + 3;
 const PLAIN: usize = 23;
 const FACE: usize = 29;
 pub const ITEM: usize = PLAIN + FACE + 2 * EFFECT;
@@ -34,6 +34,8 @@ pub const ACTIONS: usize = VERBS + 2 * TOKENS;
 pub const PLACES: usize = 24;
 /// The global input that says a blind is about to be played.
 pub const ROUND: usize = 3;
+/// The global input from which on the log-odds to clear the blinds ahead are stated.
+pub const LIKELY: usize = 83;
 /// Ways a decision was come to: by nothing before it, by a verb in one of four phases, by either action on a token.
 pub const WAYS: usize = 1 + 4 * VERBS + 2 * AREAS;
 
@@ -138,6 +140,12 @@ impl View {
 	pub fn offered(&self) -> impl Iterator<Item = usize> + '_ {
 		self.acts.iter().map(|&(i, _)| usize::from(i))
 	}
+
+	/// Whether chance decides what the action `index` brings to the table: a new shop, the cards of a pack.
+	pub fn chancy(&self, index: usize) -> bool {
+		let act = self.acts.iter().find(|&&(i, _)| usize::from(i) == index);
+		matches!(act, Some((_, Act::Game(Action::Reroll | Action::OpenBooster(_)))))
+	}
 }
 
 /// How strong the build is: typical scores as binary logarithms and the chances to clear the blinds ahead.
@@ -186,10 +194,10 @@ impl Build {
 	}
 
 	/// The build on `stage`, as [`set_stage`] sets it.
-	fn on(stage: &Game, blinds: &[Ahead; AHEAD], known: &[(Build, Power, Typical)]) -> Build {
+	fn on(stage: &Game, blinds: &[Ahead; AHEAD], known: &[Arc<Known>]) -> Build {
 		let a = &stage.areas;
 		let (all, n) = (|| a.deck.iter().chain(&a.hand.cards), a.deck.len() + a.hand.cards.len());
-		let mut decks = known.iter().map(|(b, ..)| &b.cards);
+		let mut decks = known.iter().map(|k| &k.0.cards);
 		let deck = decks.find(|c| c.len() == n && c.iter().eq(all()));
 		Build {
 			cards: deck.map_or_else(|| Arc::new(all().copied().collect()), Arc::clone),
@@ -223,9 +231,12 @@ impl Build {
 /// would lead to stays as it was: after a reroll all that is still on offer, after a purchase the build it promised.
 #[derive(Default)]
 struct Memo {
-	last: Vec<(Build, Power, Typical)>,
-	now: Vec<(Build, Power, Typical)>,
+	last: Vec<Arc<Known>>,
+	now: Vec<Arc<Known>>,
 }
+
+/// A build with its power and typical scores.
+struct Known(Build, Power, Typical);
 
 impl Memo {
 	fn turn(&mut self) {
@@ -234,7 +245,7 @@ impl Memo {
 	}
 
 	fn find(&mut self, stage: &Game, blinds: &[Ahead; AHEAD]) -> Option<(Power, Typical)> {
-		let known = |k: &(Build, Power, Typical)| k.0.is(stage, blinds);
+		let known = |k: &Arc<Known>| k.0.is(stage, blinds);
 		let at = self.now.iter().position(known).or_else(|| {
 			let at = self.last.iter().position(known)?;
 			self.now.push(self.last.swap_remove(at));
@@ -340,7 +351,16 @@ fn bends(boss: BlindKind) -> bool {
 	use BlindKind as B;
 	matches!(
 		boss,
-		B::Arm | B::Flint | B::Club | B::Goad | B::Head | B::Window | B::Plant | B::Pillar | B::FinalLeaf
+		B::Arm
+			| B::Flint
+			| B::Club
+			| B::Goad
+			| B::Head
+			| B::Window
+			| B::Plant
+			| B::Pillar
+			| B::FinalLeaf
+			| B::FinalHeart
 	)
 }
 
@@ -377,28 +397,74 @@ fn power(g: &Game, player: &Player, desk: &mut Desk, luck: &PseudoRandom) -> (Po
 	let build = Build::on(stage, &blinds, &desk.memo.now);
 	let t = Typical::new(stage, luck, &mut desk.work.scratch);
 	let mut ahead = [1.0; AHEAD];
-	let rate = |stage: &mut Game, t: &Typical, blinds: &[Ahead], ahead: &mut [f32]| {
-		stage.areas.deck.append(&mut stage.areas.hand.cards);
-		player.ahead(stage, t, blinds, ahead)
-	};
-	let levels = rate(stage, &t, &blinds, &mut ahead);
-	for (blind, ahead) in blinds.chunks(1).zip(ahead.chunks_mut(1)) {
-		if let Some(boss) = blind[0].boss.filter(|&b| bends(b)) {
-			let stage = set_stage(g, &mut desk.stage);
-			oppose(stage, boss);
-			let t = Typical::new(stage, luck, &mut desk.work.scratch);
-			rate(stage, &t, blind, ahead);
+	let levels = rate(player, stage, &t, &blinds, &mut ahead);
+	for (blind, ahead) in blinds.iter().zip(&mut ahead) {
+		if let Some(boss) = blind.boss.filter(|&b| bends(b)) {
+			*ahead = against(g, boss, blind, player, desk, luck).0;
 		}
 	}
 	let power = Power { levels, ahead };
-	desk.memo.now.push((build, power, t));
+	desk.memo.now.push(Arc::new(Known(build, power, t)));
 	(power, t)
+}
+
+/// The chances against `blinds` with the deck of `stage` and the typical scores `t`.
+fn rate(player: &Player, stage: &mut Game, t: &Typical, blinds: &[Ahead], ahead: &mut [f32]) -> [f32; LEVELS] {
+	stage.areas.deck.append(&mut stage.areas.hand.cards);
+	player.ahead(stage, t, blinds, ahead)
+}
+
+/// The chance of the build of `g` to clear the `blind` of a `boss` that changes what hands score. The debuff of Verdant
+/// Leaf ends when a joker is sold: also the joker to sell, if that is the better way.
+fn against(
+	g: &Game,
+	boss: BlindKind,
+	blind: &Ahead,
+	player: &Player,
+	desk: &mut Desk,
+	luck: &PseudoRandom,
+) -> (f32, Option<usize>) {
+	let n = g.areas.jokers.len();
+	let mut typical = |set: &dyn Fn(&mut Game)| {
+		let stage = set_stage(g, &mut desk.stage);
+		set(stage);
+		Typical::new(stage, luck, &mut desk.work.scratch)
+	};
+	let (mut blind, mut sale) = (*blind, None);
+	let t = if boss == BlindKind::FinalHeart && n > 0 {
+		// With every hand another joker is disabled.
+		let perished = |c: &Card| matches!(c.ability.sticker, Some(Sticker::Perishable { tally }) if tally <= 0.0);
+		let without = |k: usize| {
+			typical(&|stage| {
+				for (i, c) in stage.areas.jokers.iter_mut().enumerate() {
+					c.core.debuff = i == k || perished(c);
+				}
+			})
+		};
+		Typical::mean(&(0..n).map(without).collect::<Vec<_>>())
+	} else {
+		let mut best = typical(&|stage| oppose(stage, boss));
+		let eternal = |k: usize| g.areas.jokers[k].ability.sticker == Some(Sticker::Eternal);
+		for k in (0..n).filter(|&k| boss == BlindKind::FinalLeaf && !eternal(k)) {
+			let sold = typical(&|stage| {
+				stage.areas.jokers.remove(k);
+			});
+			if sold.total() > best.total() {
+				(best, sale, blind.boss) = (sold, Some(k), None);
+			}
+		}
+		best
+	};
+	let mut chance = [0.0];
+	let stage = set_stage(g, &mut desk.stage);
+	rate(player, stage, &t, &[blind], &mut chance);
+	(chance[0], sale)
 }
 
 /// The estimated chance of the build of `g` to clear the next three blinds. Puts its jokers in order.
 pub fn promise(g: &mut Game, player: &Player, desk: &mut Desk) -> f32 {
 	let luck = PseudoRandom::new_untraced("look");
-	arrange(g, desk, &luck, true);
+	arrange(g, desk);
 	desk.memo = Memo::default();
 	power(g, player, desk, &luck).0.ahead[..3].iter().product()
 }
@@ -460,7 +526,7 @@ fn put_in_order(g: &mut Game, order: &[u32]) {
 }
 
 /// Orders the jokers for score: adders before multipliers, copying jokers where the typical scores are highest.
-fn arrange(g: &mut Game, desk: &mut Desk, luck: &PseudoRandom, copies: bool) {
+fn arrange(g: &mut Game, desk: &mut Desk) {
 	let jokers = &g.areas.jokers;
 	if jokers.len() < 2 || jokers.iter().any(|c| c.core.face_down) {
 		return;
@@ -470,12 +536,13 @@ fn arrange(g: &mut Game, desk: &mut Desk, luck: &PseudoRandom, copies: bool) {
 	let mut order: Vec<u32> = order.into_iter().map(|(_, id)| id).collect();
 	let copying = |j: Joker| jokers.iter().find(|c| c.is_active_joker(j)).map(|c| c.core.id);
 	let copiers = [copying(Joker::Blueprint), copying(Joker::Brainstorm)];
-	if copies && copiers.iter().any(Option::is_some) {
+	if copiers.iter().any(Option::is_some) {
+		let luck = PseudoRandom::new_untraced("arrange");
 		let value = |order: &[u32], desk: &mut Desk| -> f32 {
 			let mut trial = desk.trial.take().unwrap_or_else(|| g.clone());
 			trial.clone_from(g);
 			put_in_order(&mut trial, order);
-			let total = typical(&trial, desk, luck).total();
+			let total = typical(&trial, desk, &luck).total();
 			desk.trial = Some(trial);
 			total
 		};
@@ -744,7 +811,10 @@ impl Scene<'_> {
 		trial.clone_from(self.g);
 		trial.run.dollars += lent;
 		let then = act.take(&mut trial).is_ok().then(|| {
-			arrange(&mut trial, desk, self.luck, false);
+			let ids = |g: &Game| g.areas.jokers.iter().map(|c| c.core.id).collect::<Vec<_>>();
+			if ids(&trial) != ids(self.g) {
+				arrange(&mut trial, desk);
+			}
 			let (then, _) = power(&trial, self.player, desk, self.luck);
 			x[1] = 1.0;
 			for k in 0..LEVELS {
@@ -864,6 +934,7 @@ impl Run {
 		game.resample_hidden(&format!("branch{seed:x}"));
 		let mut run = Run::new(game, seed);
 		run.view = self.view.clone();
+		run.memo.now = self.memo.now.clone();
 		(run.skips, run.pause, run.tries, run.settled) = (self.skips, self.pause, self.tries, self.settled);
 		run
 	}
@@ -931,7 +1002,8 @@ impl Run {
 
 	/// Plays the blind the game is in. Returns whether it was cleared.
 	fn play_blind(&mut self, player: &Player, seed: u64, desk: &mut Desk) -> bool {
-		arrange(&mut self.game, desk, &PseudoRandom::new_untraced("arrange"), true);
+		self.shed(player, desk);
+		arrange(&mut self.game, desk);
 		let mut rows = Vec::new();
 		let record = self.record;
 		let cleared = player.play(&mut self.game, seed, 0.0, &mut desk.work, |row| {
@@ -961,8 +1033,19 @@ impl Run {
 			self.over = Some(false);
 		}
 		if jokers(&self.game) != before {
-			let luck = PseudoRandom::new_untraced("arrange");
-			arrange(&mut self.game, desk, &luck, true);
+			arrange(&mut self.game, desk);
+		}
+	}
+
+	/// Against Verdant Leaf, sells the joker it takes to end the debuff of all cards, if that helps.
+	fn shed(&mut self, player: &Player, desk: &mut Desk) {
+		if self.game.blind.active(BlindKind::FinalLeaf) {
+			let g = &self.game;
+			let luck = PseudoRandom::new_untraced("look");
+			let (_, sale) = against(g, BlindKind::FinalLeaf, &upcoming(g)[0], player, desk, &luck);
+			if let Some(k) = sale {
+				let _ = self.game.step(Action::SellJoker(k as u8));
+			}
 		}
 	}
 
@@ -1445,6 +1528,7 @@ fn survey(scene: &Scene<'_>, x: &mut [f32; GLOBAL]) {
 	for c in scene.now.ahead {
 		p.put(c);
 	}
+	debug_assert_eq!(p.at, LIKELY);
 	for c in scene.now.ahead {
 		let c = c.clamp(1e-4, 1.0 - 1e-4);
 		p.put((c / (1.0 - c)).ln() / 6.0);
@@ -1538,6 +1622,11 @@ mod tests {
 			game.hands.level_up(hand, 15.0);
 		}
 		game.run.dollars = 80.0;
+		if seed % 3 == 0 {
+			for joker in [Joker::Cavendish, Joker::Joker, Joker::Blueprint, Joker::Brainstorm] {
+				game.inject(Inject::joker(joker));
+			}
+		}
 		let mut run = Run::new(game, seed);
 		run.advance(&player, &mut desk);
 		while run.over.is_none() {
@@ -1625,6 +1714,66 @@ mod tests {
 		let (tooth, plant, head) = (chance(BlindKind::Tooth), chance(BlindKind::Plant), chance(BlindKind::Head));
 		assert!(tooth[2] != plant[2] && plant == head, "{tooth:?} {plant:?} {head:?}");
 		assert_eq!(tooth[..2], plant[..2]);
+	}
+
+	/// Crimson Heart disables a build's only joker; Verdant Leaf leaves the cards alone once the joker that is missed
+	/// least is sold.
+	#[test]
+	fn the_last_bosses_count_with_what_they_do() {
+		let mut g = Game::new_run("LAST", Back::Red, Stake::Gold);
+		g.inject(Inject::joker(Joker::Cavendish));
+		let luck = PseudoRandom::new_untraced("test");
+		let chance = |g: &Game| power(g, &player(), &mut Desk::default(), &luck).0.ahead;
+		g.blind_select.boss = BlindKind::FinalHeart;
+		let mut other = g.clone();
+		other.areas.jokers[0].core.debuff = true;
+		assert_eq!(chance(&g)[2], chance(&other)[2]);
+		assert_ne!(chance(&g)[0], chance(&other)[0]);
+
+		g.inject(Inject::joker(Joker::Joker));
+		g.blind_select.boss = BlindKind::FinalLeaf;
+		for slot in [BlindSlot::Small, BlindSlot::Big] {
+			g.blind_select.states[slot] = sim::game::BlindStatus::Defeated;
+		}
+		g.blind_select.states[BlindSlot::Boss] = sim::game::BlindStatus::Select;
+		g.blind_select.on_deck = Some(BlindSlot::Boss);
+		g.step(Action::SelectBlind).unwrap();
+		assert!(g.areas.hand.cards.iter().all(|c| c.core.debuff));
+		let mut run = Run::new(g, 1);
+		run.shed(&player(), &mut Desk::default());
+		let a = &run.game.areas;
+		assert!(a.jokers.iter().map(|c| c.kind).eq([Kind::Joker(Joker::Cavendish)]));
+		assert!(a.hand.cards.iter().all(|c| !c.core.debuff));
+	}
+
+	/// What a token says an action brings is what the build is worth once it is taken, copying jokers included.
+	#[test]
+	fn an_action_brings_what_is_stated() {
+		let (mut n, luck) = (0, PseudoRandom::new_untraced("look"));
+		for (seed, back) in Back::simulated().enumerate() {
+			wander(300 + seed as u64, back, |run, player, desk| {
+				if !matches!(run.game.flow.phase, Phase::Shop | Phase::Pack) {
+					return;
+				}
+				let now = power(&run.game, player, desk, &luck).0;
+				for &(index, act) in &run.view.acts {
+					let Some(k) = usize::from(index).checked_sub(VERBS) else { continue };
+					let x = &run.view.tokens[k / 2].x[side(k % 2)];
+					if x[1] != 1.0 {
+						continue;
+					}
+					let mut other = Run::new(run.game.clone(), run.seed);
+					other.apply(act, desk);
+					let then = power(&other.game, player, desk, &luck).0;
+					let stated: Vec<f32> = x[2..2 + LEVELS + AHEAD].to_vec();
+					let levels = (0..LEVELS).map(|k| ((then.levels[k] - now.levels[k]) / 2.0).clamp(-2.0, 2.0));
+					let ahead = (0..AHEAD).map(|k| then.ahead[k] - now.ahead[k]);
+					assert_eq!(stated, levels.chain(ahead).collect::<Vec<_>>(), "{act:?} with {:?}", run.game.areas.jokers.iter().map(|c| c.kind).collect::<Vec<_>>());
+					n += 1;
+				}
+			});
+		}
+		assert!(n > 2000, "{n}");
 	}
 
 	#[test]

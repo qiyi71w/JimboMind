@@ -10,6 +10,12 @@ from torch.nn import functional as F
 import jimbomind_native as J
 
 
+# Where the inputs state the log-odds to clear each of the next blinds, and what the two actions on a token change.
+CHANCES_AT, CHANCES = J.LIKELY, J.AHEAD
+EFFECT = J.EFFECT
+EFFECT_AT = J.ITEM - 2 * EFFECT
+
+
 @dataclass
 class Shape:
     width: int = 192
@@ -109,8 +115,12 @@ class Net(nn.Module):
         self.norm = nn.LayerNorm(s.width)
         if critic:
             self.passing = nn.Linear(s.width, J.PLACES)
+            # How far each chance follows the one worked out for that blind: by its distance, and by the state.
+            self.follow, self.trust = nn.Parameter(torch.zeros(CHANCES)), nn.Linear(s.width, J.PLACES, bias=False)
         else:
             self.verbs, self.acts = nn.Linear(s.width, J.VERBS), nn.Linear(s.width, 2)
+            # What each change an action makes counts for in this state.
+            self.weigh = nn.Linear(s.width, EFFECT, bias=False)
         self.came = nn.Embedding(J.WAYS, s.width) if critic else None
         for table in (self.id, self.area, *([self.came] if critic else [])):
             nn.init.normal_(table.weight, std=spread)
@@ -120,8 +130,10 @@ class Net(nn.Module):
             nn.init.zeros_(b.down.bias)
         if critic:
             nn.init.zeros_(self.passing.weight)
+            nn.init.zeros_(self.trust.weight)
             nn.init.constant_(self.passing.bias, 1.5)
         else:
+            nn.init.zeros_(self.weigh.weight)
             for m in (self.verbs, self.acts):
                 nn.init.normal_(m.weight, std=0.01)
                 nn.init.zeros_(m.bias)
@@ -154,11 +166,17 @@ class Net(nn.Module):
             x = block(x, mask)
         x = self.norm(x)
         if self.came is not None:
-            return self.passing(x[:, 1]).float()
+            away = (torch.arange(J.PLACES, device=device) - b.place[:, None]).clamp(0, CHANCES - 1)
+            known = b.world[:, CHANCES_AT : CHANCES_AT + CHANCES].float().gather(1, away)
+            return self.passing(x[:, 1]).float() + (self.follow[away] + self.trust(x[:, 1]).float()) * known
         logits = x.new_full((n, J.ACTIONS), 0.0, dtype=torch.float32)
         logits[:, : J.VERBS] = self.verbs(x[:, 0]).float()
-        acts = self.acts(x[:, s:]).float().flatten(1)
-        logits[:, J.VERBS : J.VERBS + acts.shape[1]] = acts
+        changes = b.items[:, EFFECT_AT:].float().view(-1, 2, EFFECT)
+        weights = torch.repeat_interleave(self.weigh(x[:, 0]).float(), send(b.counts, device), 0, output_size=len(changes))
+        weighed = (changes * weights[:, None]).sum(-1)
+        acts = self.acts(x[:, s:]).float()
+        acts = acts + acts.new_zeros(n * longest, 2).index_copy(0, at, weighed).view(n, longest, 2)
+        logits[:, J.VERBS : J.VERBS + 2 * longest] = acts.flatten(1)
         return logits.masked_fill(~b.offered, -torch.inf)
 
 

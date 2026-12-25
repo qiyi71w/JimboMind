@@ -89,11 +89,11 @@ def main() -> None:
     args = p.parse_args()
     learner = Learner(np.load(args.start)["w"] if args.start else None, torch.device("cuda"), keep=8)
     made, test = J.Blinds(), J.Blinds()
-    test.synthesize(20000, 99)
+    test.synthesize(20000, 1 << 62)
     for k in range(args.rounds):
         if k % 5 == 0:
             made.clear()
-            made.synthesize(40000, 1000 + k)
+            made.synthesize(40000, (1 << 61) + k * 40000)
         cleared = learner.practise(made, args.blinds, 7000 + k, k * args.blinds, 0.15 if args.start or k else 1.0)
         loss = learner.fit(400, 1e-3 * (0.5 + 0.5 * math.cos(math.pi * k / args.rounds)) + 3e-5)
         if k % 5 == 4 or k == args.rounds - 1:

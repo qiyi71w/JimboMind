@@ -1,6 +1,7 @@
 //! What moves of a round bring besides clearing the blind, in dollars: cards that pay for being held, discarded or
 //! scored, and what hands and discards left over are paid.
 
+use sim::card::Card;
 use sim::data::{Enhancement, Joker, Seal};
 use sim::{CardMask, Game, PlayingCard};
 
@@ -44,10 +45,30 @@ fn bits(mask: u32) -> impl Iterator<Item = usize> {
 	})
 }
 
+/// The joker `jokers[at]` works as: Blueprint and Brainstorm as the one they copy.
+fn works_as(jokers: &[Card], mut at: usize) -> Option<Joker> {
+	for _ in 0..=jokers.len() {
+		let card = jokers.get(at).filter(|c| !c.core.debuff)?;
+		let next = match card.joker()? {
+			Joker::Blueprint => at + 1,
+			Joker::Brainstorm => 0,
+			joker => return Some(joker),
+		};
+		if next == at {
+			return None;
+		}
+		at = next;
+	}
+	None
+}
+
 impl Spoils {
 	/// Face-down cards count as cards of the deck.
 	pub fn new(g: &Game) -> Spoils {
-		let jokers = |j: Joker| g.areas.jokers.iter().filter(|c| c.is_active_joker(j)).count() as f32;
+		let held = &g.areas.jokers;
+		let jokers = |j: Joker| (0..held.len()).filter(|&i| works_as(held, i) == Some(j)).count() as f32;
+		// Those that cannot be copied.
+		let own = |j: Joker| held.iter().filter(|c| c.is_active_joker(j)).count() as f32;
 		let made = if g.areas.consumable_room() { CONSUMABLE } else { 0.0 };
 		let odds = g.run.probabilities as f32;
 		let (mimes, mail, business) = (jokers(Joker::Mime), jokers(Joker::Mail), jokers(Joker::Business));
@@ -74,10 +95,10 @@ impl Spoils {
 			first: 2.0 * jokers(Joker::HangingChad),
 			faces: 0,
 			faceless: 5.0 * jokers(Joker::Faceless),
-			single: if first { 3.0 * jokers(Joker::Trading) } else { 0.0 },
+			single: if first { 3.0 * own(Joker::Trading) } else { 0.0 },
 			discard: g.setup.modifiers.money_per_discard.unwrap_or(0.0) as f32
 				+ if first {
-					2.0 * unused * jokers(Joker::DelayedGrat)
+					2.0 * unused * own(Joker::DelayedGrat)
 				} else {
 					0.0
 				},

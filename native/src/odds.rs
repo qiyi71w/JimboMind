@@ -315,6 +315,24 @@ impl Typical {
 		}
 	}
 
+	/// What hands score on average where one of `all` holds, each as often.
+	pub fn mean(all: &[Typical]) -> Typical {
+		let mut t = all[0];
+		let share = 1.0 / all.len() as f32;
+		let mean = |of: &dyn Fn(&Typical) -> f32| all.iter().map(|t| share * of(t)).sum::<f32>();
+		for (k, scores) in t.of_kind.iter_mut().enumerate() {
+			for (r, score) in scores.iter_mut().enumerate() {
+				*score = mean(&|t| t.of_kind[k][r]);
+			}
+		}
+		for (s, score) in t.flush.iter_mut().enumerate() {
+			*score = mean(&|t| t.flush[s]);
+		}
+		(t.straight, t.two_pair, t.full_house) = (mean(&|t| t.straight), mean(&|t| t.two_pair), mean(&|t| t.full_house));
+		(t.last, t.dry) = (mean(&|t| t.last), mean(&|t| t.dry));
+		t
+	}
+
 	/// Cards a straight or a flush takes.
 	fn run_size(&self) -> usize {
 		if self.flags.four_fingers { 4 } else { 5 }
@@ -1108,9 +1126,7 @@ pub fn undrawn(g: &Game) -> impl Iterator<Item = &PlayingCard> {
 pub fn assumed<'a>(g: &'a Game, copy: &'a mut Option<Game>, seed: &str) -> &'a Game {
 	let hand = g.areas.hand.cards.iter().any(|c| c.core.face_down);
 	let hidden = hand || g.areas.jokers.iter().any(|c| c.core.face_down);
-	// Vampire bares the card under a stone, whose rank and suit nobody has seen.
-	let bared = g.areas.jokers.iter().any(|c| c.is_active_joker(Joker::Vampire))
-		&& undrawn(g).chain(&g.areas.hand.cards).any(PlayingCard::is_stone);
+	let bared = bares(g) && undrawn(g).chain(&g.areas.hand.cards).any(PlayingCard::is_stone);
 	if !hidden && !bared {
 		return g;
 	}
@@ -1119,14 +1135,24 @@ pub fn assumed<'a>(g: &'a Game, copy: &'a mut Option<Game>, seed: &str) -> &'a G
 	if hidden {
 		copy.resample_hidden(seed);
 	}
-	if bared {
-		let a = &mut copy.areas;
+	conceal(copy);
+	copy
+}
+
+/// Whether a joker bares the cards under stones, whose rank and suit nobody has seen.
+fn bares(g: &Game) -> bool {
+	g.areas.jokers.iter().any(|c| c.is_active_joker(Joker::Vampire))
+}
+
+/// Puts the same card under every stone that could be bared.
+pub fn conceal(g: &mut Game) {
+	if bares(g) {
+		let a = &mut g.areas;
 		let cards = a.deck.iter_mut().chain(&mut a.hand.cards).chain(&mut a.discard);
 		for c in cards.filter(|c| c.is_stone()) {
 			(c.rank, c.suit) = (Rank::Eight, Suit::Spades);
 		}
 	}
-	copy
 }
 
 impl Player {
@@ -1185,6 +1211,25 @@ impl Player {
 				score as f32 >= p.need
 			};
 			luck.0.iter().filter(hit).count() as f32 / luck.0.len() as f32
+		};
+		// Whether it does even if every chance effect fails, Misprint draws nothing and The Hook takes all that is held.
+		let certain = |scratch: &mut Scratch, mask: u32| -> bool {
+			let copy = scratch.copy(g, luck.first());
+			copy.run.probabilities = 0.0;
+			for c in copy.areas.jokers.iter_mut().filter(|c| c.is_joker(Joker::Misprint)) {
+				c.core.debuff = true;
+			}
+			let mut mask = CardMask::from_bits(mask);
+			if g.blind.active(BlindKind::Hook) {
+				let hand = &mut copy.areas.hand.cards;
+				let mut at = 0;
+				hand.retain(|_| {
+					at += 1;
+					mask.bits() >> (at - 1) & 1 == 1
+				});
+				mask = CardMask::first(hand.len());
+			}
+			copy.preview_play(mask).is_ok_and(|score| score as f32 >= p.need)
 		};
 		for c in cores.iter_mut() {
 			let (score, money) = sure(scratch, c.play);
@@ -1341,7 +1386,11 @@ impl Player {
 				*v = after_play(v.mask, &core, &q, &frame, &shared, &mut draws);
 			}
 			if chancy {
-				let hit = clears(scratch, v.mask);
+				let mut hit = clears(scratch, v.mask);
+				if hit == 1.0 && !certain(scratch, v.mask) {
+					// The few draws looked at do not tell how often it fails.
+					hit -= 0.5 / luck.0.len() as f32;
+				}
 				v.clear = hit + (1.0 - hit) * v.clear;
 				v.worth = hit * cleared + (1.0 - hit) * v.worth;
 			}
@@ -1625,11 +1674,17 @@ mod tests {
 			}
 		};
 		g.round.discards_left = 0.0;
-		under(&mut g, 0);
-		let own = player.decide(&g, 7, 0, &mut w);
-		for k in 1..8 {
-			under(&mut g, k);
-			assert_eq!(player.decide(&g, 7, 0, &mut w), own);
+		g.blind.chips = 900.0;
+		for effort in [None, Some(Effort { moves: 6, deals: 8 })] {
+			let player = Player { effort, ..player.clone() };
+			for turn in 0..4 {
+				under(&mut g, 0);
+				let own = player.decide(&g, 7, turn, &mut w);
+				for k in 1..8 {
+					under(&mut g, k);
+					assert_eq!(player.decide(&g, 7, turn, &mut w), own, "{effort:?}");
+				}
+			}
 		}
 	}
 
@@ -1657,21 +1712,27 @@ mod tests {
 		g.blind.chips = 500.0;
 		let m = player.decide(&g, 3, 0, &mut w);
 		assert!(m.worth < 1.0, "{m:?}");
-		// 140 chips need a steel card held, which The Hook may take.
-		for c in &mut g.areas.hand.cards {
-			c.enhancement = if c.rank == Rank::Two && c.suit == Suit::ALL[0] {
-				Enhancement::Steel
-			} else {
-				Enhancement::Base
-			};
+		// A pair of eights scores (10 + 16) x 2 = 52: 70 chips need a steel card held, which The Hook may take.
+		use Rank::{Eight, Five, King, Six, Ten, Three, Two};
+		for (c, rank) in g.areas.hand.cards.iter_mut().zip([Eight, Eight, Two, Three, Five, Six, Ten, King]) {
+			c.rank = rank;
+			c.enhancement = if rank == Two { Enhancement::Steel } else { Enhancement::Base };
 		}
-		g.blind.chips = 140.0;
+		g.blind.chips = 70.0;
 		assert!(player.decide(&g, 3, 0, &mut w).worth >= 1.0);
 		g.blind.kind = Some(BlindKind::Hook);
-		for seed in 0..8 {
+		g.round.hands_left = 1.0;
+		let mut always = 0;
+		for seed in 0..200 {
 			let m = player.decide(&g, seed, 0, &mut w);
-			assert!(m.worth < 1.0, "{m:?}");
+			assert!(m.clear < 1.0, "{m:?}");
+			always += usize::from(m.clear > 0.9);
 		}
+		assert!(always > 0);
+		// 52 chips need nothing held.
+		g.blind.chips = 52.0;
+		let m = player.decide(&g, 3, 0, &mut w);
+		assert!(m.play && m.clear == 1.0, "{m:?}");
 	}
 
 	/// What chance pays counts as often as the card scores.
@@ -1687,5 +1748,8 @@ mod tests {
 		assert!((paid(&[]) - 2.0).abs() < 1e-5);
 		assert!((paid(&[Joker::HangingChad]) - 4.0).abs() < 1e-5);
 		assert!((paid(&[Joker::HangingChad, Joker::Hack]) - 6.0).abs() < 1e-5);
+		assert!((paid(&[Joker::Blueprint, Joker::HangingChad]) - 6.0).abs() < 1e-5);
+		assert!((paid(&[Joker::HangingChad, Joker::Joker, Joker::Brainstorm]) - 6.0).abs() < 1e-5);
+		assert!((paid(&[Joker::HangingChad, Joker::Blueprint]) - 4.0).abs() < 1e-5);
 	}
 }

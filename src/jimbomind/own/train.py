@@ -45,7 +45,9 @@ class Plan:
     keep: float = 0.8  # trace of the advantages
     luck: float = 0.2  # the same for the step in which a blind is played: how it went is mostly luck
     looks: float = 0.05  # share of the decisions of which every action is tried, for the critics to say where it leads
-    lead: float = 0.3  # weight of what those looks teach
+    deals: int = 2  # how often one is tried that puts unseen cards on the table
+    lead: float = 1.0  # weight of what those looks teach
+    heat: float = 0.01  # share of all prizes an action has to promise more for the looks to ask for it e times as often
     clip: float = 0.2
     entropy: float = 0.015
     entropy_end: float = 0.003
@@ -116,7 +118,7 @@ class Side:
     def clear(self) -> None:
         self.views, self.actions, self.logps, self.ends, self.looked = [], [], [], [], []
 
-    def play(self, actions: np.ndarray, looks: float, dice: np.random.Generator) -> None:
+    def play(self, actions: np.ndarray, looks: float, deals: int, dice: np.random.Generator) -> None:
         """Takes the actions, after a look at all actions of `looks` of the decisions in shops and packs."""
         v, step = self.view, len(self.ends)
         choices = np.flatnonzero((v["global"][:, 1:3].sum(1) > 0) & (v["offered"].sum(1) > 1)) if looks else []
@@ -125,7 +127,7 @@ class Side:
 
         def run():
             if seats:
-                looked = self.table.peek(seats, seed)
+                looked = self.table.peek(seats, seed, deals)
                 self.looked.append(looked | {"at": step * len(actions) + looked.pop("seat")})
             ends = self.table.step(actions)
             return ends, self.table.observe()
@@ -152,7 +154,8 @@ class Side:
 
 @torch.no_grad()
 def collect(
-    net: Net, sides: list[Side], steps: int, device: torch.device, looks: float = 0.0, dice: np.random.Generator | None = None,
+    net: Net, sides: list[Side], steps: int, device: torch.device, looks: float = 0.0, deals: int = 1,
+    dice: np.random.Generator | None = None,
 ) -> list[Rollout]:
     for _ in range(steps):
         for s in sides:
@@ -163,7 +166,7 @@ def collect(
             s.views.append(s.view)
             s.actions.append(a)
             s.logps.append(logits.log_softmax(-1).gather(1, a[:, None])[:, 0])
-            s.play(a.cpu().numpy(), looks, dice)
+            s.play(a.cpu().numpy(), looks, deals, dice)
     return [s.take() for s in sides]
 
 
@@ -197,7 +200,7 @@ def player(orders, rounds, plan: Plan, shape: Shape, estimate: np.ndarray, first
             s.table.set_ease(plan.easy, order["halvings"])
             if order["estimate"] is not None:
                 s.table.set_estimate(order["estimate"].numpy())
-        played = collect(net, sides, plan.steps, device, plan.looks, dice)
+        played = collect(net, sides, plan.steps, device, plan.looks, plan.deals, dice)
         kept = [{k: torch.from_numpy(v) for k, v in s.table.rounds().items()} for s in sides] if record else []
         rounds.put((played, kept, max(s.table.dealt() for s in sides), time.time() - t))
 
@@ -229,7 +232,9 @@ class Lesson:
             after, at, action = Batch.of(r.looked, device), send(r.looked["at"], device), send(r.looked["action"], device)
             faced = torch.maximum(faced.flatten()[at], after.place)
             paid = torch.cat([prizes.new_zeros(1), prizes.cumsum(0)])
-            self.lead[at, action] = (paid[faced] + value.worth(judge(critics, after), after.place, faced, prizes)).float()
+            came_to = (paid[faced] + value.worth(judge(critics, after), after.place, faced, prizes)).float()
+            tries = torch.zeros_like(self.lead).index_put_((at, action), torch.ones_like(came_to), accumulate=True)
+            self.lead.index_put_((at, action), came_to, accumulate=True).div_(tries.clamp_min(1))
             offered = self.batch.offered & torch.zeros(t * n, dtype=torch.bool, device=device).index_fill_(0, at, True)[:, None]
             self.lead = torch.where(offered, self.lead - self.lead.sum(-1, keepdim=True) / offered.sum(-1, keepdim=True).clamp_min(1), 0.0)
         self.action, self.logp = send(r.action, device), send(r.logp, device)
@@ -243,6 +248,10 @@ class Memory:
     def __init__(self, device: torch.device, share: float, trace: float) -> None:
         self.device, self.share, self.trace = device, share, trace
         self.parts: deque[list[dict]] = deque()  # by update, then by side
+
+    def ready(self) -> list[dict]:
+        """What there is to learn from."""
+        return [p for part in self.parts for p in part if "target" in p and len(p["views"])]
 
     def add(self, rollouts: list[Rollout], lessons: list[Lesson], word: float, keep: int) -> None:
         part = []
@@ -277,8 +286,7 @@ class Memory:
 
     def sample(self, n: int, parts: int = 8) -> tuple[Batch, Tensor, Tensor]:
         """`n` decisions from `parts` places in memory, with the critics' targets and weights."""
-        ready = [p for part in self.parts for p in part if "target" in p]
-        got = []
+        ready, got = self.ready(), []
         for k in torch.randint(len(ready), (parts,)).tolist():
             p = ready[k]
             i = torch.randint(len(p["views"]), (n // parts,))
@@ -307,10 +315,12 @@ def improve(net: Net, average: Net, opt: Optimizer, d: dict, plan: Plan, entropy
     """One pass of the policy over the newest decisions."""
     n = len(d["action"])
     free = d["batch"].offered.sum(-1) > 1  # not where a run only stops
-    adv, lead = d["advantage"], d["lead"]
-    scale = adv[free].std() + 1e-8
-    adv, lead = (adv - adv[free].mean()) / scale, (lead / scale).clamp(-3, 3)
-    looked = (lead != 0).any(-1).sum().clamp_min(1) / n
+    mean = lambda x: (x * free).sum() / free.sum().clamp_min(1)
+    adv = d["advantage"] - mean(d["advantage"])
+    adv = adv / (mean(adv.square()).sqrt() + 1e-8)
+    lead = d["lead"] / plan.heat
+    looked = (lead != 0).any(-1)
+    share = looked.float().mean().clamp_min(1 / n)
     size = min(plan.minibatch, n)
     sums, kls = torch.zeros(6, device=adv.device), []
     for some in torch.randperm(n).split(size):
@@ -325,8 +335,10 @@ def improve(net: Net, average: Net, opt: Optimizer, d: dict, plan: Plan, entropy
         w = free[i] / free[i].sum().clamp_min(1)
         policy = -(torch.minimum(ratio * a, ratio.clamp(1 - plan.clip, 1 + plan.clip) * a) * w).sum()
         spread = -((logp_all.exp() * logp_all.clamp_min(-1e4)).sum(-1) * w).sum()
-        # Every action looked at moves by what it leads to, however rarely the policy takes it.
-        led = -(lead[i] * logits.clamp_min(-1e4)).sum() / (looked * len(some))
+        # Where every action was looked at, the policy goes some way towards itself tilted by what they lead to.
+        beyond = lead[i] - (logp_all.detach().exp() * lead[i]).sum(-1, keepdim=True)
+        tilted = (logits.detach() + beyond.clamp(-5, 5)).log_softmax(-1)
+        led = ((tilted.exp() * (tilted - logp_all).nan_to_num(0.0)).sum(-1) * looked[i]).sum() / (share * len(some))
         norm = step(net, average, opt, policy - entropy * spread + plan.lead * led, plan.grad, plan.average)
         with torch.no_grad():
             kl = ((ratio - 1 - change) * w).sum()  # from the policy that played this, an update ago
@@ -338,7 +350,7 @@ def improve(net: Net, average: Net, opt: Optimizer, d: dict, plan: Plan, entropy
 def study(critics: Critics, average: Critics, opt: Optimizer, memory: Memory, plan: Plan) -> dict:
     """Every critic learns from other decisions of the runs in memory."""
     total = torch.zeros((), device=memory.device)
-    for _ in range(plan.critic_steps):
+    for _ in range(plan.critic_steps if memory.ready() else 0):
         loss = 0.0
         for critic in critics.members:
             b, target, weight = memory.sample(plan.minibatch)
@@ -400,15 +412,16 @@ def main() -> None:
     torch.backends.cuda.matmul.allow_tf32 = True
     estimate = np.load(args.odds)["w"] if args.odds else None
     done = {"update": 0, "games": 0, "decisions": 0, "dealt": 0, "halvings": plan.halvings, "lr": plan.lr}
-    shape = Shape(**{f.name: getattr(args, f.name) for f in fields(Shape)})
+    shape, critics = Shape(**{f.name: getattr(args, f.name) for f in fields(Shape)}), plan.critics
     critic_shape = Shape(plan.critic_width, plan.critic_layers, plan.critic_heads, shape.spread)
     kept = torch.load(args.start, map_location=device, weights_only=True) if args.start else {}
     if kept:
         shape, critic_shape, done = Shape(**kept["shape"]), Shape(**kept["critic_shape"]), kept["done"]
+        critics = len({name.split(".")[1] for name in kept["critic"]})
         if not args.odds:
             estimate = kept["estimate"].cpu().numpy()
     # Policy and critics, each with its average, which plays the measured games and says what states are worth.
-    nets = {"net": Net(shape).to(device), "critic": Critics(critic_shape, plan.critics).to(device)}
+    nets = {"net": Net(shape).to(device), "critic": Critics(critic_shape, critics).to(device)}
     nets |= {f"{k}_average": copy.deepcopy(v).requires_grad_(False) for k, v in nets.items()}
     opts = {"net_opt": Optimizer(nets["net"], plan.lr), "critic_opt": Optimizer(nets["critic"], plan.critic_lr)}
     for k, v in (nets | opts).items():
@@ -521,9 +534,11 @@ def main() -> None:
             print(f"update {u + 1}  games {done['games']}  win {100 * r['win']:.2f}%  black {100 * r['wins'][4] / r['played'][4]:.1f}%"
                   f"  blinds {r['blinds']:.2f}", flush=True)
             state = {k: v.state_dict() for k, v in (nets | opts).items() if k != "net"}
-            save(args.out / "last.pt", net, **state, critic_shape=asdict(critic_shape), done=done, estimate=torch.from_numpy(estimate))
+            # The player is a round ahead: in that, a seat begins one game a step at most.
+            state["done"] = done | {"dealt": done["dealt"] + plan.steps * (plan.seats // 2)}
+            save(args.out / "last.pt", net, **state, critic_shape=asdict(critic_shape), estimate=torch.from_numpy(estimate))
             if (u + 1) % (4 * plan.check) == 0:
-                save(args.out / f"at-{u + 1}.pt", average, done=done, estimate=torch.from_numpy(estimate))
+                save(args.out / f"at-{u + 1}.pt", net, **state, critic_shape=asdict(critic_shape), estimate=torch.from_numpy(estimate))
 
 
 if __name__ == "__main__":

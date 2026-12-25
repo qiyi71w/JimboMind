@@ -6,7 +6,7 @@ use pyo3::prelude::*;
 use sim::Game;
 use sim::game::Phase;
 
-use crate::odds::{Luck, Move, Player, Typical, Work, assumed};
+use crate::odds::{Luck, Move, Player, Typical, Work, assumed, conceal};
 use crate::spoils::Spoils;
 
 /// How many moves to try, and on how many deals.
@@ -91,6 +91,7 @@ impl Player {
 			for k in deals.len()..to {
 				let mut deal = g.clone();
 				deal.resample_hidden(&format!("s{seed:x}.{k}"));
+				conceal(&mut deal);
 				deals.push(deal);
 			}
 			for trial in &mut trials {

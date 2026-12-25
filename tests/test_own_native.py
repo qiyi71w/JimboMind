@@ -83,13 +83,43 @@ def test_some_games_begin_at_a_later_ante(weights):
     assert np.mean(late) == pytest.approx(0.5, abs=0.06)
 
 
-def test_made_up_builds_of_two_seeds_differ(weights):
-    def builds(seed):
+def test_ranges_of_made_up_builds_share_none_unless_they_meet(weights):
+    def builds(first):
         blinds = J.Blinds()
-        blinds.synthesize(3000, seed)
-        return {tuple(row) for row in np.round(blinds.table(), 3).tolist()}
+        blinds.synthesize(3000, first)
+        return {tuple(row) for row in blinds.table().tolist()}
 
-    # Neighbouring seeds, and seeds closer than the number of builds.
-    a, b, c = builds(7), builds(8), builds(1000)
-    assert len(a) > 2500 and len(a & b) < 30 and len(a & c) < 30
+    a, b, c = builds(7), builds(3007), builds(1507)
+    assert len(a) > 2500 and len(a & b) < 5 and 1200 < len(a & c) < 1505
     assert a == builds(7)
+
+
+def test_a_look_tries_unseen_cards_on_several_deals(weights):
+    table = J.Table(64, weights, 3000, DECKS, skips=False, pause=True)
+    for _ in range(40):
+        view = table.observe()
+        table.step((view["offered"] * np.arange(1, J.ACTIONS + 1) % 7).argmax(1))
+    view = table.observe()
+    seats = np.flatnonzero(view["offered"][:, 1])[:12].tolist()
+    assert len(seats) > 4
+    r = table.peek(seats, 5, 3)
+    came = r["came"][:, 0] * 1000 + r["came"][:, 1]
+    for i in seats:
+        mine = r["seat"] == i
+        times = np.bincount(r["action"][mine], minlength=J.ACTIONS)
+        assert ((times > 0) == view["offered"][i]).all() and times[1] == 3 and set(times) <= {0, 1, 3}
+        rerolled = r["global"][mine & (r["action"] == 1)]
+        assert len(came[mine]) == times.sum() and len(rerolled) == 3
+    assert (table.observe()["global"] == view["global"]).all()
+
+
+def test_arena_takes_arrays_of_the_right_shape_only():
+    arena = J.Arena(2)
+    for i in range(2):
+        arena.start(i, "b_red", 8_000_000_000_000 + i)
+    before = arena.status().tolist()
+    actions = np.zeros(2, np.int32)
+    with pytest.raises(ValueError):
+        arena.step(actions, np.full((5, 2), -1, np.int32))
+    assert arena.status().tolist() == before
+    assert len(arena.step(actions, np.full((2, 5), -1, np.int32))["over"]) == 2

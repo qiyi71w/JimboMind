@@ -311,8 +311,10 @@ impl Table {
 	}
 
 	/// Where every action offered in `seats` leads, with all that is hidden dealt anew each time: the decisions after them
-	/// (see [`show`]), each with its `seat`, its `action`, and whether the run is `over`. The runs themselves stay.
-	fn peek<'py>(&self, py: Python<'py>, seats: Vec<usize>, seed: u64) -> PyResult<Bound<'py, PyDict>> {
+	/// (see [`show`]), each with its `seat`, its `action`, and whether the run is `over`. An action that puts cards nobody
+	/// has seen on the table is tried on `deals` deals. The runs themselves stay.
+	#[pyo3(signature = (seats, seed, deals=1))]
+	fn peek<'py>(&self, py: Python<'py>, seats: Vec<usize>, seed: u64, deals: usize) -> PyResult<Bound<'py, PyDict>> {
 		if let Some(i) = seats.iter().find(|&&i| i >= self.seats.len() || self.seats[i].idle) {
 			return Err(PyValueError::new_err(format!("seat {i} has no decision at hand")));
 		}
@@ -321,12 +323,15 @@ impl Table {
 				.into_par_iter()
 				.map_init(Desk::default, |desk, i| {
 					let run = &self.seats[i].run;
-					let go = |a: usize| {
-						let mut next = run.branch(splitmix64(seed ^ splitmix64((i * ACTIONS + a) as u64)));
+					let go = |(a, k): (usize, usize)| {
+						let salt = ((i * ACTIONS + a) as u64) << 16 | k as u64;
+						let mut next = run.branch(splitmix64(seed ^ splitmix64(salt)));
 						next.act(a, &self.player, desk);
 						(i as i64, a as i64, next)
 					};
-					run.view.offered().map(go).collect::<Vec<_>>()
+					let deals = |a| if run.view.chancy(a) { deals } else { 1 };
+					let all = run.view.offered().flat_map(|a| (0..deals(a)).map(move |k| (a, k)));
+					all.map(go).collect::<Vec<_>>()
 				})
 				.flatten_iter()
 				.collect()

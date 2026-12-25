@@ -190,13 +190,13 @@ impl Blinds {
 		self.games.clear();
 	}
 
-	/// Adds up to `n` made-up builds, all of them others than those of another `seed`.
-	fn synthesize(&mut self, py: Python<'_>, n: usize, seed: u64) {
-		let first = splitmix64(seed);
+	/// Adds the made-up builds number `first` to `first + n` of an endless list, less a few that come to nothing.
+	/// Ranges that do not meet share no build.
+	fn synthesize(&mut self, py: Python<'_>, n: u64, first: u64) {
 		let made: Vec<Game> = py.detach(|| {
-			(0..n as u64)
+			(first..first + n)
 				.into_par_iter()
-				.filter_map(|k| synthetic(splitmix64(first.wrapping_add(k))))
+				.filter_map(|k| synthetic(splitmix64(k)))
 				.collect()
 		});
 		self.games.extend(made);
