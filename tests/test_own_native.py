@@ -83,6 +83,37 @@ def test_some_games_begin_at_a_later_ante(weights):
     assert np.mean(late) == pytest.approx(0.5, abs=0.06)
 
 
+def test_late_games_go_on_from_where_earlier_runs_stood(weights):
+    """Buys whatever it can, which takes one run in ten to ante 3."""
+    seats = 256
+    table = J.Table(seats, weights, 5000, DECKS, skips=False, pause=True, late=0.5, relive=1.0)
+    stood, again, late = {}, 0, np.zeros(seats, bool)
+    begun = np.ones(seats, bool)
+    for _ in range(100):
+        view = table.observe()
+        last = np.cumsum(view["counts"])
+        seat = np.repeat(np.arange(seats), view["counts"])
+        use = 2 + 2 * (np.arange(len(seat)) - (last - view["counts"])[seat])
+        buys = np.full(seats, J.ACTIONS)
+        can = np.isin(view["areas"], (2, 5)) & view["offered"][seat, use]
+        np.minimum.at(buys, seat[can], use[can])
+        late = np.where(begun, view["place"] >= 6, late)
+        # Deck, ante, blind, money and every card on the table.
+        told = {
+            i: (view["global"][i, 4:37].tobytes(), view["ids"][last[i] - view["counts"][i] : last[i]].tobytes())
+            for i in np.flatnonzero((view["global"][:, 1] == 1) & (view["place"] >= 6) & (view["place"] % 3 == 0))
+        }
+        for i in told:
+            if not late[i]:
+                stood.setdefault(int(view["place"][i]), set()).add(told[i])
+        for i in told:
+            if begun[i] and late[i] and int(view["place"][i]) in stood:
+                assert told[i] in stood[int(view["place"][i])]
+                again += 1
+        begun = table.step(np.where(buys < J.ACTIONS, buys, view["offered"].argmax(1)))["over"]
+    assert again > 100
+
+
 def test_ranges_of_made_up_builds_share_none_unless_they_meet(weights):
     def builds(first):
         blinds = J.Blinds()
@@ -111,6 +142,75 @@ def test_a_look_tries_unseen_cards_on_several_deals(weights):
         rerolled = r["global"][mine & (r["action"] == 1)]
         assert len(came[mine]) == times.sum() and len(rerolled) == 3
     assert (table.observe()["global"] == view["global"]).all()
+
+
+def test_other_deals_change_what_chance_brought_and_nothing_else(weights):
+    table, twin = (J.Table(64, weights, 4000, DECKS, skips=False, pause=True, tries=2, redeals=r) for r in (3, 0))
+    tokens = lambda v, i: v["ids"][v["counts"][:i].sum() :][: v["counts"][i]].tolist()
+    alike, compared = 0, 0
+    for _ in range(120):
+        view = table.observe()
+        assert same(view, twin.observe())
+        # Now and then the first thing on offer, else on to the next blind.
+        actions = np.where(view["offered"][:, 1], 1, np.where(np.arange(64) % 3 == 0, view["offered"].argmax(1), J.ACTIONS - 1 - view["offered"][:, ::-1].argmax(1)))
+        ends = table.step(actions)
+        twin.step(actions)
+        others, after = table.others(), table.observe()
+        assert len(twin.others()["seat"]) == 0
+        times = np.bincount(others["seat"], minlength=64)
+        assert set(times) <= {0, 3}
+        assert (times[(ends["fought"] | (actions == 1)) & ~ends["over"]] == 3).all()
+        for k, i in enumerate(others["seat"]):
+            assert others["place"][k] == after["place"][i] and (others["came"][k] == after["came"][i]).all()
+            # Deck, ante, blind and money are what they are. (Shops and packs that leave no choice are passed over.)
+            assert (others["global"][k, 4:37] == after["global"][i, 4:37]).all()
+            alike += tokens(others, k) == tokens(after, i)
+            compared += 1
+    assert compared > 500 and alike < 0.2 * compared
+
+
+def test_critics_judge_what_they_learn_from(weights):
+    torch = pytest.importorskip("torch")
+    from jimbomind.own.net import Batch, Critics, Shape
+
+    torch.manual_seed(0)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    critics = Critics(Shape(16, 1, 2), 3).to(device)
+    for p in critics.parameters():
+        torch.nn.init.normal_(p, std=0.2)
+    table = J.Table(2400, weights, 5000, DECKS, skips=False, pause=True)
+    for _ in range(6):
+        view = table.observe()
+        table.step((view["offered"] * np.arange(1, J.ACTIONS + 1) % 7).argmax(1))
+    batch = Batch.of(table.observe(), device)
+    with torch.no_grad():
+        logits, which = critics.each(batch)
+        alone = torch.stack([critics._run(batch.take(i[None]), 1)[:, 0] for i in which[:, 5]], 1)
+        # Each network says of a decision of its own what it says of it among all, however long the others are.
+        for k in range(3):
+            assert torch.allclose(logits[k, 5], alone[k, k], atol=1e-4)
+        assert torch.allclose(critics(batch)[which[1, 5]], alone[:, 1].sigmoid().mean(0), atol=1e-4)
+    assert sorted(which.flatten().tolist()) == list(range(2400))
+    # What acting would change is nothing critics see, nor does it reach them through the mark on one joker.
+    batch.items[:, J.TOLD :] += 1.0
+    batch.items[:, J.WEAKEST] += 1.0
+    with torch.no_grad():
+        assert torch.allclose(critics(batch)[which[1, 5]], alone[:, 1].sigmoid().mean(0), atol=1e-4)
+
+
+def test_choices_made_more_boldly_count_as_often_as_the_policy_makes_them():
+    torch = pytest.importorskip("torch")
+    from jimbomind.own.train import pick
+
+    torch.manual_seed(0)
+    logits = torch.tensor([4.0, 0.0, -4.0, -torch.inf])
+    a, logp, own = pick(logits.expand(400_000, -1), 0.3)
+    p = logits.softmax(-1)
+    taken, counted = torch.bincount(a, minlength=4) / len(a), torch.bincount(a, own, minlength=4) / len(a)
+    assert torch.allclose(logp, p.log()[a])
+    assert taken[2] > 20 * p[2] and taken[3] == 0
+    assert counted[1:3].tolist() == pytest.approx(p[1:3].tolist(), rel=0.05)
+    assert (own[a == 0] == 1).all()
 
 
 def test_arena_takes_arrays_of_the_right_shape_only():

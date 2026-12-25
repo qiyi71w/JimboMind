@@ -34,8 +34,11 @@ def taught(d, last, q_last, q=None, word=0.0, trace=1.0):
     q = torch.full((*d["share"].shape, BLINDS), 0.5) if q is None else q
     passes, goes = value.trust(d["share"], d["plays"], q.gather(-1, d["place"][..., None])[..., 0], word)
     r = value.reach(q_last, last)
-    past, on, _ = value.survival(d["place"], d["share"], d["over"], passes, goes, (r, r), value.reach(q, d["place"]), trace)
-    return past, *value.labels(past, on, d["place"])
+    traces = torch.full(d["share"].shape, trace)
+    past, on, _ = value.survival(d["place"], d["share"], d["over"], passes, goes, (r, r), value.reach(q, d["place"]), traces)
+    got, passed = value.labels(past, on, d["place"])
+    # Of the part that got to a blind, the share that got past it; and that part.
+    return past, torch.where(got > 0, passed / got.clamp_min(1e-30), 0.0), got
 
 
 @pytest.fixture
@@ -64,9 +67,10 @@ def test_a_rollout_in_two_parts_teaches_the_same_as_in_one(chances):
     r = value.reach(torch.rand(400, BLINDS), last)
     said = value.reach(torch.rand(40, 400, BLINDS), d["place"])
     parts = [d["place"], d["share"], d["over"], *value.trust(d["share"], d["plays"], torch.rand(40, 400), 0.6)]
-    *whole, first = value.survival(*parts, (r, r), said, 0.7)
-    *late, after = value.survival(*(x[25:] for x in parts), (r, r), said[25:], 0.7)
-    *early, begun = value.survival(*(x[:25] for x in parts), after, said[:25], 0.7)
+    traces = torch.rand(40, 400)
+    *whole, first = value.survival(*parts, (r, r), said, traces)
+    *late, after = value.survival(*(x[25:] for x in parts), (r, r), said[25:], traces[25:])
+    *early, begun = value.survival(*(x[:25] for x in parts), after, said[:25], traces[:25])
     for a, b, c in zip(early, late, whole):
         assert torch.allclose(torch.cat([a, b]), c)
     assert all(torch.allclose(a, b) for a, b in zip(begun, first))
@@ -137,13 +141,19 @@ def test_advantages_add_up_to_the_prize_and_average_to_nothing(chances, tries):
         q = fitted(d, last, q[last])
     d, last = runs(chances, 40, generator, 20000, back=0.0, tries=tries)
     for prize in (torch.tensor([0.0] * 5 + [1.0]), torch.tensor([0.1] * 5 + [0.5])):
-        start = torch.zeros(20000, dtype=torch.long)
         full = torch.ones(d["place"].shape)
-        a, _, best = value.advantages(d["place"], d["share"], d["over"], last, start, q[d["place"]], q[last], prize, full)
-        assert torch.equal(best, last)
+        places = torch.cat([d["place"], last[None]])
+        best = value.furthest(d["place"], d["over"], last, torch.zeros(20000, dtype=torch.long))
+        assert torch.equal(best, places)
+        had, v = value.paid(best, prize), value.worth(q[places], places, best, prize)
+        a = value.advantages(d["share"], d["share"], d["over"], had[:-1], v[:-1], (had + v)[1:], prize, full)
         assert a.mean().abs() < 0.01
         # With a full trace, the first decision's advantage is what its run was paid less what it was worth.
         survived, _, _ = taught(d, last, q[last])
         closed = d["over"].any(0)
-        v = value.worth(q[d["place"][0]], d["place"][0], d["place"][0], prize)
-        assert torch.allclose(a[0][closed], ((survived[0] * prize).sum(-1) - v)[closed], atol=1e-5)
+        assert torch.allclose(a[0][closed], ((survived[0] * prize).sum(-1) - v[0])[closed], atol=1e-5)
+        # Kept from how well the blinds went, the decisions before them see the same on average, with less noise.
+        _, goes = value.trust(d["share"], d["plays"], chances[d["place"]], 0.8)
+        b = value.advantages(d["share"], goes, d["over"], had[:-1], v[:-1], (had + v)[1:], prize, full)
+        assert (a - b).mean().abs() < 0.002
+        assert b[0].std() < 0.9 * a[0].std() if tries > 1 else torch.equal(a, b)

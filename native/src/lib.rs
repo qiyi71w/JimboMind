@@ -259,6 +259,8 @@ fn jimbomind_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
 	m.add("ROUND", strategy::ROUND)?;
 	m.add("WAYS", strategy::WAYS)?;
 	m.add("LIKELY", strategy::LIKELY)?;
+	m.add("TOLD", strategy::TOLD)?;
+	m.add("WEAKEST", strategy::WEAKEST)?;
 	m.add("AHEAD", strategy::AHEAD)?;
 	m.add("EFFECT", strategy::EFFECT)?;
 	Ok(())

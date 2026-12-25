@@ -26,6 +26,10 @@ pub const EFFECT: usize = 2 + LEVELS + AHEAD + 3;
 const PLAIN: usize = 23;
 const FACE: usize = 29;
 pub const ITEM: usize = PLAIN + FACE + 2 * EFFECT;
+/// The inputs of a token that say what it is; the others say what acting on it would change.
+pub const TOLD: usize = PLAIN + FACE;
+/// The one of them that takes such changes to know: the joker whose sale costs the build the least.
+pub const WEAKEST: usize = 22;
 /// Actions on no token: go on, and reroll the shop.
 pub const VERBS: usize = 2;
 /// The verbs, then two actions per token.
@@ -424,41 +428,43 @@ fn against(
 	desk: &mut Desk,
 	luck: &PseudoRandom,
 ) -> (f32, Option<usize>) {
-	let n = g.areas.jokers.len();
-	let mut typical = |set: &dyn Fn(&mut Game)| {
+	let jokers = &g.areas.jokers;
+	// How strong the build is, all in one number, and the chance it has, changed by `set`.
+	let mut tried = |set: &dyn Fn(&mut Game), blind: &Ahead| -> (f32, f32) {
 		let stage = set_stage(g, &mut desk.stage);
 		set(stage);
-		Typical::new(stage, luck, &mut desk.work.scratch)
+		let t = Typical::new(stage, luck, &mut desk.work.scratch);
+		let mut chance = [0.0];
+		rate(player, stage, &t, std::slice::from_ref(blind), &mut chance);
+		(t.total(), chance[0])
 	};
-	let (mut blind, mut sale) = (*blind, None);
-	let t = if boss == BlindKind::FinalHeart && n > 0 {
-		// With every hand another joker is disabled.
+	if boss == BlindKind::FinalHeart && !jokers.is_empty() {
+		// Every hand disables another joker, whichever.
 		let perished = |c: &Card| matches!(c.ability.sticker, Some(Sticker::Perishable { tally }) if tally <= 0.0);
-		let without = |k: usize| {
-			typical(&|stage| {
+		let mut without = |k: usize| {
+			let set = |stage: &mut Game| {
 				for (i, c) in stage.areas.jokers.iter_mut().enumerate() {
 					c.core.debuff = i == k || perished(c);
 				}
-			})
+			};
+			tried(&set, blind).1
 		};
-		Typical::mean(&(0..n).map(without).collect::<Vec<_>>())
-	} else {
-		let mut best = typical(&|stage| oppose(stage, boss));
-		let eternal = |k: usize| g.areas.jokers[k].ability.sticker == Some(Sticker::Eternal);
-		for k in (0..n).filter(|&k| boss == BlindKind::FinalLeaf && !eternal(k)) {
-			let sold = typical(&|stage| {
+		return ((0..jokers.len()).map(&mut without).sum::<f32>() / jokers.len() as f32, None);
+	}
+	let (mut best, mut sale) = (tried(&|stage| oppose(stage, boss), blind), None);
+	if boss == BlindKind::FinalLeaf {
+		let free = Ahead { boss: None, ..*blind };
+		for k in (0..jokers.len()).filter(|&k| jokers[k].ability.sticker != Some(Sticker::Eternal)) {
+			let sell = |stage: &mut Game| {
 				stage.areas.jokers.remove(k);
-			});
-			if sold.total() > best.total() {
-				(best, sale, blind.boss) = (sold, Some(k), None);
+			};
+			let sold = tried(&sell, &free);
+			if sold.0 > best.0 {
+				(best, sale) = (sold, Some(k));
 			}
 		}
-		best
-	};
-	let mut chance = [0.0];
-	let stage = set_stage(g, &mut desk.stage);
-	rate(player, stage, &t, &[blind], &mut chance);
-	(chance[0], sale)
+	}
+	(best.1, sale)
 }
 
 /// The estimated chance of the build of `g` to clear the next three blinds. Puts its jokers in order.
@@ -788,6 +794,8 @@ fn describe(c: &dyn CardLike, dollars: f64, x: &mut [f32; ITEM]) {
 
 /// The state of play at a strategic decision, from which its view is built.
 struct Scene<'a> {
+	/// Whether to leave out what acts would change (see [`Run::plain`]).
+	plain: bool,
 	g: &'a Game,
 	player: &'a Player,
 	luck: &'a PseudoRandom,
@@ -798,6 +806,9 @@ struct Scene<'a> {
 impl Scene<'_> {
 	/// The effect of `act`, which the game takes: always the money, and the build's power where the outcome is certain.
 	fn effect(&self, act: Act, cost: f64, certain: bool, desk: &mut Desk, x: &mut [f32]) {
+		if self.plain {
+			return;
+		}
 		x[0] = 1.0;
 		if !certain || self.outcome(act, 0.0, desk, x).is_none() {
 			self.money(self.g.run.dollars - cost, x);
@@ -838,15 +849,33 @@ impl Scene<'_> {
 		money[2] = ((dollars / 5.0).floor() / 5.0).clamp(0.0, 2.0) as f32;
 	}
 
-	/// What taking the joker on sale or in a pack by `then` leads to, whether the player can pay it or not: beside the
-	/// jokers held while there is room, else in place of the `weakest`. Returns the act and its slot if it is open
-	/// to the player.
-	fn joker(&self, then: Action, room: bool, weakest: Option<u8>, desk: &mut Desk, x: &mut [f32; ITEM]) -> Option<(usize, Act)> {
+	/// What taking the joker on sale for `cost` or in a pack by `then` leads to, whether the player can pay it or not:
+	/// beside the jokers held while there is room, else in place of the `weakest`. Returns the act and its slot if it
+	/// is open to the player.
+	fn joker(
+		&self,
+		then: Action,
+		cost: f64,
+		room: bool,
+		weakest: Option<u8>,
+		desk: &mut Desk,
+		x: &mut [f32; ITEM],
+	) -> Option<(usize, Act)> {
 		let (slot, act) = if room {
 			(0, Act::Game(then))
 		} else {
 			(1, Act::Swap { joker: weakest?, then })
 		};
+		if self.plain {
+			let g = self.g;
+			let open = match act {
+				Act::Swap { joker, .. } => {
+					cost <= g.run.dollars - g.run.bankrupt_at + g.areas.jokers[usize::from(joker)].core.sell_cost
+				}
+				_ => g.check(then).is_ok(),
+			};
+			return open.then_some((slot, act));
+		}
 		let x = &mut x[side(slot)];
 		if self.outcome(act, 0.0, desk, x).is_some() {
 			x[0] = 1.0;
@@ -860,6 +889,15 @@ impl Scene<'_> {
 fn side(slot: usize) -> std::ops::Range<usize> {
 	let at = PLAIN + FACE + slot * EFFECT;
 	at..at + EFFECT
+}
+
+/// A decision as critics are shown it, without the game behind it.
+pub struct Glimpse {
+	pub view: View,
+	/// The blind the run faces.
+	pub place: usize,
+	pub came: (usize, u16),
+	pub over: bool,
 }
 
 /// One run played to its next strategic decision.
@@ -885,6 +923,8 @@ pub struct Run {
 	/// Whether to stop where a blind is chosen, even with nothing to decide: what the run is worth there tells the
 	/// decisions before the blind apart from the luck in it.
 	pub pause: bool,
+	/// Whether views only say what is on the table, not what acting on it would change: that takes most of the work.
+	pub plain: bool,
 	/// Plays of each blind at most: the run goes on from one that cleared it, for the share of those that did.
 	pub tries: u32,
 	/// The game before the blind was chosen, for playing it several times.
@@ -898,6 +938,10 @@ pub struct Run {
 	/// The product of all shares, and what blinds it got past are worth by it.
 	pub weight: f32,
 	pub passed: f32,
+	/// How often the shop, the pack or the hand that a step brings is dealt again, and the decisions other deals would
+	/// have led to: against them it shows what of the change was luck.
+	pub redeals: usize,
+	pub others: Vec<Glimpse>,
 }
 
 const LONGEST_RUN: u32 = 1500;
@@ -917,6 +961,7 @@ impl Run {
 			record: false,
 			skips: true,
 			pause: false,
+			plain: false,
 			tries: 1,
 			eve: None,
 			memo: Memo::default(),
@@ -925,18 +970,59 @@ impl Run {
 			plays: 0,
 			weight: 1.0,
 			passed: 0.0,
+			redeals: 0,
+			others: Vec::new(),
 		}
 	}
 
-	/// The run as it would go on from here, its hidden cards and offers dealt anew by `seed`.
-	pub fn branch(&self, seed: u64) -> Run {
+	pub fn glimpse(self) -> Glimpse {
+		Glimpse {
+			place: place(&self.game),
+			came: self.came,
+			over: self.over.is_some(),
+			view: self.view,
+		}
+	}
+
+	/// The run at the next decision after the action `index`, one the view offers, with all that is hidden dealt anew by
+	/// `seed` before. Its views are plain ones or not.
+	pub fn after(&self, index: usize, seed: u64, plain: bool, player: &Player, desk: &mut Desk) -> Run {
 		let mut game = self.game.clone();
 		game.resample_hidden(&format!("branch{seed:x}"));
 		let mut run = Run::new(game, seed);
-		run.view = self.view.clone();
 		run.memo.now = self.memo.now.clone();
 		(run.skips, run.pause, run.tries, run.settled) = (self.skips, self.pause, self.tries, self.settled);
+		run.plain = plain;
+		let (act, came) = self.chosen(index);
+		run.go(act, came, player, desk);
 		run
+	}
+
+	/// Whether chance decides what the decision after the action `index` is about: also the hand something held may be
+	/// used on.
+	fn reveals(&self, index: usize) -> bool {
+		let plans = || self.game.areas.consumables.iter().any(|c| takes_cards(c.kind));
+		self.view.chancy(index) || index == 0 && self.game.flow.phase == Phase::BlindSelect && plans()
+	}
+
+	/// The seeds of this decision's other deals: the run's own choices stay what they are without them.
+	fn other_seeds(&self) -> impl Iterator<Item = u64> + use<> {
+		let seed = splitmix64(self.seed ^ splitmix64(!u64::from(self.decisions)));
+		(0..self.redeals as u64).map(move |k| splitmix64(seed ^ splitmix64(k)))
+	}
+
+	/// The first decision after the blind just cleared, on other deals of the shop.
+	fn other_shops(&self, player: &Player, desk: &mut Desk) -> Vec<Glimpse> {
+		let shop = |seed: u64| {
+			let mut game = self.game.clone();
+			game.resample_hidden(&format!("shop{seed:x}"));
+			let mut run = Run::new(game, seed);
+			(run.skips, run.pause, run.tries, run.plain) = (self.skips, self.pause, self.tries, true);
+			(run.came, run.share) = (self.came, self.share);
+			run.advance(player, desk);
+			run.glimpse()
+		};
+		self.other_seeds().map(shop).collect()
 	}
 
 	fn next_seed(&mut self) -> u64 {
@@ -950,17 +1036,32 @@ impl Run {
 			// The run ended before its first decision.
 			return;
 		}
+		self.others.clear();
+		if self.redeals > 0 && self.reveals(index) {
+			self.others = self.other_seeds().map(|seed| self.after(index, seed, true, player, desk).glimpse()).collect();
+		}
+		let (act, came) = self.chosen(index);
+		self.go(act, came, player, desk);
+	}
+
+	/// The act offered as `index`, and the way that leads to the decision after it (see [`Run::came`]).
+	fn chosen(&self, index: usize) -> (Act, (usize, u16)) {
 		let offered = self.view.acts.iter().find(|&&(i, _)| usize::from(i) == index);
 		let &(_, act) = offered.expect("an offered action");
-		self.decisions += 1;
-		self.share = None;
-		self.came = match index.checked_sub(VERBS) {
+		let came = match index.checked_sub(VERBS) {
 			None => (1 + phase_index(&self.game) * VERBS + index, NOBODY),
 			Some(k) => {
 				let token = &self.view.tokens[k / 2];
 				(1 + 4 * VERBS + 2 * usize::from(token.area) + k % 2, token.id)
 			}
 		};
+		(act, came)
+	}
+
+	fn go(&mut self, act: Act, came: (usize, u16), player: &Player, desk: &mut Desk) {
+		self.decisions += 1;
+		self.share = None;
+		self.came = came;
 		self.apply(act, desk);
 		self.advance(player, desk);
 	}
@@ -1058,6 +1159,9 @@ impl Run {
 			}
 			match self.game.flow.phase {
 				Phase::RoundEval => {
+					if self.redeals > 0 {
+						self.others = self.other_shops(player, desk);
+					}
 					let _ = self.game.step(Action::CashOut);
 				}
 				Phase::Round if self.settled || !self.has_plans() => self.fight(player, desk),
@@ -1097,7 +1201,9 @@ impl Run {
 		desk.memo.turn();
 		let (now, t) = power(g, player, desk, &luck);
 		self.chance = now.ahead[0];
+		let plain = self.plain;
 		let scene = Scene {
+			plain,
 			g,
 			player,
 			luck: &luck,
@@ -1161,7 +1267,7 @@ impl Run {
 			};
 			let can = can && legal(sell);
 			let mut left = None;
-			if can {
+			if can && !plain {
 				let x = &mut x[side(1)];
 				x[0] = 1.0;
 				// A ready Invisible Joker leaves a copy of a random joker.
@@ -1178,6 +1284,10 @@ impl Run {
 				&& can
 			{
 				offer(view, k, 1, Act::Game(sell));
+				if plain && c.core.edition != Some(Edition::Negative) {
+					// Any will do where nothing is said of what a swap brings.
+					weakest = weakest.or(Some((0.0, i as u8, k)));
+				}
 				if let Some(left) = left.filter(|_| c.core.edition != Some(Edition::Negative)) {
 					let left = left.promise();
 					if weakest.is_none_or(|w| left > w.0) {
@@ -1186,8 +1296,8 @@ impl Run {
 				}
 			}
 		}
-		if let Some((_, _, k)) = weakest {
-			view.tokens[k].x[22] = 1.0;
+		if let Some((_, _, k)) = weakest.filter(|_| !plain) {
+			view.tokens[k].x[WEAKEST] = 1.0;
 		}
 		let weakest = weakest.map(|w| w.1);
 
@@ -1229,7 +1339,7 @@ impl Run {
 				};
 				let cost = c.core().cost;
 				if let Some(card) = c.as_card().filter(|c| c.joker().is_some()) {
-					let act = scene.joker(buy, room(card), weakest, desk, &mut x);
+					let act = scene.joker(buy, cost, room(card), weakest, desk, &mut x);
 					if let Some((k, (slot, act))) = add(view, identity(card.kind), Place::Shop, x).zip(act) {
 						offer(view, k, slot, act);
 					}
@@ -1300,7 +1410,7 @@ impl Run {
 					targets: CardMask::EMPTY,
 				};
 				if let Some(card) = c.as_card().filter(|c| c.joker().is_some()) {
-					let act = scene.joker(pick, room(card), weakest, desk, &mut x);
+					let act = scene.joker(pick, 0.0, room(card), weakest, desk, &mut x);
 					if let Some((k, (slot, act))) = add(view, identity(card.kind), Place::Pack, x).zip(act) {
 						offer(view, k, slot, act);
 					}
@@ -1579,6 +1689,15 @@ fn survey(scene: &Scene<'_>, x: &mut [f32; GLOBAL]) {
 	p.put(scene.t.last() / 4.0);
 	p.put(scene.t.dry() / 4.0);
 	p.put(g.setup.starting_params.ante_scaling.log2() / 3.0);
+	// Which ranks are enhanced, and which have seals or editions.
+	for c in cards() {
+		if let Some(r) = c.effective_rank() {
+			let k = p.at + usize::from(r.id()) - 2;
+			p.x[k] += if c.enhancement == Enhancement::Base { 0.0 } else { 0.25 };
+			p.x[k + 13] += if c.seal.is_none() && c.core.edition.is_none() { 0.0 } else { 0.25 };
+		}
+	}
+	p.at += 26;
 	debug_assert!(p.at <= GLOBAL, "{} numbers", p.at);
 }
 
@@ -1671,6 +1790,37 @@ mod tests {
 		assert!(n > 1000 && deepest >= 4, "{n} decisions, ante {deepest}");
 	}
 
+	/// A plain view says the same of what is on the table and offers the same actions.
+	#[test]
+	fn a_plain_view_leaves_out_only_what_acts_would_change() {
+		let mut n = 0;
+		for (seed, back) in Back::simulated().enumerate() {
+			wander(500 + seed as u64, back, |run, player, desk| {
+				let mut other = Run::new(run.game.clone(), run.seed);
+				other.plain = true;
+				other.look(player, desk);
+				assert_eq!(run.view.global, other.view.global);
+				assert_eq!(run.view.tokens.len(), other.view.tokens.len());
+				for (a, b) in run.view.tokens.iter().zip(&other.view.tokens) {
+					let told = |t: &Token| {
+						let mut x = t.x[..TOLD].to_vec();
+						x[WEAKEST] = 0.0;
+						x
+					};
+					assert_eq!((a.id, a.area, told(a)), (b.id, b.area, told(b)));
+					assert!(b.x[TOLD..].iter().all(|x| *x == 0.0));
+				}
+				let kept = |v: &View| {
+					let acts = v.acts.iter().filter(|a| !matches!(a.1, Act::Swap { .. }));
+					acts.map(|a| a.0).collect::<Vec<_>>()
+				};
+				assert_eq!(kept(&run.view), kept(&other.view));
+				n += 1;
+			});
+		}
+		assert!(n > 400, "{n}");
+	}
+
 	/// A hand whose cards all have an enhancement can still be given another one, and what that brings is stated.
 	#[test]
 	fn a_card_that_has_everything_can_still_be_changed() {
@@ -1729,6 +1879,17 @@ mod tests {
 		other.areas.jokers[0].core.debuff = true;
 		assert_eq!(chance(&g)[2], chance(&other)[2]);
 		assert_ne!(chance(&g)[0], chance(&other)[0]);
+		// Which of two jokers it disables first plays no part, even where one of them changes what makes a hand.
+		let pair = |jokers: [Joker; 2]| {
+			let mut g = Game::new_run("LAST", Back::Red, Stake::Gold);
+			for joker in jokers {
+				g.inject(Inject::joker(joker));
+			}
+			g.blind_select.boss = BlindKind::FinalHeart;
+			chance(&g)[2]
+		};
+		let (one, two) = (pair([Joker::FourFingers, Joker::Joker]), pair([Joker::Joker, Joker::FourFingers]));
+		assert!((one - two).abs() < 1e-6, "{one} {two}");
 
 		g.inject(Inject::joker(Joker::Joker));
 		g.blind_select.boss = BlindKind::FinalLeaf;

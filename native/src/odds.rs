@@ -315,24 +315,6 @@ impl Typical {
 		}
 	}
 
-	/// What hands score on average where one of `all` holds, each as often.
-	pub fn mean(all: &[Typical]) -> Typical {
-		let mut t = all[0];
-		let share = 1.0 / all.len() as f32;
-		let mean = |of: &dyn Fn(&Typical) -> f32| all.iter().map(|t| share * of(t)).sum::<f32>();
-		for (k, scores) in t.of_kind.iter_mut().enumerate() {
-			for (r, score) in scores.iter_mut().enumerate() {
-				*score = mean(&|t| t.of_kind[k][r]);
-			}
-		}
-		for (s, score) in t.flush.iter_mut().enumerate() {
-			*score = mean(&|t| t.flush[s]);
-		}
-		(t.straight, t.two_pair, t.full_house) = (mean(&|t| t.straight), mean(&|t| t.two_pair), mean(&|t| t.full_house));
-		(t.last, t.dry) = (mean(&|t| t.last), mean(&|t| t.dry));
-		t
-	}
-
 	/// Cards a straight or a flush takes.
 	fn run_size(&self) -> usize {
 		if self.flags.four_fingers { 4 } else { 5 }
@@ -1179,7 +1161,8 @@ impl Player {
 		let misprint = any(Joker::Misprint);
 		let lucky = |c: &PlayingCard| c.enhancement == Enhancement::Lucky && !c.core.debuff;
 		// What no play escapes: Misprint's draw, and the held cards The Hook takes before the hand scores.
-		let unsure = misprint || g.blind.active(BlindKind::Hook);
+		let hook = g.blind.active(BlindKind::Hook);
+		let unsure = misprint || hook;
 		let chancy = unsure || any(Joker::Bloodstone) || any(Joker::Space) || g.areas.hand.cards.iter().any(lucky);
 		let hidden = g.areas.hand.cards.iter().any(|c| c.core.face_down);
 		let five = g.blind.active(BlindKind::Psychic) && g.areas.hand.cards.len() >= LONGEST;
@@ -1212,15 +1195,16 @@ impl Player {
 			};
 			luck.0.iter().filter(hit).count() as f32 / luck.0.len() as f32
 		};
-		// Whether it does even if every chance effect fails, Misprint draws nothing and The Hook takes all that is held.
+		// Whether it does even if every chance effect fails, Misprint draws nothing and, against The Hook, nothing held
+		// counts for it.
 		let certain = |scratch: &mut Scratch, mask: u32| -> bool {
 			let copy = scratch.copy(g, luck.first());
 			copy.run.probabilities = 0.0;
-			for c in copy.areas.jokers.iter_mut().filter(|c| c.is_joker(Joker::Misprint)) {
+			for c in copy.areas.jokers.iter_mut().filter(|c| c.is_joker(Joker::Misprint) || hook && c.is_joker(Joker::Blackboard)) {
 				c.core.debuff = true;
 			}
 			let mut mask = CardMask::from_bits(mask);
-			if g.blind.active(BlindKind::Hook) {
+			if hook {
 				let hand = &mut copy.areas.hand.cards;
 				let mut at = 0;
 				hand.retain(|_| {
@@ -1387,9 +1371,13 @@ impl Player {
 			}
 			if chancy {
 				let mut hit = clears(scratch, v.mask);
-				if hit == 1.0 && !certain(scratch, v.mask) {
-					// The few draws looked at do not tell how often it fails.
-					hit -= 0.5 / luck.0.len() as f32;
+				if hit == 1.0 {
+					// The few draws looked at do not tell how often it fails. Against The Hook nothing is ever certain.
+					hit -= match (certain(scratch, v.mask), hook) {
+						(true, false) => 0.0,
+						(true, true) => 0.005,
+						(false, _) => 0.5 / luck.0.len() as f32,
+					};
 				}
 				v.clear = hit + (1.0 - hit) * v.clear;
 				v.worth = hit * cleared + (1.0 - hit) * v.worth;
@@ -1732,7 +1720,16 @@ mod tests {
 		// 52 chips need nothing held.
 		g.blind.chips = 52.0;
 		let m = player.decide(&g, 3, 0, &mut w);
-		assert!(m.play && m.clear == 1.0, "{m:?}");
+		assert!(m.play && (0.99..1.0).contains(&m.clear), "{m:?}");
+		// 150 need Blackboard, which one red card held turns off unless The Hook takes it.
+		g.inject(Inject::joker(Joker::Blackboard));
+		for (i, c) in g.areas.hand.cards.iter_mut().enumerate() {
+			c.enhancement = Enhancement::Base;
+			c.suit = if i == 7 { Suit::Hearts } else { [Suit::Spades, Suit::Clubs][i % 2] };
+		}
+		g.blind.chips = 150.0;
+		let seen: Vec<f32> = (0..200).map(|seed| player.decide(&g, seed, 0, &mut w).clear).collect();
+		assert!(seen.iter().all(|c| *c < 0.95) && seen.iter().any(|c| *c > 0.0), "{seen:?}");
 	}
 
 	/// What chance pays counts as often as the card scores.

@@ -14,7 +14,7 @@ use sim::{Action, Game, Stake};
 use crate::blinds::{Blinds, Theme, estimate, make_up};
 use crate::odds::{FEATURES, Player, Row};
 use crate::search::Effort;
-use crate::strategy::{ACTIONS, Desk, GLOBAL, ITEM, PLACES, Run, place, promise};
+use crate::strategy::{ACTIONS, Desk, GLOBAL, Glimpse, ITEM, PLACES, Run, TOLD, View, place, promise};
 
 /// A finished game.
 #[derive(Clone, Copy, Default)]
@@ -70,11 +70,22 @@ pub struct Table {
 	pause: bool,
 	/// Plays of each blind at most (see [`Run::tries`]).
 	tries: u32,
+	/// How often what a step brings is dealt again (see [`Run::redeals`]).
+	redeals: usize,
 	/// The share of the games that ask for fewer chips, down to this many halvings.
 	ease: (f64, f64),
-	/// The share of the games that begin at a later ante with a made-up build that can stand there.
+	/// The share of the games that begin at a later ante, and that of them which go on from where a run stood that began at
+	/// ante 1; the others have a made-up build that can stand there.
 	late: f64,
+	relive: f64,
+	/// By ante, the last runs that came to its first shop.
+	past: [Vec<Game>; 9],
 }
+
+/// The antes at which late games begin.
+const LATER: std::ops::RangeInclusive<usize> = 3..=8;
+/// Runs remembered for each of them.
+const REMEMBERED: usize = 256;
 
 impl Table {
 	/// Game `k` for a seat, played to its first decision.
@@ -88,13 +99,21 @@ impl Table {
 		let halvings = if !late && chance(1) < self.ease.0 { chance(2) * self.ease.1 } else { 0.0 };
 		game.setup.starting_params.ante_scaling *= (-halvings).exp2();
 		if late {
-			game = self.begin_late(&game, index, desk);
+			let stood = &self.past[LATER.start() + (splitmix64(index ^ splitmix64(4)) % LATER.count() as u64) as usize];
+			game = if stood.is_empty() || chance(5) >= self.relive {
+				self.begin_late(&game, index, desk)
+			} else {
+				let mut g = stood[(splitmix64(index ^ splitmix64(6)) % stood.len() as u64) as usize].clone();
+				g.resample_hidden(&format!("again{index:x}"));
+				g
+			};
 		}
 		let mut run = Run::new(game, splitmix64(index ^ 0x6f77_6e61_6765_6e74));
 		run.record = splitmix64(index) as f64 / (u64::MAX as f64) < self.record;
 		run.skips = self.skips;
 		run.pause = self.pause;
 		run.tries = self.tries;
+		run.redeals = self.redeals;
 		if idle {
 			run.over = Some(false);
 		} else {
@@ -144,16 +163,44 @@ impl Table {
 	}
 }
 
-/// What the decisions of `runs` look like. `global` and `offered` have one row per run; the tokens of all follow each other,
-/// `counts` of them per run. `place` is the blind each run faces and `came` the way it came to the decision; no run
-/// offers nothing.
-fn show<'py>(py: Python<'py>, runs: &[Option<&Run>]) -> PyResult<Bound<'py, PyDict>> {
-	let n = runs.len();
-	let counts: Vec<i32> = runs.iter().map(|r| r.map_or(0, |r| r.view.tokens.len() as i32)).collect();
+/// A decision as a network is shown it.
+#[derive(Clone, Copy)]
+struct Sight<'a> {
+	view: &'a View,
+	/// The blind the run faces.
+	place: usize,
+	/// The way it came to the decision (see [`Run::came`]).
+	came: (usize, u16),
+}
+
+impl<'a> Sight<'a> {
+	fn of(run: &'a Run) -> Sight<'a> {
+		Sight {
+			view: &run.view,
+			place: place(&run.game),
+			came: run.came,
+		}
+	}
+
+	/// Nothing where the run is over.
+	fn from(g: &'a Glimpse) -> Option<Sight<'a>> {
+		(!g.over).then_some(Sight {
+			view: &g.view,
+			place: g.place,
+			came: g.came,
+		})
+	}
+}
+
+/// The decisions `all` as arrays. `global` and `offered` have one row for each; their tokens follow each other, `counts` of
+/// them for each, with their first `width` inputs. Where there is no decision nothing is offered.
+fn show<'py>(py: Python<'py>, all: &[Option<Sight>], width: usize) -> PyResult<Bound<'py, PyDict>> {
+	let n = all.len();
+	let counts: Vec<i32> = all.iter().map(|s| s.map_or(0, |s| s.view.tokens.len() as i32)).collect();
 	let total = counts.iter().sum::<i32>() as usize;
 	let global = PyArray2::<f32>::zeros(py, [n, GLOBAL], false);
 	let offered = PyArray2::<bool>::zeros(py, [n, ACTIONS], false);
-	let items = PyArray2::<f32>::zeros(py, [total, ITEM], false);
+	let items = PyArray2::<f32>::zeros(py, [total, width], false);
 	let ids = PyArray1::<i64>::zeros(py, total, false);
 	let areas = PyArray1::<i64>::zeros(py, total, false);
 	let places = PyArray1::<i64>::zeros(py, n, false);
@@ -168,7 +215,7 @@ fn show<'py>(py: Python<'py>, runs: &[Option<&Run>]) -> PyResult<Bound<'py, PyDi
 		let mut parts = Vec::with_capacity(n);
 		for &c in &counts {
 			let c = c as usize;
-			let (x, rest) = items.split_at_mut(c * ITEM);
+			let (x, rest) = items.split_at_mut(c * width);
 			items = rest;
 			let (i, rest) = ids.split_at_mut(c);
 			ids = rest;
@@ -177,21 +224,21 @@ fn show<'py>(py: Python<'py>, runs: &[Option<&Run>]) -> PyResult<Bound<'py, PyDi
 			parts.push((x, i, a));
 		}
 		py.detach(|| {
-			runs.par_iter()
+			all.par_iter()
 				.zip(global.par_chunks_mut(GLOBAL))
 				.zip(offered.par_chunks_mut(ACTIONS))
 				.zip(places.par_iter_mut().zip(came.par_chunks_mut(2)))
 				.zip(parts)
-				.for_each(|((((run, global), offered), (at, came)), (x, ids, areas))| {
-					let Some(run) = run else { return };
-					global.copy_from_slice(&run.view.global);
-					for i in run.view.offered() {
+				.for_each(|((((sight, global), offered), (at, came)), (x, ids, areas))| {
+					let Some(s) = sight else { return };
+					global.copy_from_slice(&s.view.global);
+					for i in s.view.offered() {
 						offered[i] = true;
 					}
-					*at = place(&run.game) as i64;
-					came.copy_from_slice(&[run.came.0 as i64, i64::from(run.came.1)]);
-					for (k, t) in run.view.tokens.iter().enumerate() {
-						x[k * ITEM..(k + 1) * ITEM].copy_from_slice(&t.x);
+					*at = s.place as i64;
+					came.copy_from_slice(&[s.came.0 as i64, i64::from(s.came.1)]);
+					for (k, t) in s.view.tokens.iter().enumerate() {
+						x[k * width..(k + 1) * width].copy_from_slice(&t.x[..width]);
 						ids[k] = i64::from(t.id);
 						areas[k] = i64::from(t.area);
 					}
@@ -213,7 +260,7 @@ fn show<'py>(py: Python<'py>, runs: &[Option<&Run>]) -> PyResult<Bound<'py, PyDi
 #[pymethods]
 impl Table {
 	#[new]
-	#[pyo3(signature = (seats, weights, first, decks, games=None, dollar=0.004, record=0.0, effort=None, skips=true, pause=false, tries=1, ease=(0.0, 0.0), late=0.0))]
+	#[pyo3(signature = (seats, weights, first, decks, games=None, dollar=0.004, record=0.0, effort=None, skips=true, pause=false, tries=1, redeals=0, ease=(0.0, 0.0), late=0.0, relive=0.0))]
 	#[allow(clippy::too_many_arguments)]
 	fn new(
 		py: Python<'_>,
@@ -228,8 +275,10 @@ impl Table {
 		skips: bool,
 		pause: bool,
 		tries: u32,
+		redeals: usize,
 		ease: (f64, f64),
 		late: f64,
+		relive: f64,
 	) -> PyResult<Table> {
 		if tries == 0 {
 			return Err(PyValueError::new_err("every blind is played at least once"));
@@ -257,8 +306,11 @@ impl Table {
 			skips,
 			pause,
 			tries,
+			redeals,
 			ease,
 			late,
+			relive,
+			past: Default::default(),
 		};
 		table.seats = py.detach(|| {
 			(0..seats)
@@ -306,28 +358,27 @@ impl Table {
 
 	/// The decisions at hand, one per seat (see [`show`]).
 	fn observe<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-		let runs: Vec<Option<&Run>> = self.seats.iter().map(|s| (!s.idle).then_some(&s.run)).collect();
-		show(py, &runs)
+		let all: Vec<Option<Sight>> = self.seats.iter().map(|s| (!s.idle).then(|| Sight::of(&s.run))).collect();
+		show(py, &all, ITEM)
 	}
 
 	/// Where every action offered in `seats` leads, with all that is hidden dealt anew each time: the decisions after them
-	/// (see [`show`]), each with its `seat`, its `action`, and whether the run is `over`. An action that puts cards nobody
-	/// has seen on the table is tried on `deals` deals. The runs themselves stay.
+	/// (see [`show`]), told plainly (see [`Run::plain`]), each with its `seat`, its `action`, and whether the run is
+	/// `over`. An action that puts cards nobody has seen on the table is tried on `deals` deals. The runs themselves stay.
 	#[pyo3(signature = (seats, seed, deals=1))]
 	fn peek<'py>(&self, py: Python<'py>, seats: Vec<usize>, seed: u64, deals: usize) -> PyResult<Bound<'py, PyDict>> {
 		if let Some(i) = seats.iter().find(|&&i| i >= self.seats.len() || self.seats[i].idle) {
 			return Err(PyValueError::new_err(format!("seat {i} has no decision at hand")));
 		}
-		let after: Vec<(i64, i64, Run)> = py.detach(|| {
+		let after: Vec<(i64, i64, Glimpse)> = py.detach(|| {
 			seats
 				.into_par_iter()
 				.map_init(Desk::default, |desk, i| {
 					let run = &self.seats[i].run;
 					let go = |(a, k): (usize, usize)| {
 						let salt = ((i * ACTIONS + a) as u64) << 16 | k as u64;
-						let mut next = run.branch(splitmix64(seed ^ splitmix64(salt)));
-						next.act(a, &self.player, desk);
-						(i as i64, a as i64, next)
+						let next = run.after(a, splitmix64(seed ^ splitmix64(salt)), true, &self.player, desk);
+						(i as i64, a as i64, next.glimpse())
 					};
 					let deals = |a| if run.view.chancy(a) { deals } else { 1 };
 					let all = run.view.offered().flat_map(|a| (0..deals(a)).map(move |k| (a, k)));
@@ -336,12 +387,68 @@ impl Table {
 				.flatten_iter()
 				.collect()
 		});
-		let runs: Vec<Option<&Run>> = after.iter().map(|(_, _, r)| r.over.is_none().then_some(r)).collect();
-		let d = show(py, &runs)?;
-		d.set_item("seat", after.iter().map(|a| a.0).collect::<Vec<_>>().to_pyarray(py))?;
-		d.set_item("action", after.iter().map(|a| a.1).collect::<Vec<_>>().to_pyarray(py))?;
-		d.set_item("over", after.iter().map(|a| a.2.over.is_some()).collect::<Vec<_>>().to_pyarray(py))?;
+		let all: Vec<Option<Sight>> = after.iter().map(|(_, _, g)| Sight::from(g)).collect();
+		let d = show(py, &all, TOLD)?;
+		d.set_item("seat", after.iter().map(|l| l.0).collect::<Vec<_>>().to_pyarray(py))?;
+		d.set_item("action", after.iter().map(|l| l.1).collect::<Vec<_>>().to_pyarray(py))?;
+		d.set_item("over", after.iter().map(|l| l.2.over).collect::<Vec<_>>().to_pyarray(py))?;
 		Ok(d)
+	}
+
+	/// The decisions the last step would have led to on other deals of the shop, the pack or the hand it brought (see
+	/// [`show`]), told plainly, each with its `seat`. Seats whose step left nothing to chance have none.
+	fn others<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+		let of = |(i, s): (usize, &'_ Seat)| (0..s.run.others.len()).map(move |_| i as i64);
+		let seats: Vec<i64> = self.seats.iter().enumerate().flat_map(of).collect();
+		let all: Vec<Option<Sight>> = self.seats.iter().flat_map(|s| s.run.others.iter().map(Sight::from)).collect();
+		let d = show(py, &all, TOLD)?;
+		d.set_item("seat", seats.to_pyarray(py))?;
+		Ok(d)
+	}
+
+	/// A table where the runs in `seats` go on from the `actions` given for them, one seat for each, with all that is hidden
+	/// dealt anew by the `seeds` given for them. No other games are played there.
+	fn fork(&self, py: Python<'_>, seats: Vec<usize>, actions: Vec<usize>, seeds: Vec<u64>) -> PyResult<Table> {
+		let offers = |i: usize, a: usize| self.seats.get(i).is_some_and(|s| !s.idle && s.run.view.offered().any(|o| o == a));
+		if actions.len() != seats.len() || seeds.len() != seats.len() {
+			return Err(PyValueError::new_err("one action and one seed per seat"));
+		}
+		if let Some((i, a)) = seats.iter().zip(&actions).find(|&(&i, &a)| !offers(i, a)) {
+			return Err(PyValueError::new_err(format!("seat {i} does not offer action {a}")));
+		}
+		let n = seats.len() as u64;
+		let runs = py.detach(|| {
+			(0..seats.len())
+				.into_par_iter()
+				.map_init(Desk::default, |desk, k| {
+					let from = &self.seats[seats[k]];
+					Seat {
+						run: from.run.after(actions[k], splitmix64(seeds[k]), false, &self.player, desk),
+						game: k as u64,
+						halvings: from.halvings,
+						late: from.late,
+						idle: false,
+					}
+				})
+				.collect()
+		});
+		Ok(Table {
+			seats: runs,
+			player: self.player.clone(),
+			first: 0,
+			decks: self.decks.clone(),
+			games: Some(n),
+			next: n,
+			record: 0.0,
+			skips: self.skips,
+			pause: self.pause,
+			tries: self.tries,
+			redeals: 0,
+			ease: (0.0, 0.0),
+			late: 0.0,
+			relive: 0.0,
+			past: Default::default(),
+		})
 	}
 
 	/// Takes each seat's action and plays on to its next decision. A game that ends is reported and the seat starts
@@ -395,6 +502,19 @@ impl Table {
 				})
 				.collect()
 		});
+		if self.relive > 0.0 {
+			for (seat, _) in seats.iter().zip(&ends).filter(|(s, e)| e.fought && !e.over && !s.late && s.halvings == 0.0) {
+				let (g, ante) = (&seat.run.game, seat.run.game.run.ante as usize);
+				if g.flow.phase == Phase::Shop && place(g) % 3 == 0 && LATER.contains(&ante) {
+					let past = &mut self.past[ante];
+					if past.len() < REMEMBERED {
+						past.push(g.clone());
+					} else {
+						past[(splitmix64(seat.game) % REMEMBERED as u64) as usize] = g.clone();
+					}
+				}
+			}
+		}
 		// Free seats take the next games in turn, whichever finished first.
 		let first = self.next;
 		let free: Vec<(u64, &mut Seat)> = (first..).zip(seats.iter_mut().zip(&ends).filter(|(_, e)| e.over).map(|(s, _)| s)).collect();
