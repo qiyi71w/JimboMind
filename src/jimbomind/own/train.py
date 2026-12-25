@@ -34,11 +34,13 @@ DECKS = ["b_red", "b_blue", "b_yellow", "b_green", "b_black", "b_magic", "b_nebu
 # Seed indices: all of them start training seeds; games to train on and games to measure on never meet.
 TRAIN_SEEDS = 8_000_000_000_000
 CHECK_SEEDS = 7_300_000_000_000
+SEED_SPAN = 10_000_000_000  # what a run may use of them, by its own seed
 
 
 @dataclass
 class Plan:
     seats: int = 2048
+    players: int = 1  # processes that share the seats: more than one where a single one cannot keep all cores busy
     steps: int = 16
     minibatch: int = 2048
     passes: int = 1  # over every rollout
@@ -108,7 +110,7 @@ class Rollout:
 
 
 class Side:
-    """Half of the seats: while its games play on, the network looks at the other half."""
+    """Half of a player's seats: while its games play on, the network looks at the other half."""
 
     def __init__(self, table: "J.Table", pool: ThreadPoolExecutor, net: Net) -> None:
         self.table, self.pool, self.net = table, pool, net
@@ -191,20 +193,22 @@ def collect(sides: list[Side], steps: int, looks: float = 0.0, deals: int = 1, d
 
 
 def tables(plan: Plan, estimate: np.ndarray, first: int, record: float, halvings: float, skips: bool) -> list["J.Table"]:
+    """The seats of one player, half on each side."""
     return [
         J.Table(
-            plan.seats // 2, estimate, first + k * 5_000_000_000, DECKS, record=record, skips=skips, pause=True, tries=plan.tries,
-            redeals=plan.redeals, ease=(plan.easy, halvings), late=plan.late, relive=plan.relive,
+            plan.seats // plan.players // 2, estimate, first + k * (SEED_SPAN // plan.players // 2), DECKS, record=record, skips=skips,
+            pause=True, tries=plan.tries, redeals=plan.redeals, ease=(plan.easy, halvings), late=plan.late, relive=plan.relive,
         )
         for k in range(2)
     ]
 
 
 def player(
-    orders, rounds, plan: Plan, shape: Shape, estimate: np.ndarray, first: int, record: float, halvings: float, skips: bool,
+    which: int, orders, rounds, plan: Plan, shape: Shape, estimate: np.ndarray, first: int, record: float, halvings: float, skips: bool,
 ) -> None:
-    """The player's process: plays a round with every order it gets, which holds the weights to play with, and hands it over
+    """The process of a player: plays a round with every order it gets, which holds the weights to play with, and hands it over
     with the in-round estimates it kept and the number of games begun on either side."""
+    first += which * (SEED_SPAN // plan.players)
     os.nice(10)  # its threads take every core; the learner's single one should not have to queue
     signal.signal(signal.SIGTERM, signal.SIG_IGN)  # the learner is asked to stop, and still needs the round at hand
     device = torch.device("cuda")
@@ -224,7 +228,7 @@ def player(
                 s.table.set_estimate(order["estimate"].numpy())
         played = collect(sides, plan.steps, plan.looks, plan.deals, dice)
         kept = [{k: torch.from_numpy(v) for k, v in s.table.rounds().items()} for s in sides] if record else []
-        rounds.put((played, kept, max(s.table.dealt() for s in sides), time.time() - t))
+        rounds.put((which, played, kept, max(s.table.dealt() for s in sides), time.time() - t))
 
 
 @torch.no_grad()
@@ -412,6 +416,8 @@ def main() -> None:
         p.error("--odds or --start is needed")
     if not 0 <= plan.seed < 1000:
         p.error("--seed goes from 0 to 999")
+    if plan.players < 1 or plan.seats % (2 * plan.players):
+        p.error("--seats takes a multiple of twice the --players")
     if plan.check_games <= 0 or plan.check_games % len(DECKS):
         p.error(f"--check-games takes a multiple of {len(DECKS)}: as many games on every deck")
     args.out.mkdir(parents=True, exist_ok=True)
@@ -443,37 +449,43 @@ def main() -> None:
         log.flush()
 
     note("plan", plan=asdict(plan), shape=asdict(shape), parameters=sum(p.numel() for p in net.parameters()), done=done)
-    # While the network learns from one round of play, a process of its own plays the next with a copy of the weights.
-    # A resumed run plays games no earlier part has seen: `dealt` of them have begun on either side.
-    dealt = done["dealt"]
-    first = TRAIN_SEEDS + plan.seed * 10_000_000_000 + dealt
+    # While the network learns from one round of play, processes of their own play the next with a copy of the weights.
+    # A resumed run plays games no earlier part has seen: `dealt` of them have begun on either side of every player.
+    dealt, side = done["dealt"], plan.seats // plan.players // 2
+    first = TRAIN_SEEDS + plan.seed * SEED_SPAN + dealt
     mp = torch.multiprocessing.get_context("spawn")
-    orders, rounds = mp.Queue(), mp.Queue()
-    worker = mp.Process(
-        target=player, daemon=True,
-        args=(orders, rounds, plan, shape, estimate, first, plan.record if learner else 0.0, done["halvings"], plan.skip_after <= 0),
-    )
-    worker.start()
-    atexit.register(worker.kill)
+    orders, rounds = [mp.Queue() for _ in range(plan.players)], mp.Queue()
+    told = (plan, shape, estimate, first, plan.record if learner else 0.0, done["halvings"], plan.skip_after <= 0)
+    workers = [mp.Process(target=player, daemon=True, args=(k, q, rounds, *told)) for k, q in enumerate(orders)]
+    for w in workers:
+        w.start()
+        atexit.register(w.kill)
 
     def play_on(u: int) -> None:
         renew = learner and u % plan.odds_every == 0
-        orders.put({
+        order = {
             "net": {k: v.cpu() for k, v in net.state_dict().items()}, "estimate": torch.from_numpy(estimate) if renew else None,
             "halvings": done["halvings"], "skips": u >= plan.skip_after * plan.updates,
-        })
+        }
+        for q in orders:
+            q.put(order)
 
     def next_round() -> tuple:
-        while True:
+        """What all players played, in their order."""
+        got = {}
+        while len(got) < plan.players:
             try:
-                return rounds.get(timeout=10)
+                which, *round_ = rounds.get(timeout=10)
+                got[which] = round_
             except queue.Empty:
-                if not worker.is_alive():
-                    raise SystemExit("the player's process has stopped")
+                if not all(w.is_alive() for w in workers):
+                    raise SystemExit("a player's process has stopped")
+        played, kept, begun, seconds = zip(*(got[k] for k in range(plan.players)))
+        return sum(played, []), sum(kept, []), max(begun), max(seconds)
 
     def keep(*names: str) -> None:
-        # The player is a round ahead: in that, a seat begins one game a step at most.
-        ahead = done | {"dealt": done["dealt"] + plan.steps * (plan.seats // 2)}
+        # The players are a round ahead: in that, a seat begins one game a step at most.
+        ahead = done | {"dealt": done["dealt"] + plan.steps * side}
         state = {k: v.state_dict() for k, v in parts.items()} | {"done": ahead, "estimate": torch.from_numpy(estimate)}
         for name in names:
             save(args.out / name, shape, state)
@@ -481,7 +493,7 @@ def main() -> None:
     # Asked to stop, it finishes the update at hand and keeps what it has.
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
-    best = [torch.zeros(plan.seats // 2, dtype=torch.long, device=device) for _ in range(2)]
+    best = [torch.zeros(side, dtype=torch.long, device=device) for _ in range(2 * plan.players)]
     prizes = prize(plan.rise, device)
     quicken(net, average, *([anchor] if anchor else []))
     play_on(done["update"])
@@ -534,7 +546,7 @@ def main() -> None:
             "update", **done, drift=drift, ended=int(hard.sum()), win=float(won[hard].mean()) if hard.any() else 0.0,
             blinds=float(blinds[hard].mean()) if hard.any() else 0.0, black=float(won[black].mean()) if black.any() else 0.0,
             easiest=float(won[easiest].mean()) if easiest.any() else 0.0, late=float(won[late].mean()) if late.any() else 0.0,
-            forecast=float(sum(v.forecast for v in lessons) / 2),
+            forecast=float(sum(v.forecast for v in lessons) / len(lessons)),
             play=played, wait=t1 - t0, prepare=t2 - t1, learn=t3 - t2, estimate=time.time() - t3, **stats,
         )
         if (u + 1) % plan.check == 0 or u + 1 == plan.updates:
