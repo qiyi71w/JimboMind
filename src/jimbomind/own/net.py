@@ -1,5 +1,5 @@
-"""The strategist: a small transformer over the things on the table. It scores every offered action and states, blind by
-blind, the chance to get past each one that is left."""
+"""Small transformers over the things on the table: a policy scores every offered action, critics state, blind by blind, the
+chance to get past each one that is left."""
 
 from dataclasses import asdict, dataclass
 
@@ -18,9 +18,15 @@ class Shape:
     spread: int = 3
 
 
+def send(x: Tensor, device: torch.device) -> Tensor:
+    """To the GPU without waiting for what it is at."""
+    return x.pin_memory().to(device, non_blocking=True)
+
+
 @dataclass
 class Batch:
-    """Decisions, their tokens one after another: `counts[i]` rows of `items`, `ids` and `areas` belong to decision i."""
+    """Decisions, their tokens one after another: `counts[i]` rows of `items`, `ids` and `areas` belong to decision i.
+    `counts` stays on the CPU: every shape follows from it, so nothing has to wait for the GPU."""
 
     world: Tensor
     items: Tensor
@@ -29,16 +35,26 @@ class Batch:
     counts: Tensor
     offered: Tensor
     place: Tensor
+    came: Tensor
+
+    def small(self) -> "Batch":
+        """The same in less memory."""
+        return Batch(
+            self.world.half(), self.items.half(), self.ids.short(), self.areas.byte(), self.counts, self.offered, self.place, self.came,
+        )
 
     def __len__(self) -> int:
         return len(self.counts)
 
     def take(self, i: Tensor) -> "Batch":
-        """The decisions `i`, in that order."""
-        starts = self.counts.cumsum(0) - self.counts
+        """The decisions `i` (on the CPU), in that order."""
         n = self.counts[i]
-        rows = torch.repeat_interleave(starts[i] - (n.cumsum(0) - n), n) + torch.arange(int(n.sum()), device=n.device)
-        return Batch(self.world[i], self.items[rows], self.ids[rows], self.areas[rows], n, self.offered[i], self.place[i])
+        skipped = (self.counts.cumsum(0) - self.counts)[i] - (n.cumsum(0) - n)
+        rows = send(torch.repeat_interleave(skipped, n) + torch.arange(int(n.sum())), self.ids.device)
+        at = send(i, self.ids.device)
+        return Batch(
+            self.world[at], self.items[rows], self.ids[rows], self.areas[rows], n, self.offered[at], self.place[at], self.came[at],
+        )
 
     @staticmethod
     def cat(parts: list["Batch"]) -> "Batch":
@@ -49,9 +65,10 @@ class Batch:
         """From the arrays of `Table.observe`."""
 
         def put(k: str) -> Tensor:
-            return torch.from_numpy(view[k]).pin_memory().to(device, non_blocking=True)
+            return send(torch.as_tensor(view[k]), device)
 
-        return Batch(put("global"), put("items"), put("ids"), put("areas"), put("counts").long(), put("offered"), put("place"))
+        counts = torch.as_tensor(view["counts"]).long()
+        return Batch(put("global"), put("items"), put("ids"), put("areas"), counts, put("offered"), put("place"), put("came"))
 
 
 class Block(nn.Module):
@@ -74,12 +91,14 @@ class Block(nn.Module):
 
 
 class Net(nn.Module):
-    """`forward` gives the logits of all actions (minus infinity where not offered) and the logits of the chances to
-    get past each blind, given that it is reached."""
+    """`forward` gives a policy's logits of all actions (minus infinity where not offered), or a critic's logits of the
+    chances to get past each blind, given that it is reached. A critic is also told what was done last. That adds nothing to
+    what a state is worth, but a small network takes a build that just lost a joker for one that never had it; so it learns
+    what came of such actions on the whole."""
 
     SPECIAL = 2  # the policy's and the critic's own token
 
-    def __init__(self, shape: Shape | None = None) -> None:
+    def __init__(self, shape: Shape | None = None, critic: bool = False, spread: float = 0.05) -> None:
         super().__init__()
         self.shape = s = shape or Shape()
         self.id = nn.Embedding(J.IDS, s.width)
@@ -88,50 +107,71 @@ class Net(nn.Module):
         self.world = nn.Sequential(nn.Linear(J.GLOBAL, 2 * s.width), nn.SiLU(), nn.Linear(2 * s.width, self.SPECIAL * s.width))
         self.blocks = nn.ModuleList(Block(s) for _ in range(s.layers))
         self.norm = nn.LayerNorm(s.width)
-        self.verbs = nn.Linear(s.width, J.VERBS)
-        self.acts = nn.Linear(s.width, 2)
-        self.passing = nn.Linear(s.width, J.PLACES)
-        nn.init.normal_(self.id.weight, std=0.5)
-        nn.init.normal_(self.area.weight, std=0.5)
+        if critic:
+            self.passing = nn.Linear(s.width, J.PLACES)
+        else:
+            self.verbs, self.acts = nn.Linear(s.width, J.VERBS), nn.Linear(s.width, 2)
+        self.came = nn.Embedding(J.WAYS, s.width) if critic else None
+        for table in (self.id, self.area, *([self.came] if critic else [])):
+            nn.init.normal_(table.weight, std=spread)
         for b in self.blocks:
             nn.init.zeros_(b.out.weight)
             nn.init.zeros_(b.down.weight)
             nn.init.zeros_(b.down.bias)
-        for m in (self.verbs, self.acts):
-            nn.init.normal_(m.weight, std=0.01)
-            nn.init.zeros_(m.bias)
-        nn.init.zeros_(self.passing.weight)
-        nn.init.constant_(self.passing.bias, 1.5)
+        if critic:
+            nn.init.zeros_(self.passing.weight)
+            nn.init.constant_(self.passing.bias, 1.5)
+        else:
+            for m in (self.verbs, self.acts):
+                nn.init.normal_(m.weight, std=0.01)
+                nn.init.zeros_(m.bias)
 
-    def forward(self, b: Batch) -> tuple[Tensor, Tensor]:
+    def forward(self, b: Batch) -> Tensor:
         """Short and long decisions go through in groups of like length, so that little of the work is padding."""
         n = len(b)
         if n <= 512:
             return self._run(b)
         order = b.counts.argsort()
-        logits, passing = zip(*(self._run(b.take(part)) for part in order.chunk(max(2, min(6, n // 1024)))))
-        back = torch.empty_like(order)
-        back[order] = torch.arange(n, device=order.device)
-        return torch.cat(logits)[back], torch.cat(passing)[back]
+        out = torch.cat([self._run(b.take(part)) for part in order.chunk(max(2, min(6, n // 1024)))])
+        return out[send(order.argsort(), b.ids.device)]
 
-    def _run(self, b: Batch) -> tuple[Tensor, Tensor]:
+    def _run(self, b: Batch) -> Tensor:
         n, longest = len(b), int(b.counts.max())
-        s = self.SPECIAL
+        s, device = self.SPECIAL, b.ids.device
         world = self.world(b.world.float()).view(n, s, -1)
-        x = world.new_zeros(n, s + longest, world.shape[-1])
-        x[:, :s] = world
-        there = torch.arange(longest, device=x.device) < b.counts[:, None]
-        tokens = self.id(b.ids) + self.area(b.areas) + self.item(b.items.float())
-        x[:, s:][there] = tokens.to(x.dtype)
-        mask = torch.cat([there.new_ones(n, s), there], 1)[:, None, None, :]
+        if self.came is not None:
+            last = self.came(b.came[:, 0]) + self.id(b.came[:, 1])
+            world = torch.stack([world[:, 0], world[:, 1] + last], 1)
+        tokens = self.id(b.ids.long()) + self.area(b.areas.long()) + self.item(b.items.float())
+        # Token k of decision i goes to place i * longest + k.
+        gaps = torch.arange(n) * longest - (b.counts.cumsum(0) - b.counts)
+        at = send(torch.repeat_interleave(gaps, b.counts) + torch.arange(len(b.ids)), device)
+        body = world.new_zeros(n * longest, world.shape[-1]).index_copy(0, at, tokens.to(world.dtype))
+        x = torch.cat([world, body.view(n, longest, -1)], 1)
+        there = torch.arange(s + longest, device=device) < s + send(b.counts, device)[:, None]
+        mask = there[:, None, None, :]
         for block in self.blocks:
             x = block(x, mask)
         x = self.norm(x)
+        if self.came is not None:
+            return self.passing(x[:, 1]).float()
         logits = x.new_full((n, J.ACTIONS), 0.0, dtype=torch.float32)
         logits[:, : J.VERBS] = self.verbs(x[:, 0]).float()
         acts = self.acts(x[:, s:]).float().flatten(1)
         logits[:, J.VERBS : J.VERBS + acts.shape[1]] = acts
-        return logits.masked_fill(~b.offered, -torch.inf), self.passing(x[:, 1]).float()
+        return logits.masked_fill(~b.offered, -torch.inf)
+
+
+class Critics(nn.Module):
+    """Small critics side by side. What single ones make up differs from one to the next, so their mean says better what an
+    action changes. Gives the chances to get past each blind, given that it is reached."""
+
+    def __init__(self, shape: Shape, n: int) -> None:
+        super().__init__()
+        self.members = nn.ModuleList(Net(shape, critic=True) for _ in range(n))
+
+    def forward(self, b: Batch) -> Tensor:
+        return torch.stack([m(b).sigmoid() for m in self.members]).mean(0)
 
 
 def save(path, net: Net, **extra) -> None:

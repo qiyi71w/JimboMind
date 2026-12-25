@@ -1,6 +1,8 @@
 //! A closer look at a decision of a round: the player's best-rated moves are tried on sampled deals of the hidden
 //! cards, each followed by the player's rating of what it could do next.
 
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
 use sim::Game;
 use sim::game::Phase;
 
@@ -14,9 +16,13 @@ pub struct Effort {
 	pub deals: usize,
 }
 
-impl From<(usize, usize)> for Effort {
-	fn from((moves, deals): (usize, usize)) -> Effort {
-		Effort { moves, deals }
+impl Effort {
+	/// From the moves to try and the deals to try them on, as Python gives them.
+	pub fn new((moves, deals): (usize, usize)) -> PyResult<Effort> {
+		if moves < 2 || deals < 4 {
+			return Err(PyValueError::new_err("a closer look takes at least 2 moves and 4 deals"));
+		}
+		Ok(Effort { moves, deals })
 	}
 }
 

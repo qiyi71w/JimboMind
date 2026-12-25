@@ -12,7 +12,7 @@ use sim::data::{
 use sim::game::{BlindSlot, BlindStatus, Phase};
 use sim::inject::Inject;
 use sim::rng::{PseudoRandom, Xorshift, splitmix64};
-use sim::{Action, CardMask, Game, Stake};
+use sim::{Action, CardMask, Game, PlayingCard, Stake};
 
 use crate::odds::{Estimate, FEATURES, Player, Row, Work};
 use crate::search::Effort;
@@ -25,14 +25,49 @@ fn normal(r: &mut Xorshift) -> f64 {
 	(-2.0 * (1.0 - uniform(r)).ln()).sqrt() * (std::f64::consts::TAU * uniform(r)).cos()
 }
 
-/// A made-up build at the start of a blind, whose chips are drawn around what its first hand could score.
-pub fn synthetic(seed: u64) -> Option<Game> {
-	let mut r = Xorshift::new(splitmix64(seed));
-	let decks: Vec<Back> = Back::simulated().collect();
-	let back = decks[r.below(decks.len())];
-	let mut g = Game::new_run(&format!("MADE{seed:x}"), back, Stake::Gold);
-	let ante = 1 + r.below(8);
-	let slot = [BlindSlot::Small, BlindSlot::Big, BlindSlot::Boss, BlindSlot::Boss][r.below(4)];
+/// What a made-up build is about: a poker hand, a suit or two ranks, and how many of its changed cards are for them.
+#[derive(Clone, Copy)]
+pub struct Theme {
+	pub hand: HandType,
+	suit: Suit,
+	ranks: [Rank; 2],
+	favoured: f64,
+}
+
+impl Theme {
+	fn new(r: &mut Xorshift) -> Theme {
+		use HandType as H;
+		let hands = [H::Flush, H::Flush, H::Pair, H::TwoPair, H::Straight, H::FullHouse, H::ThreeOfAKind, H::FourOfAKind];
+		Theme {
+			hand: hands[r.below(hands.len())],
+			suit: Suit::ALL[r.below(4)],
+			ranks: [Rank::ALL[r.below(13)], Rank::ALL[r.below(13)]],
+			favoured: [0.0, 0.0, 0.3, 0.6][r.below(4)],
+		}
+	}
+
+	/// Changes one card of the deck, or takes it out.
+	pub fn change_card(&self, deck: &mut Vec<PlayingCard>, r: &mut Xorshift) {
+		let i = r.below(deck.len());
+		if r.chance(self.favoured) {
+			if self.hand == HandType::Flush {
+				deck[i].suit = self.suit;
+			} else {
+				deck[i].rank = self.ranks[r.below(2)];
+			}
+		} else if r.chance(0.5) {
+			deck[i].enhancement = Enhancement::ALL[r.below(Enhancement::ALL.len())];
+		} else if r.chance(0.3) {
+			deck[i].seal = Some(Seal::ALL[r.below(Seal::ALL.len())]);
+		} else if deck.len() > 30 {
+			deck.swap_remove(i);
+		}
+	}
+}
+
+/// Moves a new run on to the blind `slot` of `ante` with a made-up build: some jokers, levels that go mostly into the hand
+/// the build is about, a changed deck and some money.
+pub fn make_up(g: &mut Game, r: &mut Xorshift, ante: usize, slot: BlindSlot) -> Theme {
 	g.run.ante = ante as i32;
 	g.run.round = (3 * (ante - 1) + slot.index()) as i32;
 	let bosses: Vec<BlindKind> = ALL_BLINDS
@@ -77,49 +112,31 @@ pub fn synthetic(seed: u64) -> Option<Game> {
 		});
 	}
 
-	// Levels go mostly into the hand the build is about.
-	use HandType as H;
-	let focus = [
-		H::Flush,
-		H::Flush,
-		H::Pair,
-		H::TwoPair,
-		H::Straight,
-		H::FullHouse,
-		H::ThreeOfAKind,
-		H::FourOfAKind,
-	][r.below(8)];
+	let theme = Theme::new(r);
 	for _ in 0..r.below(2 * ante + 1) {
 		let hand = if r.chance(0.7) {
-			focus
+			theme.hand
 		} else {
 			HandType::ALL[r.below(HandType::ALL.len())]
 		};
 		g.hands.level_up(hand, 1.0);
 	}
-	let suit = Suit::ALL[r.below(4)];
-	let ranks = [Rank::ALL[r.below(13)], Rank::ALL[r.below(13)]];
-	let deck = &mut g.areas.deck;
-	let favoured = [0.0, 0.0, 0.3, 0.6][r.below(4)];
-	let changes = r.below(3 * ante + 1);
-	for _ in 0..changes {
-		let i = r.below(deck.len());
-		if r.chance(favoured) {
-			if matches!(focus, H::Flush) {
-				deck[i].suit = suit;
-			} else {
-				deck[i].rank = ranks[r.below(2)];
-			}
-		} else if r.chance(0.5) {
-			deck[i].enhancement = Enhancement::ALL[r.below(Enhancement::ALL.len())];
-		} else if r.chance(0.3) {
-			deck[i].seal = Some(Seal::ALL[r.below(Seal::ALL.len())]);
-		} else if deck.len() > 30 {
-			deck.swap_remove(i);
-		}
+	for _ in 0..r.below(3 * ante + 1) {
+		theme.change_card(&mut g.areas.deck, r);
 	}
 	g.run.dollars = r.below(40) as f64;
+	theme
+}
 
+/// A made-up build at the start of a blind, whose chips are drawn around what its first hand could score.
+pub fn synthetic(seed: u64) -> Option<Game> {
+	let mut r = Xorshift::new(splitmix64(seed));
+	let decks: Vec<Back> = Back::simulated().collect();
+	let back = decks[r.below(decks.len())];
+	let mut g = Game::new_run(&format!("MADE{seed:x}"), back, Stake::Gold);
+	let ante = 1 + r.below(8);
+	let slot = [BlindSlot::Small, BlindSlot::Big, BlindSlot::Boss, BlindSlot::Boss][r.below(4)];
+	make_up(&mut g, &mut r, ante, slot);
 	g.step(Action::SelectBlind).ok()?;
 	if g.flow.phase != Phase::Round || g.areas.hand.cards.is_empty() {
 		return None;
@@ -173,12 +190,13 @@ impl Blinds {
 		self.games.clear();
 	}
 
-	/// Adds up to `n` made-up builds.
+	/// Adds up to `n` made-up builds, all of them others than those of another `seed`.
 	fn synthesize(&mut self, py: Python<'_>, n: usize, seed: u64) {
+		let first = splitmix64(seed);
 		let made: Vec<Game> = py.detach(|| {
 			(0..n as u64)
 				.into_par_iter()
-				.filter_map(|k| synthetic(splitmix64(seed.wrapping_add(k))))
+				.filter_map(|k| synthetic(splitmix64(first.wrapping_add(k))))
 				.collect()
 		});
 		self.games.extend(made);
@@ -205,7 +223,7 @@ impl Blinds {
 		let player = Player {
 			estimate: estimate(&weights)?,
 			dollar,
-			effort: effort.map(Effort::from),
+			effort: effort.map(Effort::new).transpose()?,
 		};
 		if self.games.is_empty() {
 			return Err(PyValueError::new_err("no blinds"));
@@ -275,13 +293,21 @@ impl Blinds {
 		Ok(d)
 	}
 
-	/// Per blind: ante, chips needed, whether it is a boss, hands and discards at its start, jokers, deck, blind kind.
+	/// Raises a poker hand's level in every blind.
+	fn level_up(&mut self, hand: usize, by: f64) {
+		for g in &mut self.games {
+			g.hands.level_up(HandType::ALL[hand], by);
+		}
+	}
+
+	/// Per blind: ante, chips needed, whether it is a boss, hands and discards at its start, jokers, deck, blind kind,
+	/// dollars, and the levels of the poker hands.
 	fn table<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
 		let rows: Vec<Vec<f64>> = self
 			.games
 			.iter()
 			.map(|g| {
-				vec![
+				let mut row = vec![
 					f64::from(g.run.ante),
 					g.blind.chips,
 					f64::from(u8::from(g.blind.is_boss())),
@@ -290,7 +316,10 @@ impl Blinds {
 					g.areas.jokers.len() as f64,
 					g.setup.back.index() as f64,
 					g.blind.kind.map_or(-1.0, |k| k.index() as f64),
-				]
+					g.run.dollars,
+				];
+				row.extend(HandType::ALL.map(|h| g.hands[h].level));
+				row
 			})
 			.collect();
 		PyArray2::from_vec2(py, &rows).expect("rows of one length")

@@ -4,6 +4,8 @@
 use sim::data::{Enhancement, Joker, Seal};
 use sim::{CardMask, Game, PlayingCard};
 
+use crate::odds::undrawn;
+
 const POSITIONS: usize = CardMask::CAPACITY;
 /// What a consumable a card makes is worth.
 const CONSUMABLE: f32 = 2.0;
@@ -14,8 +16,10 @@ pub struct Spoils {
 	all: f32,
 	/// By hand position: what discarding it pays.
 	toss: [f32; POSITIONS],
-	/// By hand position: what it pays by chance when it scores, on average.
-	chance: [f32; POSITIONS],
+	/// By hand position: what it pays by chance when it scores once, on average, and how often it scores.
+	chance: [(f32, f32); POSITIONS],
+	/// How often more the first card that scores does.
+	first: f32,
 	faces: u32,
 	/// What discarding three faces at once pays.
 	faceless: f32,
@@ -59,11 +63,15 @@ impl Spoils {
 		};
 		let unused = g.round.discards_left as f32;
 		let first = g.round.discards_used <= 0.0;
+		let last = g.round.hands_left <= 1.0;
+		let every = jokers(Joker::Selzer) + if last { jokers(Joker::Dusk) } else { 0.0 };
+		let (hacks, socks) = (jokers(Joker::Hack), jokers(Joker::SockAndBuskin));
 		let mut s = Spoils {
 			keep: [0.0; POSITIONS],
 			all: 0.0,
 			toss: [0.0; POSITIONS],
-			chance: [0.0; POSITIONS],
+			chance: [(0.0, 1.0); POSITIONS],
+			first: 2.0 * jokers(Joker::HangingChad),
 			faces: 0,
 			faceless: 5.0 * jokers(Joker::Faceless),
 			single: if first { 3.0 * jokers(Joker::Trading) } else { 0.0 },
@@ -92,11 +100,12 @@ impl Spoils {
 				} else {
 					0.0
 				};
-				let paid = lucky + if face { business } else { 0.0 };
-				s.chance[i] = paid * odds * (1.0 + red(c));
+				let low = c.effective_rank().is_some_and(|r| r.id() <= 5);
+				let again = red(c) + every + if face { socks } else { 0.0 } + if low { hacks } else { 0.0 };
+				s.chance[i] = (odds * (lucky + if face { business } else { 0.0 }), 1.0 + again);
 			}
 		}
-		let (sum, n) = g.areas.deck.iter().fold(unseen, |(sum, n), c| (sum + keep(c), n + 1.0));
+		let (sum, n) = undrawn(g).fold(unseen, |(sum, n), c| (sum + keep(c), n + 1.0));
 		s.draw = sum / f32::max(n, 1.0);
 		s.all = s.keep.iter().sum();
 		s
@@ -121,6 +130,7 @@ impl Spoils {
 
 	/// What the positions `scoring` pay by chance, on average, when they score.
 	pub fn play(&self, scoring: u32) -> f32 {
-		bits(scoring).map(|i| self.chance[i]).sum()
+		let first = bits(scoring).next().map_or(0.0, |i| self.first * self.chance[i].0);
+		first + bits(scoring).map(|i| self.chance[i].0 * self.chance[i].1).sum::<f32>()
 	}
 }

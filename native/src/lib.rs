@@ -61,8 +61,10 @@ impl Arena {
 	}
 
 	/// Makes env `to` a copy of env `from`, hidden state included.
-	fn copy(&mut self, from: usize, to: usize) {
+	fn copy(&mut self, from: usize, to: usize) -> PyResult<()> {
+		self.known(&[from, to])?;
 		self.envs[to] = self.envs[from].clone();
+		Ok(())
 	}
 
 	/// Writes every env's observation arrays.
@@ -81,7 +83,14 @@ impl Arena {
 		let specs = specs.as_slice_mut()?;
 		let hctx = hctx.as_slice_mut()?;
 		let envs = &mut self.envs;
-		if obs.len() != envs.len() * OBS_SIZE {
+		let sizes = [
+			(obs.len(), OBS_SIZE),
+			(sel.len(), SEL_F),
+			(masks.len(), N_ACTIONS),
+			(specs.len(), N_SEL_VERBS * SPEC_WIDTH),
+			(hctx.len(), HS_CTX),
+		];
+		if sizes.iter().any(|&(len, row)| len != envs.len() * row) {
 			return Err(bad("observation arrays of another size"));
 		}
 		py.detach(|| {
@@ -106,6 +115,9 @@ impl Arena {
 		let actions = actions.as_slice()?;
 		let picks = picks.as_slice()?;
 		let envs = &mut self.envs;
+		if actions.len() != envs.len() || picks.len() != envs.len() * MAX_PICKS {
+			return Err(bad("one action and one row of picks per env"));
+		}
 		let infos: Vec<BalStepInfo> = py.detach(|| {
 			envs.par_iter_mut()
 				.zip(actions)
@@ -174,7 +186,8 @@ impl Arena {
 		dollar: f32,
 		effort: Option<(usize, usize)>,
 	) -> PyResult<(Bound<'py, PyArray1<bool>>, Bound<'py, PyArray1<u32>>)> {
-		let effort = effort.map(search::Effort::from);
+		self.known(&ids)?;
+		let effort = effort.map(search::Effort::new).transpose()?;
 		let player = odds::Player {
 			estimate: blinds::estimate(&weights)?,
 			dollar,
@@ -199,10 +212,21 @@ impl Arena {
 	}
 
 	/// Adds copies of the envs `ids`, all in a round, to `blinds`.
-	fn collect(&self, ids: Vec<usize>, blinds: &mut blinds::Blinds) {
+	fn collect(&self, ids: Vec<usize>, blinds: &mut blinds::Blinds) -> PyResult<()> {
+		self.known(&ids)?;
 		blinds
 			.games
 			.extend(ids.into_iter().map(|i| self.envs[i].game().clone()));
+		Ok(())
+	}
+}
+
+impl Arena {
+	fn known(&self, ids: &[usize]) -> PyResult<()> {
+		if ids.iter().any(|&i| i >= self.envs.len()) {
+			return Err(bad("no such env"));
+		}
+		Ok(())
 	}
 }
 
@@ -228,5 +252,7 @@ fn jimbomind_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
 	m.add("IDS", strategy::IDS)?;
 	m.add("AREAS", strategy::AREAS)?;
 	m.add("PLACES", strategy::PLACES)?;
+	m.add("ROUND", strategy::ROUND)?;
+	m.add("WAYS", strategy::WAYS)?;
 	Ok(())
 }
