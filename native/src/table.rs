@@ -42,7 +42,7 @@ pub struct Table {
 	first: u64,
 	/// Game `k` is played on deck `decks[k % decks.len()]`.
 	decks: Vec<Back>,
-	/// Games to play in all, if there is an end.
+	/// Games to play in all, if there is an end. These count, and are looked at closely (see [`Run::close`]).
 	games: Option<u64>,
 	/// The next game to deal.
 	next: u64,
@@ -65,6 +65,7 @@ impl Table {
 		run.record = splitmix64(index) as f64 / (u64::MAX as f64) < self.record;
 		run.pause = self.pause;
 		run.redeals = self.redeals;
+		run.close = self.games.is_some();
 		if idle {
 			run.over = Some(false);
 		} else {

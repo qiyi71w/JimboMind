@@ -708,7 +708,8 @@ enum Target {
 fn targets(g: &Game, kind: Kind, t: &Typical) -> Vec<Target> {
 	let hand = &g.areas.hand.cards;
 	let smeared = g.areas.eval_flags().smeared;
-	let deck: Vec<&PlayingCard> = g.areas.deck.iter().chain(hand).collect();
+	// What it changes stays, and so counts among all cards, those of this round discarded unseen included.
+	let deck: Vec<&PlayingCard> = g.areas.deck.iter().chain(hand).chain(&g.areas.discard).collect();
 	let share = |s: Suit| {
 		deck.iter().filter(|c| c.is_suit(s, SuitTest::Flush, smeared)).count() as f32 / deck.len().max(1) as f32
 	};
@@ -986,6 +987,9 @@ struct Scene<'a> {
 	luck: &'a PseudoRandom,
 	now: Power,
 	t: Typical,
+	/// The round at play, whose blind counts as it stands.
+	round: Option<&'a InRound>,
+	close: bool,
 }
 
 impl Scene<'_> {
@@ -1011,7 +1015,17 @@ impl Scene<'_> {
 			if ids(&trial) != ids(self.g) {
 				arrange(&mut trial, desk);
 			}
-			let (then, _) = power(&trial, self.player, desk, self.luck);
+			let (mut then, _) = power(&trial, self.player, desk, self.luck);
+			if let Some(round) = self.round {
+				let now = self.now.ahead[0];
+				then.ahead[0] = if self.close {
+					round.chance(&trial, trial.hands == self.g.hands, self.player, &mut desk.work)
+				} else if now < 1.0 && round.clears(&trial, &mut desk.work) {
+					1.0
+				} else {
+					now
+				};
+			}
 			x[1] = 1.0;
 			for k in 0..LEVELS {
 				x[2 + k] = ((then.levels[k] - self.now.levels[k]) / 2.0).clamp(-2.0, 2.0);
@@ -1106,6 +1120,9 @@ pub struct Run {
 	pub pause: bool,
 	/// Whether views only say what is on the table, not what acting on it would change: that takes most of the work.
 	pub plain: bool,
+	/// Whether to work out what the blind at play comes to after a consumable is used, not only whether that clears it at
+	/// once: it takes as long as a decision, and wins more.
+	pub close: bool,
 	memo: Memo,
 	/// The round at play.
 	round: Option<InRound>,
@@ -1133,6 +1150,7 @@ impl Run {
 			record: false,
 			pause: false,
 			plain: false,
+			close: false,
 			memo: Memo::default(),
 			round: None,
 			fought: false,
@@ -1342,6 +1360,8 @@ impl Run {
 			luck: &luck,
 			now,
 			t,
+			round: self.round.as_ref(),
+			close: self.close,
 		};
 		let view = &mut self.view;
 		view.tokens.clear();
@@ -1374,7 +1394,14 @@ impl Run {
 		}
 
 		// Jokers: sell. Outside the shop only where it can matter at once.
-		let buffoon = phase == Phase::Pack && g.pack.open.is_some_and(|p| p.kind == PackKind::Buffoon);
+		let makes_joker = |c: &AnyCard| {
+			matches!(
+				c.as_card().map(|c| c.kind),
+				Some(Kind::Tarot(Tarot::Judgement) | Kind::Spectral(Spectral::Soul | Spectral::Wraith))
+			)
+		};
+		let buffoon = phase == Phase::Pack
+			&& (g.pack.open.is_some_and(|p| p.kind == PackKind::Buffoon) || g.areas.pack_cards.iter().any(makes_joker));
 		let n = g.areas.jokers.len();
 		let room = |c: &Card| {
 			c.core.edition == Some(Edition::Negative) || (n as f64) < g.areas.limits.jokers.limit
@@ -1441,7 +1468,7 @@ impl Run {
 				targets: CardMask::EMPTY,
 			};
 			let sell = Action::SellConsumable(i as u8);
-			let can_use = phase == Phase::Shop && !takes_cards(c.kind) && legal(use_);
+			let can_use = matches!(phase, Phase::Shop | Phase::Round) && !takes_cards(c.kind) && legal(use_);
 			let can_sell = phase == Phase::Shop && legal(sell);
 			if can_use {
 				scene.effect(Act::Game(use_), 0.0, is_level(c.kind), desk, &mut x[side(0)]);
@@ -1560,11 +1587,20 @@ impl Run {
 				if can {
 					scene.effect(Act::Game(pick), 0.0, certain, desk, &mut x[side(0)]);
 				}
+				// The joker it makes needs room.
+				let swap = weakest.filter(|_| !can && makes_joker(c)).map(|joker| Act::Swap { joker, then: pick });
+				if let Some(Act::Swap { joker, .. }) = swap {
+					let sold = g.areas.jokers[usize::from(joker)].core.sell_cost;
+					scene.effect(Act::Game(pick), -sold, false, desk, &mut x[side(1)]);
+				}
 				let Some(k) = add(view, id, Place::Pack, x) else {
 					continue;
 				};
 				if can {
 					offer(view, k, 0, Act::Game(pick));
+				}
+				if let Some(act) = swap {
+					offer(view, k, 1, act);
 				}
 			}
 			for (i, c) in g.areas.pack_cards.iter().enumerate() {
@@ -1581,8 +1617,8 @@ impl Run {
 				offer(view, k, 0, Act::Move(c.m));
 			}
 		}
-		// Working out what cards become takes long: that is offered before the first move only.
-		if self.round.as_ref().is_some_and(|r| phase == Phase::Round && r.turn == 0) {
+		// What is held changes cards in hand at any time: in a round, or while a pack lies open.
+		if matches!(phase, Phase::Round | Phase::Pack) {
 			for (i, c) in g.areas.consumables.iter().enumerate() {
 				if takes_cards(c.kind) {
 					aim(&scene, c.kind, false, i as u8, view, desk);
@@ -1878,6 +1914,7 @@ mod tests {
 			}
 		}
 		let mut run = Run::new(game, seed);
+		run.close = seed % 2 == 0;
 		run.advance(&player, &mut desk);
 		while run.over.is_none() {
 			visit(&run, &player, &mut desk);
@@ -1889,7 +1926,7 @@ mod tests {
 	/// The run where `run` is, to be looked at anew.
 	fn twin(run: &Run) -> Run {
 		let mut other = Run::new(run.game.clone(), run.seed);
-		other.round = run.round.clone();
+		(other.round, other.close) = (run.round.clone(), run.close);
 		other
 	}
 

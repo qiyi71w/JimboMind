@@ -1458,7 +1458,25 @@ impl Player {
 		// Cards thrown along can matter to the score (steel, held-card jokers), and chance can clear the blind: look
 		// at the best plays again as they are.
 		moves.sort_unstable_by(|a, b| b.worth.total_cmp(&a.worth).then(b.score.total_cmp(&a.score)));
-		for v in moves.iter_mut().filter(|v| v.play).take(CHECKED) {
+		// Where the cards held count for the score, or how many are played, that takes more looks: until nothing is left that
+		// could be a better way to play the same scoring cards.
+		let steel = |c: &PlayingCard| c.enhancement == Enhancement::Steel && !c.core.debuff;
+		let holding = [Joker::Baron, Joker::ShootTheMoon, Joker::RaisedFist, Joker::Blackboard, Joker::Half];
+		let weighs = !hidden && (g.areas.hand.cards.iter().any(steel) || holding.into_iter().any(any));
+		let mut looks = match (weighs, chancy) {
+			(false, _) => CHECKED,
+			(true, true) => 4 * CHECKED,
+			(true, false) => 12 * CHECKED,
+		};
+		let mut found: Vec<(u32, f32)> = Vec::new();
+		for v in moves.iter_mut().filter(|v| v.play) {
+			if looks == 0 {
+				break;
+			}
+			if weighs && found.iter().any(|&(core, worth)| core == v.core && worth >= v.worth) {
+				continue;
+			}
+			looks -= 1;
 			let (score, money) = if hidden {
 				(v.score, v.paid)
 			} else {
@@ -1472,6 +1490,7 @@ impl Player {
 				if !stay {
 					return at_once;
 				}
+				found.push((v.core, v.worth));
 				continue;
 			}
 			if p.hands > 1 && ((score - v.score).abs() > 0.01 * v.score.abs() || (paid - v.paid).abs() > 0.1) {
@@ -1498,6 +1517,7 @@ impl Player {
 				v.clear = most.min(hit + (1.0 - hit) * v.clear);
 				v.worth = hit * cleared + (1.0 - hit) * v.worth;
 			}
+			found.push((v.core, v.worth));
 		}
 		at_once
 	}
@@ -1774,6 +1794,32 @@ impl InRound {
 	/// Has the scores worked out anew: something other than a move changed the hand or the jokers.
 	pub fn forget(&mut self) {
 		self.typical = None;
+	}
+
+	/// Whether a play clears the blind for certain in `view`, the round after something other than a move has changed it.
+	pub fn clears(&self, view: &Game, w: &mut Work) -> bool {
+		if view.blind.active(BlindKind::Hook) || view.areas.jokers.iter().any(|c| c.is_active_joker(Joker::Misprint)) {
+			return false;
+		}
+		let luck = Luck::new(self.seed);
+		let Work { scratch, picks, cores, .. } = w;
+		selections(view, picks, cores);
+		let need = view.blind.chips - view.round.chips;
+		cores.iter().take(SCORED).any(|c| {
+			let copy = scratch.copy(view, luck.first());
+			copy.run.probabilities = 0.0;
+			copy.preview_hand(CardMask::from_bits(c.play)).is_ok_and(|score| score as f64 >= need)
+		})
+	}
+
+	/// The chance to clear the blind by the best-rated move in `view`, the round after something other than a move has
+	/// changed its cards, and hand levels too unless `level`.
+	pub fn chance(&self, view: &Game, level: bool, player: &Player, w: &mut Work) -> f32 {
+		let luck = Luck::new(self.seed);
+		let t = self.typical.filter(|_| level).unwrap_or_else(|| Typical::new(view, luck.first(), &mut w.scratch));
+		let sure = player.rate(view, &t, &luck, w, false);
+		let best = || w.moves.iter().max_by(|a, b| a.worth.total_cmp(&b.worth)).copied();
+		sure.or_else(best).map_or(0.0, |m| m.clear)
 	}
 
 	/// The moves worth a look in `view`, a round as the player may assume it (see [`assumed`]), the best-rated first: at
