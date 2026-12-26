@@ -1610,6 +1610,7 @@ impl Player {
 			looks *= 2;
 		}
 		let mut found: Vec<(u32, f32)> = Vec::new();
+		let mut lined: Vec<((u32, u8), Option<Vec<u32>>)> = Vec::new();
 		for v in moves.iter_mut().filter(|v| v.play) {
 			if looks == 0 {
 				break;
@@ -1618,7 +1619,21 @@ impl Player {
 				continue;
 			}
 			looks -= 1;
-			let cards = if chad { line_up(g, v.mask, stand(v.order), luck, scratch).unwrap_or_default() } else { Vec::new() };
+			let mut cards = Vec::new();
+			if chad {
+				// Cards thrown along do not score: the order of those that do is the same with and without them.
+				let of = (if five { v.mask } else { v.core }, v.order);
+				let k = lined.iter().position(|l| l.0 == of).unwrap_or_else(|| {
+					lined.push((of, line_up(g, of.0, stand(of.1), luck, scratch)));
+					lined.len() - 1
+				});
+				if let Some(order) = &lined[k].1 {
+					cards.extend(order);
+					let along = v.mask & !of.0;
+					let hand = g.areas.hand.cards.iter().enumerate();
+					cards.extend(hand.filter(|(i, _)| *i < POSITIONS && along >> i & 1 == 1).map(|(_, c)| c.core.id));
+				}
+			}
 			let (score, money) = if hidden {
 				(v.score, v.paid)
 			} else {
@@ -1984,7 +1999,8 @@ impl InRound {
 			return false;
 		}
 		let luck = Luck::new(self.seed);
-		if weighs(view) {
+		let along = |c: &Card| c.is_active_joker(Joker::Blackboard) || c.is_active_joker(Joker::RaisedFist);
+		if view.areas.jokers.iter().any(along) {
 			// What is thrown along can make the difference. The scores from before will do: only certainty counts here.
 			let t = self.typical.unwrap_or_else(|| Typical::new(view, luck.first(), &mut w.scratch));
 			return player.rate(view, &t, &luck, w, false, &[]).is_some_and(|m| m.clear >= 1.0);
