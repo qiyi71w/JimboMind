@@ -12,7 +12,7 @@ from pathlib import Path
 
 import torch
 
-from jimbomind.own import train
+from jimbomind.own import thought, train
 from jimbomind.own.net import Net, Shape
 
 Z = 1.96  # both bounds are those of a 95% interval
@@ -44,6 +44,8 @@ def main() -> None:
     p.add_argument("--weights", default="net_average", choices=["net_average", "net"], help="the averaged weights, or the last ones")
     p.add_argument("--deals", type=int, default=0,
                    help="deals of what is hidden on which the moves of a round are followed up, those far behind on a quarter of them, four at least")
+    p.add_argument("--think", type=thought.stages, metavar="8:6,24:3",
+                   help="plays the rounds out in thought before a move: on 8 deals for the 6 moves the policy likes best, then on 24 more for the 3 best")
     args = p.parse_args()
     if args.games <= 0 or args.games % len(train.DECKS):
         p.error(f"--games takes a multiple of {len(train.DECKS)}: as many games on every deck")
@@ -53,9 +55,9 @@ def main() -> None:
     kept = torch.load(args.checkpoint, map_location=device, weights_only=True)
     net = Net(Shape(**kept["shape"])).to(device).requires_grad_(False)
     net.load_state_dict(kept[args.weights])
-    r = train.check(net, kept["estimate"].cpu().numpy(), args.games, device, first=args.first, deals=args.deals)
+    r = train.check(net, kept["estimate"].cpu().numpy(), args.games, device, first=args.first, deals=args.deals, think=args.think)
     told = {"checkpoint": args.checkpoint.name, "trained": kept["done"]["games"], "first": args.first, "games": args.games}
-    told |= {"weights": args.weights, "deals": args.deals}
+    told |= {"weights": args.weights, "deals": args.deals, "think": args.think}
     print(json.dumps(told | report(r["wins"], args.games // len(train.DECKS)) | {"blinds": r["blinds"], "seconds": time.time() - begun}))
 
 

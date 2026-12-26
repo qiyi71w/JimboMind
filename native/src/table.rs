@@ -344,19 +344,20 @@ impl Table {
 		tell(py, &ends)
 	}
 
-	/// Copies of the runs in `seats`, each after one of the `actions` it offers, with all that is hidden dealt anew by one of the
-	/// `seeds` before: a table that only plays out the rounds they are in, or else the next ones, and what the first step came to,
-	/// as told by `step`. A copy whose round is over shows what the run faces then once more, and nothing after that.
+	/// Copies of the runs in `seats`, each after one of the `actions` it offers, with all that is hidden dealt anew before: its
+	/// `deals`th other deal, which is the same for all actions of a run. They make a table that only plays out the rounds they are
+	/// in, or else the next ones, and what the first step came to, as told by `step`. A copy whose round is over shows what the run
+	/// faces then once more, and nothing after that.
 	fn branch<'py>(
 		&self,
 		py: Python<'py>,
 		seats: PyReadonlyArray1<'py, i64>,
 		actions: PyReadonlyArray1<'py, i64>,
-		seeds: PyReadonlyArray1<'py, u64>,
+		deals: PyReadonlyArray1<'py, i64>,
 	) -> PyResult<(Table, Bound<'py, PyDict>)> {
-		let (seats, actions, seeds) = (seats.as_slice()?, actions.as_slice()?, seeds.as_slice()?);
-		if actions.len() != seats.len() || seeds.len() != seats.len() {
-			return Err(PyValueError::new_err("one action and one seed per copy"));
+		let (seats, actions, deals) = (seats.as_slice()?, actions.as_slice()?, deals.as_slice()?);
+		if actions.len() != seats.len() || deals.len() != seats.len() {
+			return Err(PyValueError::new_err("one action and one deal per copy"));
 		}
 		let offers = |i: i64, a: i64| {
 			let seat = usize::try_from(i).ok().and_then(|i| self.seats.get(i));
@@ -366,10 +367,10 @@ impl Table {
 			return Err(PyValueError::new_err(format!("seat {i}: action {a} is not offered")));
 		}
 		let copies: Vec<Seat> = py.detach(|| {
-			(seats.par_iter().zip(actions).zip(seeds))
-				.map_init(Desk::default, |desk, ((&i, &action), &seed)| {
+			(seats.par_iter().zip(actions).zip(deals))
+				.map_init(Desk::default, |desk, ((&i, &action), &deal)| {
 					let seat = &self.seats[i as usize];
-					let run = seat.run.branch(action as usize, seed, &self.player, desk);
+					let run = seat.run.branch(action as usize, deal as u64, &self.player, desk);
 					Seat {
 						idle: run.over.is_some(),
 						run,

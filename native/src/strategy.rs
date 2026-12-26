@@ -1241,10 +1241,15 @@ impl Run {
 		run
 	}
 
-	/// A copy of the run after the action `index`, with all that is hidden dealt anew by `seed` before. Only the round at play, or
-	/// else the next, is to be played out.
-	pub fn branch(&self, index: usize, seed: u64, player: &Player, desk: &mut Desk) -> Run {
-		let mut run = self.dealt_anew(seed);
+	/// The seed of the `k`th other deal at this decision. The run's own choices stay what they are without other deals.
+	fn other(&self, k: u64) -> u64 {
+		splitmix64(splitmix64(self.seed ^ splitmix64(!u64::from(self.decisions))) ^ splitmix64(k))
+	}
+
+	/// A copy of the run after the action `index`, with all that is hidden dealt anew before: the `k`th of the other deals, which
+	/// are the same for all actions. Only the round at play, or else the next, is to be played out.
+	pub fn branch(&self, index: usize, k: u64, player: &Player, desk: &mut Desk) -> Run {
+		let mut run = self.dealt_anew(self.other(k));
 		(run.pause, run.plain, run.once) = (true, false, true);
 		run.memo = self.memo.clone();
 		let (act, came) = self.chosen(index);
@@ -1277,10 +1282,8 @@ impl Run {
 	fn take(&mut self, act: Act, player: &Player, desk: &mut Desk) {
 		let (n, first) = (self.deals(act), self.others.len() as u64);
 		let share = (1.0 - self.others.iter().map(|g| g.share).sum::<f32>()) / (n + 1) as f32;
-		// The run's own choices stay what they are without other deals.
-		let seed = splitmix64(self.seed ^ splitmix64(!u64::from(self.decisions)));
 		for k in first..first + n as u64 {
-			let mut run = self.dealt_anew(splitmix64(seed ^ splitmix64(k)));
+			let mut run = self.dealt_anew(self.other(k));
 			// Their builds are the same but for what the act changes.
 			run.memo = std::mem::take(&mut self.memo);
 			run.apply(act, desk);
@@ -2071,7 +2074,8 @@ mod tests {
 	/// The run where `run` is, to be looked at anew.
 	fn twin(run: &Run) -> Run {
 		let mut other = Run::new(run.game.clone(), run.seed);
-		(other.round, other.close, other.deals) = (run.round.clone(), run.close, run.deals);
+		(other.round, other.close) = (run.round.clone(), run.close);
+		(other.deals, other.decisions) = (run.deals, run.decisions);
 		other
 	}
 

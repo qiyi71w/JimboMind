@@ -139,8 +139,8 @@ def test_copies_are_played_to_the_end_of_a_round(weights):
         view = table.observe()
         actions = np.array([r.choice(np.flatnonzero(o)) for o in view["offered"]])
         at = np.repeat(np.arange(64), 2)
-        seeds = r.integers(0, 2**63, len(at)).astype(np.uint64)
-        (copies, ends), (again, _) = (table.branch(at, actions[at], seeds) for _ in range(2))
+        deals = np.tile([0, 1], 64)
+        (copies, ends), (again, _) = (table.branch(at, actions[at], deals) for _ in range(2))
         shown, before = copies.observe(), view["place"][at]
         inside = view["global"][at, J.SPARE] > 0
         assert same(shown, again.observe())
@@ -158,7 +158,7 @@ def test_copies_are_played_to_the_end_of_a_round(weights):
             over |= left | ends["over"]
             left = ends["fought"] & ~ends["over"]
         with pytest.raises(ValueError, match="not offered"):
-            table.branch(np.zeros(1, np.int64), np.full(1, view["offered"].shape[1]), np.zeros(1, np.uint64))
+            table.branch(np.zeros(1, np.int64), np.full(1, view["offered"].shape[1]), np.zeros(1, np.int64))
         # The runs themselves know nothing of it.
         assert same(table.step(actions), twin.step(actions))
     assert ended > 500 and unlike > 500 and same(table.observe(), twin.observe())

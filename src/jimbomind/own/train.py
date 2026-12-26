@@ -27,7 +27,7 @@ import torch
 from torch import Tensor, nn
 
 import jimbomind_native as J
-from jimbomind.own import odds, value
+from jimbomind.own import odds, thought, value
 from jimbomind.own.muon import Optimizer
 from jimbomind.own.net import Batch, Block, Net, Shape, save, send
 
@@ -363,10 +363,12 @@ def improve(net: Net, opt: Optimizer, d: dict, plan: Plan, entropy: float) -> di
 
 @torch.no_grad()
 def check(
-    net: Net, estimate: np.ndarray, games: int, device: torch.device, first: int = CHECK_SEEDS, seats: int = 1500, deals: int = 0
+    net: Net, estimate: np.ndarray, games: int, device: torch.device, first: int = CHECK_SEEDS, seats: int = 1500, deals: int = 0,
+    think: list[tuple[int, int]] | None = None,
 ) -> dict:
     """Plays fixed games by the best-rated action, as many on every deck: wins and games per deck, the mean of the decks'
-    win rates, and the mean blind reached. With `deals`, the moves of a round that may be the best are followed up on that many."""
+    win rates, and the mean blind reached. With `deals`, the moves of a round that may be the best are followed up on that many,
+    and with `think` they are chosen in thought, in these stages (see `thought.think`)."""
     table = J.Table(min(seats, games), estimate, first, DECKS, games=games, deals=deals)
     wins, played, places = np.zeros(len(DECKS), int), np.zeros(len(DECKS), int), []
     left = games
@@ -374,9 +376,8 @@ def check(
         view = table.observe()
         live = np.flatnonzero(view["counts"] > 0)
         actions = np.zeros(len(view["counts"]), np.int64)
-        with torch.autocast("cuda", torch.bfloat16):
-            logits, _ = net(Batch.of(view, device).take(torch.from_numpy(live)))
-        actions[live] = logits.argmax(-1).cpu().numpy()
+        logits, _ = thought.ask(net, view, live)
+        actions[live] = thought.think(net, table, view, live, logits, think) if think else logits.argmax(-1)
         r = table.step(actions)
         over = r["over"]
         deck = r["game"][over] % len(DECKS)
