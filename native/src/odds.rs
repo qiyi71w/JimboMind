@@ -14,6 +14,7 @@ use sim::rng::{PseudoRandom, Xorshift, splitmix64};
 use sim::{Action, ActionError, CardMask, Game, PlayingCard};
 
 use crate::search::Effort;
+use crate::scoring::{Numbers, Slate, Table};
 use crate::spoils::Spoils;
 use crate::strategy::{PLACES, place, turn};
 
@@ -142,42 +143,18 @@ fn through(points: &[(f32, f32)], x: f32) -> f32 {
 	(0..points.len()).map(part).sum()
 }
 
-/// A set of cards to score, by their ids, with the hands and discards left then.
-type Set = ([u32; LONGEST], [f64; 2]);
-
-/// The chips and the mult that sets of cards come to.
-#[derive(Default)]
-pub struct Sets(Vec<(Set, (f64, f64))>);
-
-impl Sets {
-	fn find(&self, set: &Set) -> Option<(f64, f64)> {
-		self.0.iter().find(|(s, _)| s == set).map(|(_, made)| *made)
-	}
-
-	/// Adds those of `others` in which none of the cards `changed` is.
-	pub fn add(&mut self, others: &Sets, changed: &[u32]) {
-		for (set, made) in &others.0 {
-			if !set.0.iter().any(|id| changed.contains(id)) && self.find(set).is_none() {
-				self.0.push((*set, *made));
-			}
-		}
-	}
-}
-
 impl Typical {
 	/// `g` with its hidden state as the player may assume it: a face-down card counts as the card it stands for there.
 	pub fn new(g: &Game, luck: &PseudoRandom, scratch: &mut Scratch) -> Typical {
-		Typical::work_out(g, luck, scratch, None, &mut Sets::default())
+		Typical::work_out(g, luck, scratch, None)
 	}
 
-	/// The same from what is `known`: the scores before the level of a hand changed, and nothing else that they count, and what
-	/// `sets` of the cards come to. The others it needs are added to those.
+	/// The same from what is `known`: the scores before the level of a hand changed, and nothing else that they count.
 	pub fn work_out(
 		g: &Game,
 		luck: &PseudoRandom,
 		scratch: &mut Scratch,
 		known: Option<(&Typical, HandType)>,
-		sets: &mut Sets,
 	) -> Typical {
 		let flags = g.areas.eval_flags();
 		let held: Vec<PlayingCard> = g
@@ -200,26 +177,24 @@ impl Typical {
 		for c in &mut rest {
 			c.core.id += 1 << 20;
 		}
+		let table = Table::new(g, &[], luck, true);
+		let mut slate = Slate::default();
 		// The chips and the mult a play of `cards` comes to.
 		let mut play = |cards: &[PlayingCard], hands: f64, discards: f64| -> (f64, f64) {
-			let set = (std::array::from_fn(|i| cards.get(i).map_or(u32::MAX, |c| c.core.id)), [hands, discards]);
-			if let Some(made) = sets.find(&set) {
-				return made;
-			}
-			let copy = scratch.copy(g, luck);
-			copy.round.hands_left = hands;
-			copy.round.discards_left = discards;
-			let hand = &mut copy.areas.hand.cards;
-			hand.clear();
-			hand.extend_from_slice(cards);
-			hand.extend_from_slice(&rest[..rest.len().saturating_sub(cards.len())]);
-			let n = if fill { LONGEST.min(hand.len()) } else { cards.len() };
-			let made = match copy.preview_play(CardMask::first(n)) {
-				Ok(_) => (copy.run.last_hand_chips, copy.run.last_hand_mult),
-				Err(_) => (0.0, 0.0),
-			};
-			sets.0.push((set, made));
-			made
+			let hand = cards.iter().chain(&rest[..rest.len().saturating_sub(cards.len())]);
+			let n = if fill { LONGEST.min(cards.len().max(rest.len())) } else { cards.len() };
+			let told = table.play(hand.clone().take(n), hand.clone().skip(n), hands, discards, &mut slate);
+			told.map(|made| (made.chips, made.mult)).unwrap_or_else(|| {
+				let copy = scratch.copy(g, luck);
+				copy.round.hands_left = hands;
+				copy.round.discards_left = discards;
+				copy.areas.hand.cards.clear();
+				copy.areas.hand.cards.extend(hand);
+				match copy.preview_play(CardMask::first(n)) {
+					Ok(_) => (copy.run.last_hand_chips, copy.run.last_hand_mult),
+					Err(_) => (0.0, 0.0),
+				}
+			})
 		};
 		let value = |(chips, mult): (f64, f64)| (chips * mult).floor() as f32;
 		let (hands, discards) = (g.round.hands_left, g.round.discards_left);
@@ -1415,9 +1390,15 @@ impl Player {
 		let chad = any(Joker::HangingChad);
 		let stand = |order: u8| standing(orders, order);
 		// What a play scores when every chance effect fails, and the money it makes then.
+		let streams = if unsure { 2 } else { 1 };
+		let table = |k: usize| Table::new(g, stand((k / streams) as u8), &luck.0[k % streams], false);
+		let tables: Vec<Table> = (0..(orders.len() + 1) * streams).map(table).collect();
 		let sure = |scratch: &mut Scratch, mask: u32, cards: &[u32], order: u8| -> (f32, f32) {
-			let streams = if unsure { 2 } else { 1 };
 			let score = |(k, l): (usize, &PseudoRandom)| {
+				let told = &tables[usize::from(order) * streams + k];
+				if !guess && let Some(made) = told.positions(mask, cards, &mut Slate::default()) {
+					return (made.score() as f32, made.money as f32);
+				}
 				let copy = scratch.copy(g, l);
 				set_out(copy, order, k);
 				let mask = seat(copy, mask, cards);
@@ -1431,6 +1412,9 @@ impl Player {
 		// How often it clears the blind with them.
 		let clears = |scratch: &mut Scratch, mask: u32, cards: &[u32], order: u8| -> f32 {
 			let hit = |&(k, l): &(usize, &PseudoRandom)| {
+				if !guess && let Some(made) = Table::new(g, stand(order), l, true).positions(mask, cards, &mut Slate::default()) {
+					return made.score() as f32 >= p.need;
+				}
 				let copy = scratch.copy(g, l);
 				set_out(copy, order, k);
 				let mask = seat(copy, mask, cards);
@@ -1758,7 +1742,9 @@ impl Player {
 					again.insert(i);
 				}
 			}
-			copy.preview_play(again).is_ok_and(|score| score as f32 >= p.need)
+			let told = Table::new(copy, &[], &copy.rng, false).positions(again.bits(), &[], &mut Slate::default());
+			let score = told.map_or_else(|| copy.preview_play(again).unwrap_or(-1.0), |made| made.score());
+			score as f32 >= p.need
 		};
 		let &(gain, mask) = worthwhile.iter().take(CHECKED).find(|m| still_clears(m.1))?;
 		Some(Move {
@@ -1936,11 +1922,16 @@ pub(crate) fn line_up(view: &Game, mask: u32, jokers: &[u32], luck: &Luck, scrat
 	if at.len() < 2 || !matters || hand.iter().any(|c| c.core.face_down) {
 		return None;
 	}
+	let table = Table::new(view, jokers, luck.first(), false);
 	let mut score = |order: &[usize]| -> f64 {
+		let cards: Vec<u32> = order.iter().map(|&i| hand[i].core.id).collect();
+		if let Some(made) = table.positions(mask, &cards, &mut Slate::default()) {
+			return made.score();
+		}
 		let copy = scratch.copy(view, luck.first());
 		copy.run.probabilities = 0.0;
 		copy.areas.jokers.sort_by_key(|c| jokers.iter().position(|&id| id == c.core.id));
-		put_first(&mut copy.areas.hand.cards, order.iter().map(|&i| hand[i].core.id));
+		put_first(&mut copy.areas.hand.cards, cards.into_iter());
 		copy.preview_hand(CardMask::first(order.len())).unwrap_or(-1.0)
 	};
 	let mut later = at.clone();
@@ -1977,14 +1968,13 @@ fn laid(g: &mut Game, m: &Move, best: Option<(f64, Vec<u32>)>) -> Action {
 	Action::Play(CardMask::first(order.len()))
 }
 
-/// What the numbers on the jokers add up to: mult, chips, and all times mult as a binary logarithm.
-fn counters(g: &Game) -> [f64; 3] {
+/// What the `numbers` on the `jokers` add up to: mult, chips, and all times mult as a binary logarithm.
+fn counters(jokers: &[Card], numbers: impl Iterator<Item = Numbers>) -> [f64; 3] {
 	let mut sum = [0.0; 3];
-	for c in &g.areas.jokers {
-		let a = &c.ability;
-		sum[0] += a.mult;
-		sum[1] += a.chips;
-		sum[2] += a.x_mult.max(1.0).log2() + a.caino_xmult.max(1.0).log2();
+	for (c, n) in jokers.iter().zip(numbers) {
+		sum[0] += n.mult;
+		sum[1] += n.chips;
+		sum[2] += n.x_mult.max(1.0).log2() + c.ability.caino_xmult.max(1.0).log2();
 	}
 	sum
 }
@@ -2073,9 +2063,13 @@ impl InRound {
 		};
 		let along: Vec<_> = [board.then(|| idle(true)), fist.then(|| idle(false))].into_iter().flatten().collect();
 		let need = view.blind.chips - view.round.chips;
+		let table = Table::new(view, &[], luck.first(), false);
 		let mut enough = |mask: u32| {
 			if chad && let Some((most, _)) = line_up(view, mask, &[], &luck, scratch) {
 				return most >= need;
+			}
+			if let Some(made) = table.positions(mask, &[], &mut Slate::default()) {
+				return made.score() >= need;
 			}
 			let copy = scratch.copy(view, luck.first());
 			copy.run.probabilities = 0.0;
@@ -2179,11 +2173,16 @@ impl InRound {
 		// Supernova grows with every hand of a kind: that helps where it is the one the build plays.
 		let novas = view.areas.jokers.iter().filter(|c| c.is_active_joker(Joker::Supernova)).count() as f32;
 		let main = out.iter().find(|m| m.play).map(|m| m.hand);
-		let before = counters(view);
+		let jokers = &view.areas.jokers;
+		let before = counters(jokers, jokers.iter().map(Numbers::of));
+		let table = counts.then(|| Table::new(view, &[], luck.first(), false));
 		let grown = |m: &Move, scratch: &mut Scratch| {
 			let nova = if m.play && Some(m.hand) == main { novas } else { 0.0 };
-			if !counts {
-				return [nova, 0.0, 0.0];
+			let Some(table) = &table else { return [nova, 0.0, 0.0] };
+			let added = |after: [f64; 3]| std::array::from_fn(|k| (after[k] - before[k]) as f32 + if k == 0 { nova } else { 0.0 });
+			let mut slate = Slate::default();
+			if m.play && table.positions(m.mask, &[], &mut slate).is_some_and(|made| !made.gone) {
+				return added(counters(jokers, slate.numbers.into_iter()));
 			}
 			let copy = scratch.copy(view, luck.first());
 			copy.run.probabilities = 0.0;
@@ -2193,8 +2192,8 @@ impl InRound {
 				Action::Play(mask) => copy.preview_hand(mask).is_ok(),
 				a => copy.step(a).is_ok(),
 			};
-			let after = if done { counters(copy) } else { before };
-			std::array::from_fn(|k| (after[k] - before[k]) as f32 + if k == 0 { nova } else { 0.0 })
+			let jokers = &copy.areas.jokers;
+			added(if done { counters(jokers, jokers.iter().map(Numbers::of)) } else { before })
 		};
 		(out.into_iter().map(|m| Choice { grown: grown(&m, &mut w.scratch), m }).collect(), rated)
 	}
@@ -2332,7 +2331,7 @@ mod tests {
 			for hand in HandType::ALL {
 				let mut higher = g.clone();
 				higher.hands.level_up(hand, 2.0);
-				let raised = Typical::work_out(&higher, &luck, &mut scratch, Some((&t, hand)), &mut Sets::default());
+				let raised = Typical::work_out(&higher, &luck, &mut scratch, Some((&t, hand)));
 				assert_eq!(raised, Typical::new(&higher, &luck, &mut scratch), "{hand:?}");
 			}
 		}

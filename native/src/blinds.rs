@@ -128,7 +128,7 @@ fn make_up(g: &mut Game, r: &mut Xorshift, ante: usize, slot: BlindSlot) {
 }
 
 /// A made-up build at the start of a blind, whose chips are drawn around what its first hand could score.
-fn synthetic(seed: u64) -> Option<Game> {
+pub(crate) fn synthetic(seed: u64) -> Option<Game> {
 	let mut r = Xorshift::new(splitmix64(seed));
 	let decks: Vec<Back> = Back::simulated().collect();
 	let back = decks[r.below(decks.len())];

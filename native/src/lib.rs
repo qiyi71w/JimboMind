@@ -2,6 +2,7 @@
 
 mod blinds;
 mod odds;
+mod scoring;
 mod search;
 mod spoils;
 mod strategy;

@@ -15,7 +15,7 @@ use sim::rng::{PseudoRandom, splitmix64};
 use sim::{Action, ActionError, CardMask, Game, PlayingCard};
 
 use crate::odds::{
-	Ahead, Choice, InRound, LEVELS, Move, Player, Row, Sets, Typical, Work, assumed, copies, lay_out, put_in_order, undrawn,
+	Ahead, Choice, InRound, LEVELS, Move, Player, Row, Typical, Work, assumed, copies, lay_out, put_in_order, undrawn,
 };
 
 /// Tokens of one observation at most.
@@ -270,26 +270,9 @@ impl Build {
 		like.then_some(hand)
 	}
 
-	/// The ids of the cards that are others on `stage`, nothing if what they are matters for sets of cards without them, too.
-	fn changed(&self, stage: &Game) -> Option<Vec<u32>> {
+	fn has_cards_of(&self, stage: &Game) -> bool {
 		let a = &stage.areas;
-		if self.cards.len() != a.deck.len() + a.hand.cards.len() {
-			return None;
-		}
-		let counted = |jokers: &[Joker]| a.jokers.iter().any(|c| jokers.iter().any(|&j| c.is_joker(j)));
-		let mut changed = Vec::new();
-		for (k, (was, is)) in self.cards.iter().zip(a.deck.iter().chain(&a.hand.cards)).enumerate() {
-			if was == is {
-				continue;
-			}
-			let steel = [was, is].iter().any(|c| c.enhancement == Enhancement::Steel);
-			let held = k >= a.deck.len() && (steel || counted(&COUNT_HELD));
-			if was.core.id != is.core.id || held || counted(&COUNT_DECK) {
-				return None;
-			}
-			changed.push(is.core.id);
-		}
-		Some(changed)
+		self.cards.len() == a.deck.len() + a.hand.cards.len() && self.cards.iter().eq(a.deck.iter().chain(&a.hand.cards))
 	}
 }
 
@@ -299,24 +282,14 @@ const COUNT_HELD: [Joker; 6] =
 /// Jokers that count what the cards of the whole deck are.
 const COUNT_DECK: [Joker; 3] = [Joker::SteelJoker, Joker::Stone, Joker::DriversLicense];
 
-/// Typical scores, and what the sets of cards they rest on came to.
-#[derive(Clone)]
-struct Scores {
-	typical: Typical,
-	sets: Arc<Sets>,
-}
-
-/// A build with its scores, those against a boss that debuffs cards or hands, and its power against the `blinds`.
+/// A build with its typical scores, those against a boss that debuffs cards or hands, and its power against the `blinds`.
 struct Known {
 	build: Arc<Build>,
-	scores: Scores,
-	opposed: Option<(BlindKind, Scores)>,
+	typical: Typical,
+	opposed: Option<(BlindKind, Typical)>,
 	blinds: [Ahead; AHEAD],
 	power: Power,
 }
-
-/// A build known, and the ids of the cards that set another apart from it.
-type Kin = (Arc<Known>, Vec<u32>);
 
 /// The builds looked at lately, each with the decisions taken since it was last asked for. An action changes one thing, so
 /// most of what the others would lead to stays as it was: after a reroll all that is still on offer, after a purchase the
@@ -327,8 +300,6 @@ struct Memo(Vec<(u8, Arc<Known>)>);
 impl Memo {
 	/// Decisions a build is remembered for: from one shop to the next.
 	const KEPT: u8 = 5;
-	/// Builds asked for that differ in some cards: two hold nearly all sets of cards that a third is made of.
-	const KIN: usize = 3;
 
 	fn turn(&mut self) {
 		self.0.retain_mut(|(idle, _)| {
@@ -338,19 +309,11 @@ impl Memo {
 	}
 
 	/// The build on `stage`, best of all rated against `blinds`; else one that differs in the level of the hand returned
-	/// with it. And some that differ in the cards returned with them only.
-	fn find(&mut self, stage: &Game, blinds: &[Ahead; AHEAD]) -> (Option<(Arc<Known>, Option<HandType>)>, Vec<Kin>) {
+	/// with it.
+	fn find(&mut self, stage: &Game, blinds: &[Ahead; AHEAD]) -> Option<(Arc<Known>, Option<HandType>)> {
 		let mut best: Option<(u8, usize, Option<HandType>)> = None;
-		let mut kin = Vec::new();
 		for (i, (_, k)) in self.0.iter().enumerate().rev() {
-			let Some(hand) = k.build.alike(stage) else { continue };
-			let Some(changed) = k.build.changed(stage) else { continue };
-			if !changed.is_empty() {
-				if hand.is_none() && kin.len() < Memo::KIN {
-					kin.push((Arc::clone(k), changed));
-				}
-				continue;
-			}
+			let Some(hand) = k.build.alike(stage).filter(|_| k.build.has_cards_of(stage)) else { continue };
 			let fits = match hand {
 				None if k.blinds == *blinds => 2,
 				None => 1,
@@ -363,11 +326,9 @@ impl Memo {
 				break;
 			}
 		}
-		let near = best.map(|(_, i, hand)| {
-			self.0[i].0 = 0;
-			(Arc::clone(&self.0[i].1), hand)
-		});
-		(near, kin)
+		let (_, i, hand) = best?;
+		self.0[i].0 = 0;
+		Some((Arc::clone(&self.0[i].1), hand))
 	}
 }
 
@@ -569,34 +530,23 @@ fn oppose(stage: &mut Game, boss: BlindKind) {
 fn power(g: &Game, player: &Player, desk: &mut Desk, luck: &PseudoRandom) -> (Power, Typical) {
 	let blinds = upcoming(g);
 	let stage = set_stage(g, &mut desk.stage);
-	let (near, kin) = desk.memo.find(stage, &blinds);
+	let near = desk.memo.find(stage, &blinds);
 	if let Some((known, None)) = &near
 		&& known.blinds == blinds
 	{
-		return (known.power, known.scores.typical);
+		return (known.power, known.typical);
 	}
-	let scores = |stage: &Game, of: &dyn Fn(&Known) -> Option<&Scores>, scratch: &mut Scratch| {
-		let known = near.as_ref().and_then(|(k, hand)| Some((of(k)?, *hand)));
-		if let Some((s, None)) = known {
-			return s.clone();
-		}
-		let mut sets = Sets::default();
-		for (s, changed) in kin.iter().filter_map(|(k, changed)| Some((of(k)?, changed))) {
-			sets.add(&s.sets, changed);
-		}
-		let known = known.and_then(|(s, hand)| Some((&s.typical, hand?)));
-		let typical = Typical::work_out(stage, luck, scratch, known, &mut sets);
-		Scores {
-			typical,
-			sets: Arc::new(sets),
+	let scores = |stage: &Game, of: &dyn Fn(&Known) -> Option<&Typical>, scratch: &mut Scratch| {
+		match near.as_ref().and_then(|(k, hand)| Some((of(k)?, *hand))) {
+			Some((t, None)) => *t,
+			known => Typical::work_out(stage, luck, scratch, known.and_then(|(t, hand)| Some((t, hand?)))),
 		}
 	};
 	let build = match &near {
 		Some((k, None)) => Arc::clone(&k.build),
 		_ => Arc::new(Build::on(stage, desk.memo.0.iter().map(|(_, k)| &**k))),
 	};
-	let plain = scores(stage, &|k| Some(&k.scores), &mut desk.work.scratch);
-	let typical = plain.typical;
+	let typical = scores(stage, &|k| Some(&k.typical), &mut desk.work.scratch);
 	let (mut ahead, mut opposed) = ([1.0; AHEAD], None);
 	let levels = rate(player, stage, &typical, &blinds, &mut ahead);
 	for (blind, ahead) in blinds.iter().zip(&mut ahead) {
@@ -607,14 +557,14 @@ fn power(g: &Game, player: &Player, desk: &mut Desk, luck: &PseudoRandom) -> (Po
 		}
 		let stage = set_stage(g, &mut desk.stage);
 		oppose(stage, boss);
-		let s = scores(stage, &|k| k.opposed.as_ref().filter(|o| o.0 == boss).map(|o| &o.1), &mut desk.work.scratch);
-		rate(player, stage, &s.typical, std::slice::from_ref(blind), std::slice::from_mut(ahead));
-		opposed = Some((boss, s));
+		let t = scores(stage, &|k| k.opposed.as_ref().filter(|o| o.0 == boss).map(|o| &o.1), &mut desk.work.scratch);
+		rate(player, stage, &t, std::slice::from_ref(blind), std::slice::from_mut(ahead));
+		opposed = Some((boss, t));
 	}
 	let power = Power { levels, ahead };
 	let known = Known {
 		build,
-		scores: plain,
+		typical,
 		opposed,
 		blinds,
 		power,
@@ -2437,12 +2387,12 @@ mod tests {
 		}
 	}
 
-	/// A build is rated as if it were the first one, whatever is known of builds that differ from it in some cards.
+	/// A build is rated as if it were the first one, whatever others are known that differ from it in some cards.
 	#[test]
 	fn builds_with_other_cards_are_rated_as_if_anew() {
 		let (player, luck) = (player(), PseudoRandom::new_untraced("look"));
 		let mut r = Xorshift::new(11);
-		let (mut desk, mut spared, mut n) = (Desk::default(), 0, 0);
+		let mut desk = Desk::default();
 		for seed in 0..500 {
 			let backs: Vec<Back> = Back::simulated().collect();
 			let mut g = Game::new_run(&format!("TRIED{seed}"), backs[seed % backs.len()], Stake::Gold);
@@ -2470,16 +2420,11 @@ mod tests {
 			for _ in 0..6 {
 				let mut other = g.clone();
 				while change(&mut other, seed % 2 == 0) > 0 {}
-				let mut stage = None;
-				let stage = set_stage(&other, &mut stage);
-				spared += usize::from(!desk.memo.find(stage, &upcoming(&other)).1.is_empty());
 				let (a, b) = (power(&other, &player, &mut desk, &luck), power(&other, &player, &mut Desk::default(), &luck));
 				let jokers = || other.areas.jokers.iter().map(|c| c.kind).collect::<Vec<_>>();
 				assert_eq!((a.1, a.0.levels, a.0.ahead), (b.1, b.0.levels, b.0.ahead), "{seed}: {:?}", jokers());
-				n += 1;
 			}
 		}
-		assert!(3 * spared > n, "{spared} of {n}");
 	}
 
 	/// A plain view says the same of what is on the table and offers the same actions, but for the joker that makes room
