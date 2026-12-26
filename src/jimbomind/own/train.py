@@ -188,6 +188,8 @@ def player(which: int, orders, rounds, plan: Plan, shape: Shape, estimate: np.nd
     first += which * (SEED_SPAN // plan.players)
     os.nice(10)  # its threads take every core; the learner's single one should not have to queue
     signal.signal(signal.SIGTERM, signal.SIG_IGN)  # the learner is asked to stop, and still needs the round at hand
+    # Where MPS limits the learner's share of the GPU, that is to keep it from holding up the players.
+    os.environ.pop("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE", None)
     device = torch.device("cuda")
     torch.manual_seed(plan.seed + 1000 + first % 997)
     torch.backends.cuda.matmul.allow_tf32 = True
