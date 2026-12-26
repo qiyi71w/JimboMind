@@ -1,6 +1,6 @@
-"""Plays the round at hand out in thought before a move is made: the moves the policy likes best are made on copies of the run,
-with all that is hidden dealt anew, alike for all of them, and the policy plays the copies on to the end of the round. A run
-lost there is worth nothing; of the others the network says what their chances to win are."""
+"""Plays on in thought before a choice the policy is not sure of: what it likes best is done on copies of the run, with all that
+is hidden dealt anew, alike for all of them, and the policy plays the copies on to the end of the round, or of the next one if
+none is at play. A run lost there is worth nothing; of the others the network says what their chances to win are."""
 
 import numpy as np
 import torch
@@ -10,13 +10,14 @@ import jimbomind_native as J
 from jimbomind.own import value
 from jimbomind.own.net import Batch, Net
 
-MOVES = 6  # of a round are tried: those the policy likes best
+MOVES = 6  # are tried: those the policy likes best
 SURE = 0.97  # a move the policy is as sure of as this is made at once
+WON = 0.95  # so is any where the run is won so likely: more than half of all copies would go into what little is left to gain
 LEAST = 0.002  # moves it likes less than this are not tried
 
 
 def stages(told: str) -> list[int]:
-    """From "4,4,8,16": how many deals the moves are tried on, one stage after another."""
+    """From "8,8,8": how many deals the moves are tried on, one stage after another."""
     out = [int(deals) for deals in told.split(",")]
     if min(out) < 1:
         raise ValueError(told)
@@ -34,7 +35,7 @@ def ask(net: Net, view: dict, rows: np.ndarray) -> tuple[Tensor, Tensor]:
 
 def play_out(net: Net, table: "J.Table", seats: np.ndarray, actions: np.ndarray, deals: np.ndarray) -> np.ndarray:
     """The chances to win of copies of the runs in `seats`, each after one of the `actions` and on one of its `deals`, when the
-    policy has played them on to the end of the round."""
+    policy has played them on to the end of the round, or of the next one."""
     ahead, ends = table.branch(seats, actions, deals)
     worth = np.full(len(seats), np.nan, np.float32)
     while True:
@@ -60,17 +61,17 @@ def outcomes(net: Net, table: "J.Table", seats: np.ndarray, moves: np.ndarray, d
     return out
 
 
-def think(net: Net, table: "J.Table", view: dict, live: np.ndarray, logits: Tensor, stages: list[int]) -> np.ndarray:
-    """The actions for the seats `live`, which the policy scores with `logits`: its own choice, but for moves of a round it is
-    not sure of. Those race against its own, stage by stage, on so many more deals each: what is not ahead of it after a stage is
-    out. Of those that stay ahead to the end the best is made."""
+def think(net: Net, table: "J.Table", live: np.ndarray, logits: Tensor, win: Tensor, stages: list[int]) -> np.ndarray:
+    """The actions for the seats `live`, which the policy scores with `logits` and `win` so likely: its own choice where it is sure
+    of it. Elsewhere others race against its own, stage by stage, on so many more deals each: what is not ahead of it after a
+    stage is out. Of those that stay ahead to the end the best is made."""
     own = logits.argmax(-1, keepdim=True)
     # Its own comes first, also where another one is scored alike.
     likes = logits.scatter(-1, own, torch.inf).topk(MOVES)[1]
     chances, moves = (x.cpu().numpy() for x in (logits.softmax(-1).gather(-1, likes), likes))
     chosen = moves[:, 0].copy()
     rivals = np.where(chances > LEAST, moves, -1)
-    rivals[(view["global"][live, J.SPARE] <= 0) | (chances[:, 0] >= SURE), 1:] = -1
+    rivals[(chances[:, 0] >= SURE) | (win.cpu().numpy() >= WON), 1:] = -1
     lead, seen = np.zeros(moves.shape), 0  # how much better than its own a move has been, over all deals so far
     for deals in stages:
         at = np.flatnonzero((rivals[:, 1:] >= 0).any(1))

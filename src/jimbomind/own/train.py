@@ -369,7 +369,7 @@ def check(
 ) -> dict:
     """Plays fixed games by the best-rated action, as many on every deck: wins and games per deck, the mean of the decks'
     win rates, and the mean blind reached. With `deals`, the moves of a round that may be the best are followed up on that many,
-    and with `think` they are chosen in thought, on so many deals in every stage (see `thought.think`)."""
+    and with `think` what the policy is not sure of is chosen in thought, on so many deals in every stage (see `thought.think`)."""
     table = J.Table(min(seats, games), estimate, first, DECKS, games=games, deals=deals)
     wins, played, places = np.zeros(len(DECKS), int), np.zeros(len(DECKS), int), []
     left = games
@@ -377,8 +377,11 @@ def check(
         view = table.observe()
         live = np.flatnonzero(view["counts"] > 0)
         actions = np.zeros(len(view["counts"]), np.int64)
-        logits, _ = thought.ask(net, view, live)
-        actions[live] = thought.think(net, table, view, live, logits, think) if think else logits.argmax(-1).cpu().numpy()
+        logits, reached = thought.ask(net, view, live)
+        if think:
+            actions[live] = thought.think(net, table, live, logits, reached[:, -1], think)
+        else:
+            actions[live] = logits.argmax(-1).cpu().numpy()
         r = table.step(actions)
         over = r["over"]
         deck = r["game"][over] % len(DECKS)
