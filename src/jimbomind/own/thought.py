@@ -10,15 +10,15 @@ import jimbomind_native as J
 from jimbomind.own import value
 from jimbomind.own.net import Batch, Net
 
+MOVES = 6  # of a round are tried: those the policy likes best
 SURE = 0.97  # a move the policy is as sure of as this is made at once
 LEAST = 0.002  # moves it likes less than this are not tried
-ERRORS = 1.0  # by how many of its errors another move has to be better than the policy's own
 
 
-def stages(told: str) -> list[tuple[int, int]]:
-    """From "8:6,24:3": on how many deals to try how many moves, one stage after another."""
-    out = [(int(deals), int(moves)) for deals, moves in (part.split(":") for part in told.split(","))]
-    if min(min(s) for s in out) < 1 or max(moves for _, moves in out) > J.ACTIONS or sum(deals for deals, _ in out) < 2:
+def stages(told: str) -> list[int]:
+    """From "4,4,8,16": how many deals the moves are tried on, one stage after another."""
+    out = [int(deals) for deals in told.split(",")]
+    if min(out) < 1:
         raise ValueError(told)
     return out
 
@@ -60,30 +60,26 @@ def outcomes(net: Net, table: "J.Table", seats: np.ndarray, moves: np.ndarray, d
     return out
 
 
-def think(net: Net, table: "J.Table", view: dict, live: np.ndarray, logits: Tensor, stages: list[tuple[int, int]]) -> np.ndarray:
+def think(net: Net, table: "J.Table", view: dict, live: np.ndarray, logits: Tensor, stages: list[int]) -> np.ndarray:
     """The actions for the seats `live`, which the policy scores with `logits`: its own choice, but for moves of a round it is
-    not sure of. These are tried in `stages`: so many deals for so many moves, first those it likes best, then the best of these
-    and its own. Its own is made unless another one is better beyond doubt."""
+    not sure of. Those race against its own, stage by stage, on so many more deals each: what is not ahead of it after a stage is
+    out. Of those that stay ahead to the end the best is made."""
     own = logits.argmax(-1, keepdim=True)
     # Its own comes first, also where another one is scored alike.
-    likes = logits.scatter(-1, own, torch.inf).topk(stages[0][1])[1]
+    likes = logits.scatter(-1, own, torch.inf).topk(MOVES)[1]
     chances, moves = (x.cpu().numpy() for x in (logits.softmax(-1).gather(-1, likes), likes))
     chosen = moves[:, 0].copy()
-    unsure = (view["global"][live, J.SPARE] > 0) & (chances[:, 0] < SURE) & (chances[:, 1:] > LEAST).any(1)
-    at = np.flatnonzero(unsure)
-    if not len(at):
-        return chosen
-    moves = tried = np.where(chances[at] > LEAST, moves[at], -1)
-    worth = np.empty((*moves.shape, 0), np.float32)
-    for deals, some in stages:
-        seen = worth.shape[2]
-        if seen:
-            mean = np.nan_to_num(worth.mean(2), nan=-1.0)
-            mean[:, 0] = np.inf  # its own stays
-            tried = np.where((-mean).argsort(1).argsort(1) < some, tried, -1)
-        worth = np.concatenate([worth, outcomes(net, table, live[at], tried, np.arange(seen, seen + deals))], 2)
-    gain = worth - worth[:, :1]
-    mean, error = gain.mean(2), gain.std(2, ddof=1) / gain.shape[2] ** 0.5
-    best = np.where(mean > ERRORS * error, mean, 0.0).argmax(1)
-    chosen[at] = moves[np.arange(len(at)), best]
-    return chosen
+    rivals = np.where(chances > LEAST, moves, -1)
+    rivals[(view["global"][live, J.SPARE] <= 0) | (chances[:, 0] >= SURE), 1:] = -1
+    lead, seen = np.zeros(moves.shape), 0  # how much better than its own a move has been, over all deals so far
+    for deals in stages:
+        at = np.flatnonzero((rivals[:, 1:] >= 0).any(1))
+        if not len(at):
+            break
+        worth = outcomes(net, table, live[at], rivals[at], np.arange(seen, seen + deals))
+        lead[at] += (worth - worth[:, :1]).sum(2)
+        seen += deals
+        rivals[:, 1:] = np.where(lead[:, 1:] > 0, rivals[:, 1:], -1)
+    ahead = (rivals[:, 1:] >= 0).any(1)
+    best = np.where(rivals[:, 1:] >= 0, lead[:, 1:], 0.0).argmax(1) + 1
+    return np.where(ahead, moves[np.arange(len(live)), best], chosen)

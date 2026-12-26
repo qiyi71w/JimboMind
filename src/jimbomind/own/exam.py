@@ -44,8 +44,8 @@ def main() -> None:
     p.add_argument("--weights", default="net_average", choices=["net_average", "net"], help="the averaged weights, or the last ones")
     p.add_argument("--deals", type=int, default=0,
                    help="deals of what is hidden on which the moves of a round are followed up, those far behind on a quarter of them, four at least")
-    p.add_argument("--think", type=thought.stages, metavar="8:6,24:3",
-                   help="plays the rounds out in thought before a move: on 8 deals for the 6 moves the policy likes best, then on 24 more for the 3 best")
+    p.add_argument("--think", type=thought.stages, metavar="4,4,8,16",
+                   help="plays the rounds out in thought before a move, on so many deals in every stage: moves that fall behind are out")
     args = p.parse_args()
     if args.games <= 0 or args.games % len(train.DECKS):
         p.error(f"--games takes a multiple of {len(train.DECKS)}: as many games on every deck")

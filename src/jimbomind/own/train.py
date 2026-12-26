@@ -365,11 +365,11 @@ def improve(net: Net, opt: Optimizer, d: dict, plan: Plan, entropy: float) -> di
 @torch.no_grad()
 def check(
     net: Net, estimate: np.ndarray, games: int, device: torch.device, first: int = CHECK_SEEDS, seats: int = 1500, deals: int = 0,
-    think: list[tuple[int, int]] | None = None,
+    think: list[int] | None = None,
 ) -> dict:
     """Plays fixed games by the best-rated action, as many on every deck: wins and games per deck, the mean of the decks'
     win rates, and the mean blind reached. With `deals`, the moves of a round that may be the best are followed up on that many,
-    and with `think` they are chosen in thought, in these stages (see `thought.think`)."""
+    and with `think` they are chosen in thought, on so many deals in every stage (see `thought.think`)."""
     table = J.Table(min(seats, games), estimate, first, DECKS, games=games, deals=deals)
     wins, played, places = np.zeros(len(DECKS), int), np.zeros(len(DECKS), int), []
     left = games

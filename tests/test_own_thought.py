@@ -25,14 +25,14 @@ def network() -> Net:
     return net
 
 
-@pytest.mark.parametrize("told", ["8", "8:6,3", "0:6,8:3", "1:6", "8:x", f"8:{J.ACTIONS + 1}"])
-def test_stages_say_how_many_deals_and_moves(told):
-    assert thought.stages("8:6,24:3") == [(8, 6), (24, 3)] and thought.stages(f"2:{J.ACTIONS}")
+@pytest.mark.parametrize("told", ["", "8,", "0,8", "8:6", "x"])
+def test_stages_say_on_how_many_deals_to_try_the_moves(told):
+    assert thought.stages("4,4,16") == [4, 4, 16]
     with pytest.raises(ValueError):
         thought.stages(told)
 
 
-def test_another_move_is_made_only_if_it_is_better_beyond_doubt(monkeypatch):
+def test_moves_race_against_the_policys_own(monkeypatch):
     # The policy likes the actions 3, 5, 7 and 9 in this order. The last seat is in no round, the one before sure of its move.
     logits = torch.full((5, J.ACTIONS), -torch.inf)
     logits[:, [3, 5, 7, 9]] = torch.tensor([0.5, 0.3, 0.1, 0.0999]).log()
@@ -40,23 +40,29 @@ def test_another_move_is_made_only_if_it_is_better_beyond_doubt(monkeypatch):
     view = {"global": np.zeros((9, J.GLOBAL), np.float32)}
     live = np.array([0, 2, 4, 6, 8])
     view["global"][live[:4], J.SPARE] = 1
-    # What a move is worth by seat and action, and how much that moves from deal to deal.
-    worth = {0: {3: 0.5, 5: 0.4, 7: 0.7, 9: 0.6}, 2: {3: 0.5, 5: 0.51, 7: 0.5, 9: 0.4}, 4: {3: 0.5, 5: 0.52, 7: 0.1, 9: 0.1}}
-    scatter, asked = {0: 0.01, 2: 0.2, 4: 0.01}, []
+    # What a move is worth by seat and action, on the first two deals and on the later ones.
+    worth = {
+        0: {3: (0.5, 0.5), 5: (0.4, 0.9), 7: (0.6, 0.7), 9: (0.7, 0.6)},  # one falls behind, two stay ahead
+        2: {3: (0.5, 0.5), 5: (0.6, 0.4), 7: (0.5, 0.9), 9: (0.4, 0.9)},  # the only one ahead falls behind later
+        4: {3: (0.5, 0.5), 5: (0.4, 0.9), 7: (0.3, 0.9), 9: (0.2, 0.9)},  # none is ahead
+    }
+    asked = []
 
     def outcomes(net, table, seats, moves, deals):
         asked.append((seats.tolist(), moves.tolist(), deals.tolist()))
-        one = lambda s, a, k: np.nan if a < 0 else worth[s][a] + (scatter[s] * (-1) ** k if a != 3 else 0)
+        one = lambda s, a, k: np.nan if a < 0 else worth[s][a][int(k > 1)]
         return np.array([[[one(s, a, k) for k in deals] for a in row] for s, row in zip(seats, moves)], np.float32)
 
     monkeypatch.setattr(thought, "outcomes", outcomes)
-    chosen = thought.think(None, None, view, live, logits, [(2, 4), (4, 2)])
-    # Better by far; better, but by less than it scatters; a little better every time.
-    assert chosen.tolist() == [7, 3, 5, 3, 3]
-    first, second = asked
-    assert first == ([0, 2, 4], [[3, 5, 7, 9]] * 3, [0, 1])
-    # Then on other deals, for its own move and the best of the rest.
-    assert second == ([0, 2, 4], [[3, -1, 7, -1], [3, 5, -1, -1], [3, 5, -1, -1]], [2, 3, 4, 5])
+    chosen = thought.think(None, None, view, live, logits, [2, 4, 1])
+    none = [-1, -1]
+    first, second, third = asked
+    assert first == ([0, 2, 4], [[3, 5, 7, 9, *none]] * 3, [0, 1])
+    # Then on other deals, for its own move and those ahead of it. Where none is, there is no more to think about.
+    assert second == ([0, 2], [[3, -1, 7, 9, *none], [3, 5, -1, -1, *none]], [2, 3, 4, 5])
+    assert third == ([0], [[3, -1, 7, 9, *none]], [6])
+    # All deals count: 7 leads by 2 x 0.1 + 5 x 0.2, 9 by 2 x 0.2 + 5 x 0.1.
+    assert chosen.tolist() == [7, 3, 3, 3, 3]
 
 
 def test_what_the_policy_would_do_stands_where_nothing_speaks_for_another_move(monkeypatch):
@@ -68,7 +74,7 @@ def test_what_the_policy_would_do_stands_where_nothing_speaks_for_another_move(m
     view = {"global": np.zeros((40, J.GLOBAL), np.float32)}
     view["global"][::2, J.SPARE] = 1
     monkeypatch.setattr(thought, "outcomes", lambda n, t, s, moves, deals: np.where(moves[..., None] < 0, np.nan, np.full((*moves.shape, len(deals)), 0.5)))
-    assert thought.think(None, None, view, np.arange(40), logits, [(2, 4), (2, 2)]).tolist() == logits.argmax(-1).tolist()
+    assert thought.think(None, None, view, np.arange(40), logits, [2, 2]).tolist() == logits.argmax(-1).tolist()
 
 
 def test_moves_the_policy_hardly_likes_are_not_tried(monkeypatch):
@@ -76,8 +82,8 @@ def test_moves_the_policy_hardly_likes_are_not_tried(monkeypatch):
     logits[0, [3, 5, 7]] = torch.tensor([0.6, 0.399, 0.001]).log()
     view, asked = {"global": np.ones((1, J.GLOBAL), np.float32)}, []
     monkeypatch.setattr(thought, "outcomes", lambda n, t, s, moves, deals: asked.append(moves.tolist()) or np.zeros((*moves.shape, len(deals))))
-    assert thought.think(None, None, view, np.arange(1), logits, [(2, 4)]).tolist() == [3]
-    assert asked == [[[3, 5, -1, -1]]]
+    assert thought.think(None, None, view, np.arange(1), logits, [2]).tolist() == [3]
+    assert asked == [[[3, 5, -1, -1, -1, -1]]]
 
 
 @gpu
@@ -119,12 +125,12 @@ def test_an_exam_plays_what_it_thought_of(monkeypatch):
             return self.table.step(actions)
 
     J_Table, exam = J.Table, lambda stages: train.check(net, weights(), 15, torch.device("cuda"), first=9500, think=stages)
-    first, again = exam([(2, 2)]), exam([(2, 2)])
+    first, again = exam([2, 2]), exam([2, 2])
     assert first == again and sum(first["played"]) == 15
     # Whatever comes out of it is what is done: here the last action there is instead of the best.
     monkeypatch.setattr(J, "Table", Table)
     monkeypatch.setattr(thought, "think", lambda net, table, view, live, *_: np.array([np.flatnonzero(view["offered"][i])[-1] for i in live]))
-    told = exam([(2, 2)])
+    told = exam([2, 2])
     plain = J_Table(15, weights(), 9500, train.DECKS, games=15)
     for actions in taken:
         offered = plain.observe()["offered"]
