@@ -1,1 +1,1 @@
-"""JimboMind's own agent: the rounds are played by arithmetic and a small learned estimate, the strategy is learned."""
+"""JimboMind's own agent: one network chooses everything in a run, among the moves an exact engine finds worth a look."""

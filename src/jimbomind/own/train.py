@@ -16,6 +16,7 @@ import queue
 import signal
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -62,7 +63,7 @@ class Plan:
     grad: float = 1.0
     momentum: float = 0.95
     rise: float = 40.0  # the boss of ante k pays k to this power as much as the first one
-    ground: float = 0.0  # games in which it is 1 at first: wins are too rare then to learn from them alone
+    ground: float = 350_000.0  # games in which it is 1 at first: wins are too rare then to learn from them alone
     climb: float = 200_000.0  # games over which it rises after that
     scales: int = 16  # groups of decisions, by what their runs had left to hope for, whose advantages are put on one scale each
     average: float = 0.1  # share of the updates so far that the averaged weights reach back over, 20 updates at least
@@ -317,10 +318,12 @@ def improve(net: Net, opt: Optimizer, d: dict, plan: Plan, entropy: float) -> di
 
 
 @torch.no_grad()
-def check(net: Net, estimate: np.ndarray, games: int, device: torch.device, first: int = CHECK_SEEDS, seats: int = 1500) -> dict:
+def check(
+    net: Net, estimate: np.ndarray, games: int, device: torch.device, first: int = CHECK_SEEDS, seats: int = 1500, deals: int = 0
+) -> dict:
     """Plays fixed games by the best-rated action, as many on every deck: wins and games per deck, the mean of the decks'
-    win rates, and the mean blind reached."""
-    table = J.Table(min(seats, games), estimate, first, DECKS, games=games)
+    win rates, and the mean blind reached. With `deals`, every move of a round is followed up on that many of them."""
+    table = J.Table(min(seats, games), estimate, first, DECKS, games=games, deals=deals)
     wins, played, places = np.zeros(len(DECKS), int), np.zeros(len(DECKS), int), []
     left = games
     while left:
@@ -361,6 +364,8 @@ def main() -> None:
         p.error(f"--extra names no decks: {', '.join(sorted(unknown))}")
     if plan.check_games <= 0 or plan.check_games % len(DECKS):
         p.error(f"--check-games takes a multiple of {len(DECKS)}: as many games on every deck")
+    if plan.passes < 1:
+        p.error("--passes goes from 1: every decision is learned from once")
     args.out.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda")
     torch.manual_seed(plan.seed)
@@ -407,17 +412,18 @@ def main() -> None:
         for q in orders:
             q.put(order)
 
+    early = [deque() for _ in range(plan.players)]
+
     def next_round() -> tuple:
-        """What all players played, in their order."""
-        got = {}
-        while len(got) < plan.players:
+        """What all players played, in their order. One can be a round ahead of another: what it brings early waits."""
+        while not all(early):
             try:
                 which, *round_ = rounds.get(timeout=10)
-                got[which] = round_
+                early[which].append(round_)
             except queue.Empty:
                 if not all(w.is_alive() for w in workers):
                     raise SystemExit("a player's process has stopped")
-        played, kept, begun, seconds = zip(*(got[k] for k in range(plan.players)))
+        played, kept, begun, seconds = zip(*(q.popleft() for q in early))
         return sum(played, []), sum(kept, []), max(begun), max(seconds)
 
     def keep(*names: str) -> None:

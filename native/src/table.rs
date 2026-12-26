@@ -52,6 +52,8 @@ pub struct Table {
 	pause: bool,
 	/// How often what a step brings is dealt again (see [`Run::redeals`]).
 	redeals: usize,
+	/// On how many deals the moves of a round are followed up (see [`Run::deals`]).
+	deals: usize,
 }
 
 impl Table {
@@ -66,6 +68,7 @@ impl Table {
 		run.pause = self.pause;
 		run.redeals = self.redeals;
 		run.close = self.games.is_some();
+		run.deals = self.deals;
 		if idle {
 			run.over = Some(false);
 		} else {
@@ -172,7 +175,7 @@ fn show<'py>(py: Python<'py>, all: &[Option<Sight>], width: usize) -> PyResult<B
 #[pymethods]
 impl Table {
 	#[new]
-	#[pyo3(signature = (seats, weights, first, decks, games=None, dollar=0.004, record=0.0, pause=false, redeals=0))]
+	#[pyo3(signature = (seats, weights, first, decks, games=None, dollar=0.004, record=0.0, pause=false, redeals=0, deals=0))]
 	#[allow(clippy::too_many_arguments)]
 	fn new(
 		py: Python<'_>,
@@ -185,6 +188,7 @@ impl Table {
 		record: f64,
 		pause: bool,
 		redeals: usize,
+		deals: usize,
 	) -> PyResult<Table> {
 		let decks = decks
 			.iter()
@@ -208,6 +212,7 @@ impl Table {
 			record,
 			pause,
 			redeals,
+			deals,
 		};
 		table.seats = py.detach(|| {
 			(0..seats)
@@ -218,7 +223,7 @@ impl Table {
 		Ok(table)
 	}
 
-	/// Changes the in-round player's estimate from the next blind on.
+	/// Changes the in-round player's estimate from the next decision on.
 	fn set_estimate(&mut self, weights: PyReadonlyArray1<'_, f32>) -> PyResult<()> {
 		self.player.estimate = estimate(&weights)?;
 		self.seats.iter_mut().for_each(|s| s.run.forget());

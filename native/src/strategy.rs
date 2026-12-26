@@ -13,7 +13,9 @@ use sim::game::{Blind, BlindSlot, HandLevels, Phase, Round, Scratch, State};
 use sim::rng::{PseudoRandom, splitmix64};
 use sim::{Action, ActionError, CardMask, Game, PlayingCard};
 
-use crate::odds::{Ahead, Choice, InRound, LEVELS, Move, Player, Row, Typical, Work, assumed, undrawn};
+use crate::odds::{
+	Ahead, Choice, InRound, LEVELS, Move, Player, Row, Typical, Work, assumed, copies, lay_out, put_in_order, undrawn,
+};
 
 /// Tokens of one observation at most.
 pub const TOKENS: usize = 48;
@@ -635,21 +637,6 @@ fn turn(c: &Card) -> u8 {
 	}
 }
 
-fn put_in_order(g: &mut Game, order: &[u32]) {
-	for (to, id) in order.iter().enumerate() {
-		let from = g
-			.areas
-			.jokers
-			.iter()
-			.position(|c| c.core.id == *id)
-			.expect("the order names every joker");
-		if from != to {
-			let (from, to) = (from as u8, to as u8);
-			let _ = g.step(Action::MoveJoker { from, to });
-		}
-	}
-}
-
 /// Orders the jokers for score: adders before multipliers, copying jokers where the typical scores are highest.
 fn arrange(g: &mut Game, desk: &mut Desk) {
 	let jokers = &g.areas.jokers;
@@ -674,18 +661,7 @@ fn arrange(g: &mut Game, desk: &mut Desk) {
 		let mut best = value(&order, desk);
 		for (k, id) in copiers.into_iter().enumerate() {
 			let Some(id) = id else { continue };
-			let rest: Vec<u32> = order.iter().copied().filter(|&o| o != id).collect();
-			for at in 0..rest.len() {
-				let mut try_ = rest.clone();
-				if k == 0 {
-					// Blueprint copies its right neighbour.
-					try_.insert(at, id);
-				} else {
-					// Brainstorm copies the leftmost joker.
-					let first = try_.remove(at);
-					try_.insert(0, first);
-					try_.push(id);
-				}
+			for try_ in copies(&order.clone(), id, k == 1) {
 				let v = value(&try_, desk);
 				if v > best + 1e-3 {
 					best = v;
@@ -987,8 +963,8 @@ struct Scene<'a> {
 	luck: &'a PseudoRandom,
 	now: Power,
 	t: Typical,
-	/// The round at play, whose blind counts as it stands.
-	round: Option<&'a InRound>,
+	/// The round at play, whose blind counts as it stands, and the chance to clear it as rated at once.
+	round: Option<(&'a InRound, f32)>,
 	close: bool,
 }
 
@@ -1016,15 +992,17 @@ impl Scene<'_> {
 				arrange(&mut trial, desk);
 			}
 			let (mut then, _) = power(&trial, self.player, desk, self.luck);
-			if let Some(round) = self.round {
-				let now = self.now.ahead[0];
-				then.ahead[0] = if self.close {
-					round.chance(&trial, trial.hands == self.g.hands, self.player, &mut desk.work)
-				} else if now < 1.0 && round.clears(&trial, &mut desk.work) {
-					1.0
-				} else {
-					now
-				};
+			if let Some((round, now)) = self.round {
+				let clears = now < 1.0 && !self.close && round.clears(&trial, &mut desk.work);
+				then.ahead[0] = self.now.ahead[0]
+					+ if clears {
+						1.0 - now
+					} else if self.close || now >= 1.0 {
+						lay_out(&mut trial);
+						round.chance(&trial, self.player, &mut desk.work) - now
+					} else {
+						0.0
+					};
 			}
 			x[1] = 1.0;
 			for k in 0..LEVELS {
@@ -1123,6 +1101,8 @@ pub struct Run {
 	/// Whether to work out what the blind at play comes to after a consumable is used, not only whether that clears it at
 	/// once: it takes as long as a decision, and wins more.
 	pub close: bool,
+	/// On how many deals of what is hidden to follow up every move of a round.
+	pub deals: usize,
 	memo: Memo,
 	/// The round at play.
 	round: Option<InRound>,
@@ -1151,6 +1131,7 @@ impl Run {
 			pause: false,
 			plain: false,
 			close: false,
+			deals: 0,
 			memo: Memo::default(),
 			round: None,
 			fought: false,
@@ -1262,8 +1243,8 @@ impl Run {
 			return;
 		}
 		let cleared = self.over.is_none() && self.game.flow.phase != Phase::GameOver;
-		if let Some(round) = self.round.take().filter(|_| self.record) {
-			self.rounds.push((round.rows, cleared, self.game.round.hands_left as f32));
+		if let Some(rows) = self.round.take().and_then(|round| round.rows) {
+			self.rounds.push((rows, cleared, self.game.round.hands_left as f32));
 		}
 		self.fought = true;
 		if !cleared {
@@ -1320,9 +1301,12 @@ impl Run {
 				Phase::Round if self.round.is_none() => {
 					self.shed(player, desk);
 					arrange(&mut self.game, desk);
-					self.round = Some(InRound::new(self.next_seed()));
+					self.round = Some(InRound::new(self.next_seed(), self.record));
 				}
 				_ => {
+					if self.round.is_some() {
+						lay_out(&mut self.game);
+					}
 					self.look(player, desk);
 					match self.view.acts[..] {
 						[] => self.over = Some(false),
@@ -1345,9 +1329,11 @@ impl Run {
 		}
 		let (mut now, t) = power(g, player, desk, &luck);
 		// Who chooses the moves is shown those worth a look, and knows the blind by where the round stands.
-		let moves = match &mut self.round {
-			Some(round) if g.flow.phase == Phase::Round => round.options(g, player, &mut desk.work, PLAYS, DISCARDS),
-			_ => Vec::new(),
+		let (moves, rated) = match &mut self.round {
+			Some(round) if g.flow.phase == Phase::Round => {
+				round.options(g, player, &mut desk.work, PLAYS, DISCARDS, self.deals)
+			}
+			_ => (Vec::new(), 0.0),
 		};
 		if let Some(best) = moves.first() {
 			now.ahead[0] = best.m.clear;
@@ -1360,7 +1346,7 @@ impl Run {
 			luck: &luck,
 			now,
 			t,
-			round: self.round.as_ref(),
+			round: self.round.as_ref().map(|round| (round, rated)),
 			close: self.close,
 		};
 		let view = &mut self.view;
@@ -1471,7 +1457,7 @@ impl Run {
 			let can_use = matches!(phase, Phase::Shop | Phase::Round) && !takes_cards(c.kind) && legal(use_);
 			let can_sell = phase == Phase::Shop && legal(sell);
 			if can_use {
-				scene.effect(Act::Game(use_), 0.0, is_level(c.kind), desk, &mut x[side(0)]);
+				scene.effect(Act::Game(use_), price(g, c.kind), settled(c.kind), desk, &mut x[side(0)]);
 			}
 			if can_sell {
 				scene.effect(Act::Game(sell), -c.core.sell_cost, false, desk, &mut x[side(1)]);
@@ -1517,8 +1503,8 @@ impl Run {
 					scene.effect(Act::Game(buy), cost, !consumable, desk, &mut x[side(0)]);
 				}
 				if can_use {
-					let level = c.as_card().is_some_and(|c| is_level(c.kind));
-					scene.effect(Act::Game(at_once), cost, level, desk, &mut x[side(1)]);
+					let (price, settled) = c.as_card().map_or((0.0, false), |c| (price(g, c.kind), settled(c.kind)));
+					scene.effect(Act::Game(at_once), cost + price, settled, desk, &mut x[side(1)]);
 				}
 				if let Some(k) = add(view, id, Place::Shop, x) {
 					if can_buy {
@@ -1575,23 +1561,23 @@ impl Run {
 					}
 					continue;
 				}
-				let (id, certain) = match c {
-					AnyCard::Card(card) => (identity(card.kind), is_level(card.kind)),
+				let (id, price, settled) = match c {
+					AnyCard::Card(card) => (identity(card.kind), price(g, card.kind), settled(card.kind)),
 					AnyCard::Playing(card) => {
 						draw_face(card, 1.0, &mut x[PLAIN..PLAIN + FACE]);
-						(PLAYING, true)
+						(PLAYING, 0.0, true)
 					}
 				};
 				let aimed = c.as_card().is_some_and(|c| takes_cards(c.kind));
 				let can = !aimed && legal(pick);
 				if can {
-					scene.effect(Act::Game(pick), 0.0, certain, desk, &mut x[side(0)]);
+					scene.effect(Act::Game(pick), price, settled, desk, &mut x[side(0)]);
 				}
 				// The joker it makes needs room.
 				let swap = weakest.filter(|_| !can && makes_joker(c)).map(|joker| Act::Swap { joker, then: pick });
 				if let Some(Act::Swap { joker, .. }) = swap {
 					let sold = g.areas.jokers[usize::from(joker)].core.sell_cost;
-					scene.effect(Act::Game(pick), -sold, false, desk, &mut x[side(1)]);
+					scene.effect(Act::Game(pick), if price > 0.0 { price } else { -sold }, false, desk, &mut x[side(1)]);
 				}
 				let Some(k) = add(view, id, Place::Pack, x) else {
 					continue;
@@ -1664,9 +1650,21 @@ impl Run {
 	}
 }
 
-/// Whether using a consumable of `kind` only raises hand levels.
-fn is_level(kind: Kind) -> bool {
-	matches!(kind, Kind::Planet(_) | Kind::Spectral(Spectral::BlackHole))
+/// Whether what a consumable of `kind`, used on no cards, does is certain: it raises hand levels, or brings money.
+fn settled(kind: Kind) -> bool {
+	matches!(
+		kind,
+		Kind::Planet(_) | Kind::Spectral(Spectral::BlackHole) | Kind::Tarot(Tarot::Hermit | Tarot::Temperance)
+	)
+}
+
+/// The money that using a consumable of `kind` takes, where the rest of what it does is up to chance.
+fn price(g: &Game, kind: Kind) -> f64 {
+	match kind {
+		Kind::Spectral(Spectral::Wraith) => g.run.dollars,
+		Kind::Spectral(Spectral::Immolate) => -20.0,
+		_ => 0.0,
+	}
 }
 
 /// Offers the target sets of a consumable, a token each.
@@ -1915,6 +1913,7 @@ mod tests {
 		}
 		let mut run = Run::new(game, seed);
 		run.close = seed % 2 == 0;
+		run.deals = if seed % 5 == 0 { 2 } else { 0 };
 		run.advance(&player, &mut desk);
 		while run.over.is_none() {
 			visit(&run, &player, &mut desk);
@@ -1926,7 +1925,7 @@ mod tests {
 	/// The run where `run` is, to be looked at anew.
 	fn twin(run: &Run) -> Run {
 		let mut other = Run::new(run.game.clone(), run.seed);
-		(other.round, other.close) = (run.round.clone(), run.close);
+		(other.round, other.close, other.deals) = (run.round.clone(), run.close, run.deals);
 		other
 	}
 
