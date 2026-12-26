@@ -71,6 +71,18 @@ def test_the_averaged_weights_say_what_states_are_worth(played):
         assert not alike(other.past, v.past)
 
 
+def test_the_averaged_weights_say_what_other_deals_are_worth(played):
+    plan, _, steady, sides, _ = played
+    alike = copy.deepcopy(steady)
+    for p in (alike.passing.weight, alike.trust.weight, alike.follow):
+        torch.nn.init.zeros_(p)
+    torch.nn.init.constant_(alike.passing.bias, 2.0)
+    told = train.collect(sides, 4, alike).dealt["chances"]
+    # Whatever the state, these weights give the same chances. A deal that ends the run leaves none, or all.
+    open_ = ~((told == 0).all(1) | (told == 1).all(1))
+    assert open_.sum() > 100 and torch.allclose(told[open_].float(), torch.tensor(2.0).sigmoid(), atol=1e-3)
+
+
 def test_other_deals_stand_with_the_decision_that_led_to_them(played):
     """They face the blind that the run faces after that very decision, but for a few rounds that luck decides."""
     plan, *_, r = played

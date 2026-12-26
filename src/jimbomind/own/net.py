@@ -1,7 +1,7 @@
 """A small transformer over the things on the table: it scores every offered action and states, blind by blind, the chance to
 get past each one that is left."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import torch
@@ -50,6 +50,10 @@ class Batch:
         return Batch(
             self.world[at], self.items[rows], self.ids[rows], self.areas[rows], n, self.offered[at], self.place[at], self.came[at],
         )
+
+    def table(self) -> "Batch":
+        """All that the chances are told from: what the actions would change is left out."""
+        return replace(self, items=self.items[:, : J.TOLD])
 
     @staticmethod
     def cat(parts: list["Batch"]) -> "Batch":

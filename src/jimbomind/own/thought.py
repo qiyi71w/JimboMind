@@ -18,7 +18,7 @@ ERRORS = 1.0  # by how many of its errors another move has to be better than the
 def stages(told: str) -> list[tuple[int, int]]:
     """From "8:6,24:3": on how many deals to try how many moves, one stage after another."""
     out = [(int(deals), int(moves)) for deals, moves in (part.split(":") for part in told.split(","))]
-    if min(min(s) for s in out) < 1 or sum(deals for deals, _ in out) < 2:
+    if min(min(s) for s in out) < 1 or max(moves for _, moves in out) > J.ACTIONS or sum(deals for deals, _ in out) < 2:
         raise ValueError(told)
     return out
 
@@ -29,7 +29,7 @@ def ask(net: Net, view: dict, rows: np.ndarray) -> tuple[Tensor, Tensor]:
     b = Batch.of(view, next(net.parameters()).device).take(torch.from_numpy(rows))
     with torch.autocast("cuda", torch.bfloat16):
         logits, passing = net(b)
-    return logits.cpu(), value.reach(passing.float().sigmoid(), b.place).cpu()
+    return logits, value.reach(passing.float().sigmoid(), b.place)
 
 
 def play_out(net: Net, table: "J.Table", seats: np.ndarray, actions: np.ndarray, deals: np.ndarray) -> np.ndarray:
@@ -45,9 +45,9 @@ def play_out(net: Net, table: "J.Table", seats: np.ndarray, actions: np.ndarray,
             return worth
         logits, reached = ask(net, ahead.observe(), going)
         fought = ends["fought"][going]
-        worth[going[fought]] = reached[:, -1].numpy()[fought]
+        worth[going[fought]] = reached[:, -1].cpu().numpy()[fought]
         actions = np.zeros(len(seats), np.int64)
-        actions[going] = np.where(fought, 0, logits.argmax(-1).numpy())
+        actions[going] = np.where(fought, 0, logits.argmax(-1).cpu().numpy())
         ends = ahead.step(actions)
 
 
@@ -64,7 +64,10 @@ def think(net: Net, table: "J.Table", view: dict, live: np.ndarray, logits: Tens
     """The actions for the seats `live`, which the policy scores with `logits`: its own choice, but for moves of a round it is
     not sure of. These are tried in `stages`: so many deals for so many moves, first those it likes best, then the best of these
     and its own. Its own is made unless another one is better beyond doubt."""
-    chances, moves = (x.numpy() for x in logits.softmax(-1).topk(stages[0][1]))
+    own = logits.argmax(-1, keepdim=True)
+    # Its own comes first, also where another one is scored alike.
+    likes = logits.scatter(-1, own, torch.inf).topk(stages[0][1])[1]
+    chances, moves = (x.cpu().numpy() for x in (logits.softmax(-1).gather(-1, likes), likes))
     chosen = moves[:, 0].copy()
     unsure = (view["global"][live, J.SPARE] > 0) & (chances[:, 0] < SURE) & (chances[:, 1:] > LEAST).any(1)
     at = np.flatnonzero(unsure)

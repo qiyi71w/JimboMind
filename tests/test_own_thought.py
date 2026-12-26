@@ -25,9 +25,9 @@ def network() -> Net:
     return net
 
 
-@pytest.mark.parametrize("told", ["8", "8:6,3", "0:6,8:3", "1:6", "8:x"])
+@pytest.mark.parametrize("told", ["8", "8:6,3", "0:6,8:3", "1:6", "8:x", f"8:{J.ACTIONS + 1}"])
 def test_stages_say_how_many_deals_and_moves(told):
-    assert thought.stages("8:6,24:3") == [(8, 6), (24, 3)]
+    assert thought.stages("8:6,24:3") == [(8, 6), (24, 3)] and thought.stages(f"2:{J.ACTIONS}")
     with pytest.raises(ValueError):
         thought.stages(told)
 
@@ -59,6 +59,18 @@ def test_another_move_is_made_only_if_it_is_better_beyond_doubt(monkeypatch):
     assert second == ([0, 2, 4], [[3, -1, 7, -1], [3, 5, -1, -1], [3, 5, -1, -1]], [2, 3, 4, 5])
 
 
+def test_what_the_policy_would_do_stands_where_nothing_speaks_for_another_move(monkeypatch):
+    """Also where it scores two actions alike, in a round or outside."""
+    logits = torch.full((40, J.ACTIONS), -torch.inf)
+    rng = np.random.default_rng(0)
+    for row in logits:
+        row[rng.choice(J.ACTIONS, 6, replace=False)] = torch.tensor([1.0, 1.0, 1.0, 0.5, 0.5, 0.0])
+    view = {"global": np.zeros((40, J.GLOBAL), np.float32)}
+    view["global"][::2, J.SPARE] = 1
+    monkeypatch.setattr(thought, "outcomes", lambda n, t, s, moves, deals: np.where(moves[..., None] < 0, np.nan, np.full((*moves.shape, len(deals)), 0.5)))
+    assert thought.think(None, None, view, np.arange(40), logits, [(2, 4), (2, 2)]).tolist() == logits.argmax(-1).tolist()
+
+
 def test_moves_the_policy_hardly_likes_are_not_tried(monkeypatch):
     logits = torch.full((1, J.ACTIONS), -torch.inf)
     logits[0, [3, 5, 7]] = torch.tensor([0.6, 0.399, 0.001]).log()
@@ -73,18 +85,18 @@ def test_a_move_is_worth_what_the_policy_makes_of_it():
     """All copies together come to what each of them comes to alone."""
     net, table = network(), J.Table(24, weights(), 9000, train.DECKS)
     for _ in range(4):
-        table.step(thought.ask(net, table.observe(), np.arange(24))[0].argmax(-1).numpy())
+        table.step(thought.ask(net, table.observe(), np.arange(24))[0].argmax(-1).cpu().numpy())
     view = table.observe()
     seats = np.flatnonzero(view["global"][:, J.SPARE] > 0)
-    moves = thought.ask(net, view, seats)[0].topk(3)[1].numpy()
+    moves = thought.ask(net, view, seats)[0].topk(3)[1].cpu().numpy()
     moves[0, 2] = -1
     told = thought.outcomes(net, table, seats, moves, np.arange(2))
     alone = np.full_like(told, np.nan)
     for i, j, k in zip(*np.nonzero(np.broadcast_to((moves >= 0)[..., None], told.shape))):
         copy, ends = table.branch(seats[i : i + 1], moves[i, j : j + 1], np.array([k]))
         while not (ends["over"][0] or ends["fought"][0]):
-            ends = copy.step(thought.ask(net, copy.observe(), np.arange(1))[0].argmax(-1).numpy())
-        alone[i, j, k] = ends["won"][0] if ends["over"][0] else thought.ask(net, copy.observe(), np.arange(1))[1][0, -1]
+            ends = copy.step(thought.ask(net, copy.observe(), np.arange(1))[0].argmax(-1).cpu().numpy())
+        alone[i, j, k] = ends["won"][0] if ends["over"][0] else thought.ask(net, copy.observe(), np.arange(1))[1][0, -1].item()
     assert len(seats) > 5 and np.isnan(told[0, 2]).all() and np.isfinite(told).sum() == told.size - 2
     # Which of two moves scored alike is the best can hang on what stands beside them.
     assert np.isclose(told, alone, atol=0.02, equal_nan=True).mean() > 0.95
@@ -92,8 +104,30 @@ def test_a_move_is_worth_what_the_policy_makes_of_it():
 
 
 @gpu
-def test_an_exam_can_think(monkeypatch):
-    net, asked, think = network(), [], thought.think
-    monkeypatch.setattr(thought, "think", lambda *a: asked.append(1) or think(*a))
-    plain, first, again = (train.check(net, weights(), 15, torch.device("cuda"), first=9500, think=t) for t in (None, [(2, 2)], [(2, 2)]))
-    assert first == again and sum(first["played"]) == sum(plain["played"]) == 15 and asked
+def test_an_exam_plays_what_it_thought_of(monkeypatch):
+    net, taken = network(), []
+
+    class Table:
+        """Notes what is played."""
+
+        def __init__(self, *a, **k):
+            self.table = J_Table(*a, **k)
+            self.observe, self.branch = self.table.observe, self.table.branch
+
+        def step(self, actions):
+            taken.append(actions.copy())
+            return self.table.step(actions)
+
+    J_Table, exam = J.Table, lambda stages: train.check(net, weights(), 15, torch.device("cuda"), first=9500, think=stages)
+    first, again = exam([(2, 2)]), exam([(2, 2)])
+    assert first == again and sum(first["played"]) == 15
+    # Whatever comes out of it is what is done: here the last action there is instead of the best.
+    monkeypatch.setattr(J, "Table", Table)
+    monkeypatch.setattr(thought, "think", lambda net, table, view, live, *_: np.array([np.flatnonzero(view["offered"][i])[-1] for i in live]))
+    told = exam([(2, 2)])
+    plain = J_Table(15, weights(), 9500, train.DECKS, games=15)
+    for actions in taken:
+        offered = plain.observe()["offered"]
+        assert actions.tolist() == [np.flatnonzero(o)[-1] if o.any() else 0 for o in offered]
+        plain.step(actions)
+    assert sum(told["played"]) == 15 and len(taken) > 10

@@ -69,7 +69,7 @@ class Plan:
     climb: float = 200_000.0  # games over which it rises after that
     scales: int = 16  # groups of decisions, by what their runs had left to hope for, whose advantages are put on one scale each
     skip_from: float = 0.0  # games from which on it learns when to skip a blind; the chances have to know first what comes of it
-    average: float = 0.1  # share of the updates so far that the averaged weights reach back over, 20 updates at least
+    average: float = 0.05  # share of the updates so far that the averaged weights reach back over, 20 updates at least
     updates: int = 1000
     check: int = 500  # updates between measurements
     check_games: int = 1500
@@ -180,12 +180,13 @@ def collect(sides: list[Side], steps: int, steady: Net) -> Rollout:
             if t:
                 came.append(s.catch_up())
             seen.append(s.view)
-            boards.append(s.batch)
+            boards.append(s.batch.table())
             chosen.append(s.play())
     came += [s.catch_up() for s in sides]
     ends, others = zip(*came)
     action, logp, latest = zip(*chosen)
-    net, device, last, other = sides[0].net, sides[0].device, Batch.cat([s.batch for s in sides]), join(others)
+    net, device, other = sides[0].net, sides[0].device, join(others)
+    last = Batch.cat([s.batch.table() for s in sides])
     dealt = {}
     if len(other["seat"]):
         seats = len(sides[0].view["counts"])
@@ -377,7 +378,7 @@ def check(
         live = np.flatnonzero(view["counts"] > 0)
         actions = np.zeros(len(view["counts"]), np.int64)
         logits, _ = thought.ask(net, view, live)
-        actions[live] = thought.think(net, table, view, live, logits, think) if think else logits.argmax(-1)
+        actions[live] = thought.think(net, table, view, live, logits, think) if think else logits.argmax(-1).cpu().numpy()
         r = table.step(actions)
         over = r["over"]
         deck = r["game"][over] % len(DECKS)

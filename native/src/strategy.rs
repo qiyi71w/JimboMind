@@ -1251,6 +1251,7 @@ impl Run {
 	pub fn branch(&self, index: usize, k: u64, player: &Player, desk: &mut Desk) -> Run {
 		let mut run = self.dealt_anew(self.other(k));
 		(run.pause, run.plain, run.once) = (true, false, true);
+		(run.close, run.deals) = (self.close, self.deals);
 		run.memo = self.memo.clone();
 		let (act, came) = self.chosen(index);
 		(run.came, run.fought) = (came, false);
@@ -2154,6 +2155,29 @@ mod tests {
 		assert!(n > 1000 && ended > 50 && ended < n, "{ended} of {n}");
 	}
 
+	/// Whoever plays a copy on is shown what the player of the run itself would be.
+	#[test]
+	fn a_branch_is_looked_at_as_closely_as_its_run() {
+		let (mut n, mut closely) = (0, 0);
+		for (seed, back) in Back::simulated().enumerate() {
+			wander(200 + seed as u64, back, |run, player, desk| {
+				let index = run.view.offered().nth(n % run.view.acts.len()).unwrap();
+				let copy = run.branch(index, 0, player, desk);
+				if copy.over.is_some() || copy.fought {
+					return;
+				}
+				n += 1;
+				closely += usize::from(run.close && run.deals > 0);
+				let mut other = twin(&copy);
+				(other.close, other.deals) = (run.close, run.deals);
+				other.look(player, desk);
+				let tokens = |r: &Run| r.view.tokens.iter().map(|t| (t.id, t.area, t.x)).collect::<Vec<_>>();
+				assert_eq!(tokens(&copy), tokens(&other), "{back:?} decision {n}");
+			});
+		}
+		assert!(n > 1000 && closely > 50, "{closely} of {n}");
+	}
+
 	/// What Vampire on sale would score with stays the same whatever lies under the stones.
 	#[test]
 	fn a_view_ignores_what_lies_under_stones() {
@@ -2191,26 +2215,51 @@ mod tests {
 		}
 	}
 
+	/// A run in its first round, all of its cards stones with others under them for every `k`, that holds a tarot.
+	fn stones(k: usize) -> Run {
+		let mut g = Game::new_run("STONES", Back::Red, Stake::Gold);
+		for (i, c) in g.areas.deck.iter_mut().enumerate() {
+			c.enhancement = Enhancement::Stone;
+			(c.rank, c.suit) = (Rank::ALL[(i + 5 * k) % 13], Suit::ALL[(i + k) % 4]);
+		}
+		g.inject(Inject::Consumable {
+			card: Consumable::Tarot(Tarot::Devil),
+			edition: None,
+		});
+		let mut run = Run::new(g, 1);
+		run.advance(&player(), &mut Desk::default());
+		run
+	}
+
 	/// Nor does what a tarot would make of a stone bare the card under it.
 	#[test]
 	fn a_tarot_on_a_stone_tells_nothing_of_its_card() {
 		let view = |k: usize| {
-			let mut g = Game::new_run("STONES", Back::Red, Stake::Gold);
-			for (i, c) in g.areas.deck.iter_mut().enumerate() {
-				c.enhancement = Enhancement::Stone;
-				(c.rank, c.suit) = (Rank::ALL[(i + 5 * k) % 13], Suit::ALL[(i + k) % 4]);
-			}
-			g.inject(Inject::Consumable {
-				card: Consumable::Tarot(Tarot::Devil),
-				edition: None,
-			});
-			let mut run = Run::new(g, 1);
-			run.advance(&player(), &mut Desk::default());
+			let run = stones(k);
 			assert!(run.view.tokens.iter().any(|t| t.area == Place::Target as u8 && t.x[side(0)][1] == 1.0));
 			(run.view.global, run.view.tokens.iter().map(|t| t.x).collect::<Vec<_>>())
 		};
 		let first = view(0);
 		assert!((1..6).all(|k| view(k) == first));
+	}
+
+	/// Nor do copies in which it was used on one: there any card can lie under it.
+	#[test]
+	fn a_branch_tells_nothing_of_the_card_under_a_stone() {
+		let after = |k: usize, deal: u64| {
+			let run = stones(k);
+			let on_stone = |act: &Act| matches!(act, Act::Game(Action::UseConsumable { .. }));
+			let &(index, _) = run.view.acts.iter().find(|(_, act)| on_stone(act)).expect("the tarot can be used");
+			let copy = run.branch(usize::from(index), deal, &player(), &mut Desk::default());
+			let bare: Vec<_> = copy.game.areas.hand.cards.iter().filter(|c| !c.is_stone()).map(|c| (c.rank, c.suit)).collect();
+			assert_eq!(bare.len(), 1);
+			(bare, copy.view.global, copy.view.tokens.iter().map(|t| t.x).collect::<Vec<_>>())
+		};
+		for deal in 0..3 {
+			let first = after(0, deal);
+			assert!((1..6).all(|k| after(k, deal) == first), "{deal}");
+		}
+		assert!((1..6).any(|deal| after(0, deal).0 != after(0, 0).0));
 	}
 
 	/// While the boss holds on to a card, tarots are offered on that one, whatever it is worth.

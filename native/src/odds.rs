@@ -1212,10 +1212,15 @@ pub fn undrawn(g: &Game) -> impl Iterator<Item = &PlayingCard> {
 
 /// Deals all anew that the player cannot see in `g`.
 pub fn redeal(g: &mut Game, seed: &str) {
+	// What lies under a stone must have no part in where it comes to lie.
+	conceal(g);
 	g.resample_hidden(seed);
 	let mut r = Xorshift::new(seed.bytes().fold(0, |h, b| splitmix64(h ^ u64::from(b))));
 	mark(g, &mut r);
 	retarget(g, &mut r);
+	for c in stones(g) {
+		(c.rank, c.suit) = (Rank::ALL[r.below(Rank::ALL.len())], Suit::ALL[r.below(Suit::ALL.len())]);
+	}
 }
 
 /// What The Mark has lie face down is known to be a face card.
@@ -1284,11 +1289,15 @@ pub fn assumed<'a>(g: &'a Game, copy: &'a mut Option<Game>, seed: &str) -> &'a G
 	copy
 }
 
-/// Puts the same card under every stone: nobody has seen its rank and suit, but some effects bare them.
-pub fn conceal(g: &mut Game) {
+/// The stones among the cards of `g`: nobody has seen their ranks and suits, but some effects bare them.
+fn stones(g: &mut Game) -> impl Iterator<Item = &mut PlayingCard> {
 	let a = &mut g.areas;
-	let cards = a.deck.iter_mut().chain(&mut a.hand.cards).chain(&mut a.discard);
-	for c in cards.filter(|c| c.is_stone()) {
+	a.deck.iter_mut().chain(&mut a.hand.cards).chain(&mut a.discard).filter(|c| c.is_stone())
+}
+
+/// Puts the same card under every stone.
+pub fn conceal(g: &mut Game) {
+	for c in stones(g) {
 		(c.rank, c.suit) = (Rank::Eight, Suit::Spades);
 	}
 }
