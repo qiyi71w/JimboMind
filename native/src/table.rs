@@ -1,6 +1,6 @@
 //! Many runs side by side for a policy network: observations out, actions in. Games are training seeds only.
 
-use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, ToPyArray};
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, ToPyArray};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -12,7 +12,7 @@ use sim::{Game, Stake};
 
 use crate::blinds::estimate;
 use crate::odds::{FEATURES, Player, Row};
-use crate::strategy::{ACTIONS, Desk, GLOBAL, Glimpse, ITEM, PLACES, Run, TOLD, View, place};
+use crate::strategy::{ACTIONS, Again, Desk, GLOBAL, Glimpse, ITEM, PLACES, Run, TOLD, View, place};
 
 /// A finished game.
 #[derive(Clone, Copy, Default)]
@@ -49,8 +49,6 @@ pub struct Table {
 	record: f64,
 	/// Whether games stop after every blind (see [`Run::pause`]).
 	pause: bool,
-	/// How often what a step brings is dealt again (see [`Run::redeals`]).
-	redeals: usize,
 	/// On how many deals the moves of a round are followed up (see [`Run::deals`]).
 	deals: usize,
 }
@@ -65,7 +63,6 @@ impl Table {
 		let mut run = Run::new(game, splitmix64(index ^ 0x6f77_6e61_6765_6e74));
 		run.record = splitmix64(index) as f64 / (u64::MAX as f64) < self.record;
 		run.pause = self.pause;
-		run.redeals = self.redeals;
 		run.close = self.games.is_some();
 		run.deals = self.deals;
 		if idle {
@@ -98,7 +95,7 @@ impl<'a> Sight<'a> {
 
 	/// Nothing where the run is over.
 	fn from(g: &'a Glimpse) -> Option<Sight<'a>> {
-		(!g.over).then_some(Sight {
+		g.over.is_none().then_some(Sight {
 			view: &g.view,
 			place: g.place,
 			came: g.came,
@@ -174,7 +171,7 @@ fn show<'py>(py: Python<'py>, all: &[Option<Sight>], width: usize) -> PyResult<B
 #[pymethods]
 impl Table {
 	#[new]
-	#[pyo3(signature = (seats, weights, first, decks, games=None, dollar=0.004, record=0.0, pause=false, redeals=0, deals=0))]
+	#[pyo3(signature = (seats, weights, first, decks, games=None, dollar=0.004, record=0.0, pause=false, deals=0))]
 	#[allow(clippy::too_many_arguments)]
 	fn new(
 		py: Python<'_>,
@@ -186,7 +183,6 @@ impl Table {
 		dollar: f32,
 		record: f64,
 		pause: bool,
-		redeals: usize,
 		deals: usize,
 	) -> PyResult<Table> {
 		let decks = decks
@@ -210,7 +206,6 @@ impl Table {
 			next: seats as u64,
 			record,
 			pause,
-			redeals,
 			deals,
 		};
 		table.seats = py.detach(|| {
@@ -240,25 +235,36 @@ impl Table {
 		show(py, &all, ITEM)
 	}
 
-	/// The decisions the last step would have led to on other deals of the shop or the pack it brought (see
-	/// [`show`]), told plainly, each with its `seat` and whether the run would be `over`. Seats whose step left nothing to
-	/// chance have none.
+	/// The decisions the last step would have led to where what chance brought was dealt again (see [`show`]), told plainly,
+	/// each with its `seat`, its `share` in the mean of all deals, and whether the run would be `over`, or `won`.
 	fn others<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
 		let others = || self.seats.iter().enumerate().flat_map(|(i, s)| s.run.others.iter().map(move |g| (i as i64, g)));
 		let all: Vec<Option<Sight>> = others().map(|(_, g)| Sight::from(g)).collect();
 		let d = show(py, &all, TOLD)?;
 		d.set_item("seat", others().map(|(i, _)| i).collect::<Vec<_>>().to_pyarray(py))?;
-		d.set_item("over", others().map(|(_, g)| g.over).collect::<Vec<_>>().to_pyarray(py))?;
+		d.set_item("share", others().map(|(_, g)| g.share).collect::<Vec<_>>().to_pyarray(py))?;
+		d.set_item("over", others().map(|(_, g)| g.over.is_some()).collect::<Vec<_>>().to_pyarray(py))?;
+		d.set_item("won", others().map(|(_, g)| g.over == Some(true)).collect::<Vec<_>>().to_pyarray(py))?;
+		// Where a run that is over has got to is told, too.
+		d.set_item("place", others().map(|(_, g)| g.place as i64).collect::<Vec<_>>().to_pyarray(py))?;
 		Ok(d)
 	}
 
 	/// Takes each seat's action and plays on to its next decision. A game that ends is reported and the seat starts
-	/// the next one.
-	fn step<'py>(&mut self, py: Python<'py>, actions: PyReadonlyArray1<'py, i64>) -> PyResult<Bound<'py, PyDict>> {
-		let actions = actions.as_slice()?;
-		if actions.len() != self.seats.len() {
-			return Err(PyValueError::new_err("one action per seat"));
+	/// the next one. What chance brings is dealt `again`, by seat the cards of a round so often and shops and packs so often.
+	#[pyo3(signature = (actions, again=None))]
+	fn step<'py>(
+		&mut self,
+		py: Python<'py>,
+		actions: PyReadonlyArray1<'py, i64>,
+		again: Option<PyReadonlyArray2<'py, i64>>,
+	) -> PyResult<Bound<'py, PyDict>> {
+		let (actions, n) = (actions.as_slice()?, self.seats.len());
+		let again = again.as_ref().map(|a| a.as_slice()).transpose()?;
+		if actions.len() != n || again.is_some_and(|a| a.len() != 2 * n) {
+			return Err(PyValueError::new_err("one action per seat, and two numbers of deals"));
 		}
+		let again = |i: usize| again.map_or_else(Again::default, |a| Again { cards: a[i] as usize, shops: a[n + i] as usize });
 		// A run that ended before its first decision has none to take.
 		let takes = |s: &Seat, a: i64| s.idle || s.run.over.is_some() || s.run.view.offered().any(|i| i as i64 == a);
 		if let Some(i) = (0..actions.len()).find(|&i| !takes(&self.seats[i], actions[i])) {
@@ -270,12 +276,13 @@ impl Table {
 			seats
 				.par_iter_mut()
 				.zip(actions)
-				.map_init(Desk::default, |desk, (seat, &action)| {
+				.enumerate()
+				.map_init(Desk::default, |desk, (i, (seat, &action))| {
 					if seat.idle {
 						return End::default();
 					}
 					let run = &mut seat.run;
-					run.act(action as usize, &table.player, desk);
+					run.act(action as usize, again(i), &table.player, desk);
 					let end = End {
 						fought: run.fought,
 						..End::default()

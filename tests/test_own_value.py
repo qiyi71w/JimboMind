@@ -104,6 +104,10 @@ def test_the_luck_of_a_deal_is_kept_from_the_decision_that_brought_it():
     plain, fair = (value.survival(place, no, no, said, 1.0, x) for x in (None, luck))
     assert torch.allclose(fair[0, 0, 2:], plain[0, 0, 2:] - 0.1) and torch.equal(fair[1], plain[1])
     assert torch.equal(fair[0, 0, :2], plain[0, 0, :2])
+    # Nor is it blamed for the end of a run that such decisions mostly survive.
+    end = torch.tensor([[True]])
+    lost = value.survival(place[:1], end, end, said[:2], 1.0, torch.full((1, 1, BLINDS), -0.75))
+    assert lost[0, 0].tolist() == [1, 1, 0.75, 0.75, 0.75, 0.75]
 
 
 def test_the_loss_draws_the_chances_to_the_share_that_passed():
@@ -125,7 +129,8 @@ def test_advantages_add_up_to_the_prize_and_average_to_nothing(chances):
         best = value.furthest(d["place"], d["over"], last, torch.zeros(20000, dtype=torch.long))
         assert torch.equal(best, places)
         had, v = value.paid(best, prize), value.worth(q[places], places, best, prize)
-        a = value.advantages(d["lost"], d["over"], had[:-1], v[:-1], (had + v)[1:], prize, 1.0)
+        then = torch.where(d["over"], torch.where(d["lost"], had[:-1], prize.sum()), (had + v)[1:])
+        a = value.advantages(d["over"], had[:-1], v[:-1], then, 1.0)
         assert a.mean().abs() < 0.01
         # With a full trace, the first decision's advantage is what its run was paid less what it was worth.
         survived, _, _ = taught(d, last, q[last])

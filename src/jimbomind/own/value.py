@@ -18,16 +18,16 @@ def reach(q: Tensor, place: Tensor) -> Tensor:
 def survival(place: Tensor, lost: Tensor, over: Tensor, said: Tensor, trace: float | Tensor, luck: Tensor | None = None) -> Tensor:
     """For every decision and blind j, whether its run gets past j. `said` are the chances to get past every blind the
     network gave each state and, one row more, the one the rollout stops in. What comes after a state counts by `trace` as it
-    went and else as said of the state. `luck` is how far the chances were better where a decision led than they are there
-    on average; it is left out."""
+    went and else as said of the state. `luck` is how far what a decision led to, the end of the run included, was better
+    than what comes there on average; it is left out."""
     past = said[-1]
     trace = torch.as_tensor(trace, dtype=past.dtype, device=past.device).expand(place.shape)[..., None]
     j, out = torch.arange(past.shape[-1], device=place.device), past.new_empty(*place.shape, past.shape[-1])
     for t in reversed(range(len(place))):
-        if luck is not None:
-            past = past - luck[t]
         # A run that is over here has won, or is lost.
         past = torch.where(over[t][:, None], (~lost[t][:, None]).to(past.dtype), past)
+        if luck is not None:
+            past = past - luck[t]
         out[t] = past = torch.where(j >= place[t][:, None], past, 1.0)
         past = trace[t] * past + (1 - trace[t]) * said[t]
     return out
@@ -64,16 +64,15 @@ def paid(best: Tensor, prize: Tensor) -> Tensor:
     return torch.cat([prize.new_zeros(1), prize.cumsum(0)])[best]
 
 
-def advantages(lost: Tensor, over: Tensor, had: Tensor, v: Tensor, then: Tensor, prize: Tensor, keep: float | Tensor) -> Tensor:
+def advantages(over: Tensor, had: Tensor, v: Tensor, then: Tensor, keep: float | Tensor) -> Tensor:
     """Generalised advantages for the prizes, undiscounted: the decisions before a step see `keep` of what it brings. At
-    every decision a run `had` been paid so much and was worth `v` beyond it; `then` is the sum of both in the state after
-    it, best the mean over all that chance might have brought there: so what it did bring stays out of the advantages."""
+    every decision a run `had` been paid so much and was worth `v` beyond it; `then` is the sum of both after it, or what a run
+    that is over has been paid in all; best the mean over all that chance might have brought there: so what it did bring stays
+    out of the advantages."""
     out, keep = torch.empty_like(v), torch.as_tensor(keep, dtype=v.dtype, device=v.device).expand(v.shape)
     trace = torch.zeros_like(v[0])
     for t in reversed(range(len(v))):
-        # A run that ends otherwise than by losing has won.
-        there = torch.where(over[t], prize.sum(), then[t] + trace) - had[t]
-        out[t] = torch.where(lost[t], 0.0, there) - v[t]
+        out[t] = then[t] - had[t] - v[t] + torch.where(over[t], 0.0, trace)
         trace = keep[t] * out[t]
     return out
 

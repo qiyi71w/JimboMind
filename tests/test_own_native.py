@@ -66,7 +66,8 @@ def test_ranges_of_made_up_builds_share_none_unless_they_meet(weights):
 
 
 def test_other_deals_change_what_chance_brought_and_nothing_else(weights):
-    table, twin = (J.Table(64, weights, 4000, DECKS, pause=True, redeals=r) for r in (3, 0))
+    table, twin = (J.Table(64, weights, 4000, DECKS, pause=True) for _ in range(2))
+    again = np.repeat([[0], [3]], 64, axis=1)
     tokens = lambda v, i: v["ids"][v["counts"][:i].sum() :][: v["counts"][i]].tolist()
     alike, compared = 0, 0
     for _ in range(120):
@@ -74,13 +75,13 @@ def test_other_deals_change_what_chance_brought_and_nothing_else(weights):
         assert same(view, twin.observe())
         # Now and then the first thing on offer, else on to the next blind.
         actions = np.where(view["offered"][:, 1], 1, np.where(np.arange(64) % 3 == 0, view["offered"].argmax(1), J.ACTIONS - 1 - view["offered"][:, ::-1].argmax(1)))
-        ends = table.step(actions)
+        ends = table.step(actions, again)
         twin.step(actions)
         others, after = table.others(), table.observe()
         assert len(twin.others()["seat"]) == 0
         times = np.bincount(others["seat"], minlength=64)
         assert set(times) <= {0, 3}
-        assert (times[(ends["fought"] | (actions == 1)) & ~ends["over"]] == 3).all()
+        assert (times[(ends["fought"] | (actions == 1)) & ~ends["over"]] == 3).all() and (others["share"] == 0.25).all()
         for k, i in enumerate(others["seat"]):
             assert others["place"][k] == after["place"][i] and (others["came"][k] == after["came"][i]).all()
             # Deck, ante, blind and money are what they are. (Shops and packs that leave no choice are passed over.)

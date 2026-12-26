@@ -1141,7 +1141,17 @@ pub struct Glimpse {
 	/// The blind the run faces.
 	pub place: usize,
 	pub came: (usize, u16),
-	pub over: bool,
+	/// Whether the run is over, and won.
+	pub over: Option<bool>,
+	/// Its part in the mean of all that chance might have brought; what is missing to 1 is that of what really came.
+	pub share: f32,
+}
+
+/// How often to deal again what chance brings: the cards a round draws, and shops, packs and bosses.
+#[derive(Clone, Copy, Default)]
+pub struct Again {
+	pub cards: usize,
+	pub shops: usize,
 }
 
 /// One run played to its next decision.
@@ -1175,9 +1185,9 @@ pub struct Run {
 	round: Option<InRound>,
 	/// Whether one has come to its end since the last decision.
 	pub fought: bool,
-	/// How often the shop or the pack that a step brings is dealt again, and the decisions other deals would have led to:
-	/// against them it shows what of the change was luck.
-	pub redeals: usize,
+	/// How often what the step at hand brings is dealt again, and the decisions other deals would have led to: against them it
+	/// shows what of the change was luck.
+	again: Again,
 	pub others: Vec<Glimpse>,
 }
 
@@ -1202,17 +1212,18 @@ impl Run {
 			memo: Memo::default(),
 			round: None,
 			fought: false,
-			redeals: 0,
+			again: Again::default(),
 			others: Vec::new(),
 		}
 	}
 
-	pub fn glimpse(self) -> Glimpse {
+	pub fn glimpse(self, share: f32) -> Glimpse {
 		Glimpse {
-			place: place(&self.game),
+			place: if self.over == Some(true) { PLACES - 1 } else { place(&self.game) },
 			came: self.came,
-			over: self.over.is_some(),
+			over: self.over,
 			view: self.view,
+			share,
 		}
 	}
 
@@ -1229,30 +1240,35 @@ impl Run {
 		run
 	}
 
-	/// Whether chance decides what the decision after the action `index` is about: a new shop, the cards of a pack, a boss.
-	fn reveals(&self, index: usize) -> bool {
-		let act = self.view.acts.iter().find(|&&(i, _)| usize::from(i) == index);
-		match act {
-			Some((_, Act::Game(Action::Reroll | Action::OpenBooster(_) | Action::RerollBoss))) => true,
-			Some((_, Act::Game(Action::SkipBlind))) => {
+	/// How often to deal again what the decision after the action `index` is about, where chance decides that: the cards of a
+	/// round, a new shop, a pack, a boss.
+	fn deals(&self, index: usize) -> usize {
+		match self.chosen(index).0 {
+			Act::Game(Action::Reroll | Action::OpenBooster(_) | Action::RerollBoss) => self.again.shops,
+			Act::Game(Action::SkipBlind) => {
 				let b = &self.game.blind_select;
 				let tag = b.on_deck.and_then(|slot| b.skip_tags.of(slot));
-				matches!(tag, Some(TagKind::Charm | TagKind::Buffoon | TagKind::TopUp))
+				let pack = matches!(tag, Some(TagKind::Charm | TagKind::Buffoon | TagKind::TopUp));
+				if pack { self.again.shops } else { 0 }
 			}
-			_ => false,
+			// Nothing is drawn after a play that clears the blind.
+			Act::Move(m) if m.play && m.clear >= 1.0 => 0,
+			Act::Move(_) | Act::Game(Action::SelectBlind) => self.again.cards,
+			_ => 0,
 		}
 	}
 
-	/// The seeds of this decision's other deals: the run's own choices stay what they are without them.
-	fn other_seeds(&self) -> impl Iterator<Item = u64> + use<> {
+	/// The seeds of `n` other deals of this decision: the run's own choices stay what they are without them.
+	fn other_seeds(&self, n: usize) -> impl Iterator<Item = u64> + use<> {
 		let seed = splitmix64(self.seed ^ splitmix64(!u64::from(self.decisions)));
-		(0..self.redeals as u64).map(move |k| splitmix64(seed ^ splitmix64(k)))
+		(0..n as u64).map(move |k| splitmix64(seed ^ splitmix64(k)))
 	}
 
-	/// The first decision after the blind just cleared, on other deals of the shop.
-	fn other_shops(&mut self, player: &Player, desk: &mut Desk) -> Vec<Glimpse> {
-		let seeds = self.other_seeds();
-		let shop = |seed: u64| {
+	/// The first decision after the blind just cleared, on other deals of the shop. They share the part that is left to what
+	/// really came evenly with it.
+	fn other_shops(&mut self, player: &Player, desk: &mut Desk) {
+		let share = (1.0 - self.others.iter().map(|g| g.share).sum::<f32>()) / (self.again.shops + 1) as f32;
+		for seed in self.other_seeds(self.again.shops) {
 			let mut game = self.game.clone();
 			game.resample_hidden(&format!("shop{seed:x}"));
 			let mut run = Run::new(game, seed);
@@ -1262,9 +1278,8 @@ impl Run {
 			run.memo = std::mem::take(&mut self.memo);
 			run.advance(player, desk);
 			self.memo = std::mem::take(&mut run.memo);
-			run.glimpse()
-		};
-		seeds.map(shop).collect()
+			self.others.push(run.glimpse(share));
+		}
 	}
 
 	fn next_seed(&mut self) -> u64 {
@@ -1272,16 +1287,17 @@ impl Run {
 		splitmix64(self.seed ^ splitmix64(self.turn))
 	}
 
-	/// Takes the action `index`, one the view offers, and goes on to the next decision.
-	pub fn act(&mut self, index: usize, player: &Player, desk: &mut Desk) {
+	/// Takes the action `index`, one the view offers, and goes on to the next decision. What chance brings on the way is dealt
+	/// `again`.
+	pub fn act(&mut self, index: usize, again: Again, player: &Player, desk: &mut Desk) {
 		if self.over.is_some() {
 			// The run ended before its first decision.
 			return;
 		}
-		self.others.clear();
-		if self.redeals > 0 && self.reveals(index) {
-			self.others = self.other_seeds().map(|seed| self.after(index, seed, player, desk).glimpse()).collect();
-		}
+		self.again = again;
+		let n = self.deals(index);
+		let other = |seed| self.after(index, seed, player, desk).glimpse(1.0 / (n + 1) as f32);
+		self.others = self.other_seeds(n).map(other).collect();
 		let (act, came) = self.chosen(index);
 		self.go(act, came, player, desk);
 	}
@@ -1376,9 +1392,7 @@ impl Run {
 			}
 			match self.game.flow.phase {
 				Phase::RoundEval => {
-					if self.redeals > 0 {
-						self.others = self.other_shops(player, desk);
-					}
+					self.other_shops(player, desk);
 					let _ = self.game.step(Action::CashOut);
 				}
 				Phase::Round if self.round.is_none() => {
@@ -2049,7 +2063,7 @@ mod tests {
 		while run.over.is_none() {
 			visit(&run, &player, &mut desk);
 			let offered: Vec<usize> = run.view.offered().collect();
-			run.act(offered[r.below(offered.len())], &player, &mut desk);
+			run.act(offered[r.below(offered.len())], Again::default(), &player, &mut desk);
 		}
 	}
 
@@ -2108,7 +2122,7 @@ mod tests {
 		run.advance(&player, &mut desk);
 		while run.game.flow.phase != Phase::Shop {
 			let first = run.view.offered().next().unwrap();
-			run.act(first, &player, &mut desk);
+			run.act(first, Again::default(), &player, &mut desk);
 		}
 		run.game.inject(Inject::joker(Joker::Vampire));
 		let mut vampire = run.game.areas.jokers.pop().unwrap();
@@ -2289,7 +2303,7 @@ mod tests {
 		run.advance(&player, &mut desk);
 		assert!(run.round.is_some());
 		let act = run.view.acts.iter().find(|(_, a)| matches!(a, Act::Game(Action::SellJoker(0))));
-		run.act(usize::from(act.expect("offered").0), &player, &mut desk);
+		run.act(usize::from(act.expect("offered").0), Again::default(), &player, &mut desk);
 		assert_eq!((run.game.flow.phase, run.over), (Phase::Shop, None));
 		assert!(run.round.is_none() && run.fought);
 		assert!(matches!(run.rounds[..], [(_, true, _)]));
@@ -2307,7 +2321,7 @@ mod tests {
 		run.advance(&player, &mut desk);
 		while run.game.flow.phase != Phase::Shop {
 			let first = run.view.offered().next().unwrap();
-			run.act(first, &player, &mut desk);
+			run.act(first, Again::default(), &player, &mut desk);
 		}
 		run
 	}
@@ -2330,7 +2344,7 @@ mod tests {
 		let index = usize::from(act.expect("offered").0);
 		let k = index - VERBS;
 		assert_eq!(run.view.tokens[k / 2].x[side(k % 2)][2 + LEVELS + AHEAD + 1], -1.0);
-		run.act(index, &player, &mut desk);
+		run.act(index, Again::default(), &player, &mut desk);
 		assert_eq!(run.game.run.dollars, 0.0);
 	}
 
@@ -2352,29 +2366,42 @@ mod tests {
 			|a| matches!(a, Action::UseConsumable { index: 0, targets } if targets.len() == 0),
 		] {
 			let act = run.view.acts.iter().find(|(_, a)| matches!(a, Act::Game(a) if which(a)));
-			run.act(usize::from(act.expect("offered").0), &player, &mut desk);
+			run.act(usize::from(act.expect("offered").0), Again::default(), &player, &mut desk);
 		}
 		assert_eq!((run.game.flow.phase, cards(&run.game)), (Phase::Pack, before - 5));
 	}
 
-	/// Other deals show what a step brought by luck: the shop after a blind, a new one, the cards of a pack.
+	/// Other deals show what a step brought by luck: the cards of a round, the shop after it, a new one, the cards of a pack.
 	#[test]
 	fn whatever_chance_brings_is_dealt_again() {
 		let (player, mut desk) = (player(), Desk::default());
 		let mut g = Game::new_run("AGAIN", Back::Red, Stake::Gold);
-		for hand in HandType::ALL {
-			g.hands.level_up(hand, 30.0);
-		}
 		g.run.dollars = 50.0;
 		let mut run = Run::new(g, 1);
-		(run.pause, run.redeals) = (true, 3);
+		run.pause = true;
 		run.advance(&player, &mut desk);
+		let again = Again { cards: 2, shops: 3 };
+		let mut begun = false;
 		while run.game.flow.phase != Phase::Shop {
-			assert!(run.others.is_empty());
 			let first = run.view.offered().next().unwrap();
-			run.act(first, &player, &mut desk);
+			let (act, _) = run.chosen(first);
+			run.act(first, again, &player, &mut desk);
+			let open = run.others.iter().filter(|g| g.over.is_none()).count();
+			let shares: f32 = run.others.iter().map(|g| g.share).sum();
+			if matches!(act, Act::Move(m) if m.play && m.clear >= 1.0) {
+				// The shop shares the whole with its other deals.
+				assert_eq!((open, shares), (3, 0.75));
+				continue;
+			}
+			// Other cards make other moves worth a look, as they are drawn from the same deck.
+			assert_eq!(run.others.len(), if run.game.flow.phase == Phase::Shop { 5 } else { 2 }, "{act:?}");
+			assert!((shares - if run.others.len() == 5 { 11.0 / 12.0 } else { 2.0 / 3.0 }).abs() < 1e-6);
+			let moves = |v: &View| v.tokens.iter().filter(|t| usize::from(t.area) >= MOVE).map(|t| t.x).collect::<Vec<_>>();
+			begun |= run.others.iter().all(|g| moves(&g.view) != moves(&run.view));
+			// A blind too large for the build would end this too soon.
+			run.game.blind.chips = run.game.blind.chips.min(run.game.round.chips + 40.0);
 		}
-		assert_eq!(run.others.len(), 3);
+		assert!(begun);
 		for (which, n) in [
 			((|a| matches!(a, Action::Reroll)) as fn(&Action) -> bool, 3),
 			(|a| matches!(a, Action::OpenBooster(_)), 3),
@@ -2382,8 +2409,8 @@ mod tests {
 		] {
 			let act = run.view.acts.iter().find(|(_, a)| matches!(a, Act::Game(a) if which(a)));
 			let index = usize::from(act.expect("a shop with packs, and one opened").0);
-			run.act(index, &player, &mut desk);
-			assert_eq!(run.others.iter().filter(|g| !g.over).count(), n);
+			run.act(index, again, &player, &mut desk);
+			assert_eq!(run.others.iter().filter(|g| g.over.is_none()).count(), n);
 		}
 	}
 
@@ -2477,10 +2504,10 @@ mod tests {
 		let mut run = first([TagKind::Investment, TagKind::Skip], 1);
 		assert_eq!(run.view.acts.len(), 2);
 		let index = skip(&run).expect("the small blind can be skipped");
-		run.act(index, &player(), &mut Desk::default());
+		run.act(index, Again::default(), &player(), &mut Desk::default());
 		assert_eq!((place(&run.game), run.game.tags.held.len()), (1, 1));
 		let (money, index) = (run.game.run.dollars, skip(&run).expect("so can the big one"));
-		run.act(index, &player(), &mut Desk::default());
+		run.act(index, Again::default(), &player(), &mut Desk::default());
 		assert_eq!((place(&run.game), run.game.run.dollars - money), (2, 10.0));
 		assert_eq!(run.game.flow.phase, Phase::Round);
 		for run in [first([TagKind::Voucher, TagKind::Investment], 1), first([TagKind::Investment; 2], 3)] {
@@ -2521,7 +2548,7 @@ mod tests {
 		let mut run = Run::new(g, 1);
 		run.advance(&player(), &mut Desk::default());
 		if run.game.flow.phase == Phase::BlindSelect {
-			run.act(0, &player(), &mut Desk::default());
+			run.act(0, Again::default(), &player(), &mut Desk::default());
 		}
 		let targets: Vec<usize> = (0..run.view.tokens.len()).filter(|&k| run.view.tokens[k].area == Place::Target as u8).collect();
 		assert_eq!(targets.len(), 4);

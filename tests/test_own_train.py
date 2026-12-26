@@ -24,12 +24,13 @@ def played():
     torch.manual_seed(0)
     layers = [J.FEATURES, *J.HIDDEN, 2]
     weights = np.random.default_rng(0).normal(0, 0.03, sum((a + 1) * b for a, b in zip(layers, layers[1:]))).astype(np.float32)
-    plan = train.Plan(seats=64, players=1, sides=2, steps=24)
+    # Such a network takes every run for lost: only a large number deals its steps again.
+    plan = train.Plan(seats=64, players=1, sides=2, steps=24, again=1e4)
     net = Net(Shape(width=32, layers=1, heads=2)).to(GPU).requires_grad_(False)
     # Some weights are nothing at first, and would hide what comes before them.
     for p in (net.passing.weight, net.blocks[0].out.weight, net.blocks[0].down.weight):
         torch.nn.init.normal_(p, std=0.3)
-    sides = [train.Side(t, net) for t in train.tables(plan, weights, 1000, 0.0)]
+    sides = [train.Side(t, net, plan.again) for t in train.tables(plan, weights, 1000, 0.0)]
     train.collect(sides, 3)
     return plan, net, sides, train.collect(sides, plan.steps)
 
@@ -55,14 +56,19 @@ def test_the_learner_works_with_the_policy_that_played(played):
 
 
 def test_other_deals_stand_with_the_decision_that_led_to_them(played):
-    """They face the blind that the run faces after that very decision, which others do not."""
+    """They face the blind that the run faces after that very decision, but for a few rounds that luck decides."""
     plan, _, _, r = played
     after = torch.cat([r.seen.place, r.last]).view(plan.steps + 1, -1)[1:].flatten()
-    at, there = r.dealt["at"], r.dealt["place"]
-    assert len(at) > 50 and torch.equal(after[at], there)
-    # Taken for those of the next seat, the other side or the next step, they do not.
-    for off in (1, plan.seats // plan.sides, plan.seats):
-        assert not torch.equal(after[(at + off) % len(after)], there)
+    # Where a run is over, its seat has begun the next one.
+    on = ~r.ends["over"].flatten()[r.dealt["at"]]
+    at, there = r.dealt["at"][on], r.dealt["place"][on]
+    alike = lambda off: (after[(at + off) % len(after)] == there).float().mean().item()
+    assert len(at) > 1000 and alike(0) > 0.98
+    # Those of the next seat, the other side or the next step do not.
+    assert max(alike(off) for off in (1, plan.seats // plan.sides, plan.seats)) < 0.95
+    # What really came has a part in every mean, too.
+    parts = torch.zeros(len(after)).index_add(0, r.dealt["at"], r.dealt["share"])
+    assert (parts < 1).all() and parts.max() > 0.5
 
 
 def test_an_update_is_one_step_however_it_is_cut_up(played):

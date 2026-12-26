@@ -57,7 +57,7 @@ class Plan:
     trace: float = 0.95  # the same for the chances; the rest is what the network says of the next state, every step
     cut: float = 0.5  # the share of how a round went that the decisions before it see; the rest is the word of the network
     fate: float = 0.5  # weight of learning the chances
-    redeals: int = 2  # how often what a step brings is dealt again: the mean worth of these deals leaves out its luck
+    again: float = 16.0  # how often what chance brings is dealt again (see `redeals`): the mean of all deals leaves out its luck
     entropy: float = 0.01
     entropy_end: float = 0.004
     grad: float = 1.0
@@ -94,7 +94,7 @@ class Rollout:
     another, what it chose, the log-probability the policy gave that, what came of it by [step, seat], and the blinds the
     seats faced when they stopped. `chances` are the chances to pass every blind the network gave all of that,
     [step, seat, blind] and one row more. `dealt` tells where other deals would have led some decisions, those `at`
-    step * seats + seat: the `place` and the `chances` there."""
+    step * seats + seat: the `place` and the `chances` there, and the `share` of each in the mean of all deals."""
 
     seen: Batch
     action: Tensor
@@ -110,11 +110,24 @@ class Rollout:
         return replace(self, seen=self.seen.to(device), dealt={k: send(v, device) for k, v in self.dealt.items()}, **rest)
 
 
+MOST = 7  # other deals of one step
+
+
+def redeals(passing: Tensor, place: Tensor, again: float) -> Tensor:
+    """How often to deal again what chance brings after decisions with these chances `passing` the blinds, as logits: of the
+    cards of a round, and of shops and packs, a row each. The more a run can still win or lose by them the more often, which is
+    next to nothing in most rounds, and wherever a run is all but won or lost."""
+    reached = value.reach(passing.float().sigmoid(), place)
+    here, win = reached.gather(1, place[:, None])[:, 0].clamp_min(1e-6), reached[:, -1]
+    hangs = torch.stack([win / here * (here * (1 - here)).sqrt(), (win * (1 - win)).sqrt()])
+    return (again * hangs - 1 + torch.rand_like(hangs)).floor().clamp(0, MOST).long()
+
+
 class Side:
     """A group of a player's seats: while its games play on, the network looks at the next one."""
 
-    def __init__(self, table: "J.Table", net: Net) -> None:
-        self.table, self.net, self.pool = table, net, ThreadPoolExecutor(1)
+    def __init__(self, table: "J.Table", net: Net, again: float) -> None:
+        self.table, self.net, self.again, self.pool = table, net, again, ThreadPoolExecutor(1)
         self.device = next(net.parameters()).device
         self.view = table.observe()
         self.batch = Batch.of(self.view, self.device)
@@ -126,12 +139,13 @@ class Side:
             logits, passing = self.net(self.batch)
         a = (logits - torch.empty_like(logits).exponential_().log()).argmax(-1)
         # It is the games that wait for the actions: meanwhile the next side can have its turn.
-        actions, drawn = a.to("cpu", non_blocking=True), torch.cuda.Event(blocking=True)
+        orders = torch.cat([a[None], redeals(passing, self.batch.place, self.again)])
+        orders, drawn = orders.to("cpu", non_blocking=True), torch.cuda.Event(blocking=True)
         drawn.record()
 
         def games() -> tuple[dict, dict, dict, Batch]:
             drawn.synchronize()
-            ends, view = self.table.step(actions.numpy()), self.table.observe()
+            ends, view = self.table.step(orders[0].numpy(), orders[1:].numpy()), self.table.observe()
             return ends, self.table.others(), view, Batch.of(view, self.device)
 
         self.coming = self.pool.submit(games)
@@ -171,9 +185,10 @@ def collect(sides: list[Side], steps: int) -> Rollout:
     if len(other["seat"]):
         seats = len(sides[0].view["counts"])
         at = np.concatenate([k * seats + o["seat"] for k, o in enumerate(others)])
-        # A run that is over gets past nothing more.
-        hopes = judge(net, Batch.of(other, device)).half().masked_fill(send(other["over"], device)[:, None], 0.0)
-        dealt = {"at": torch.from_numpy(at), "place": other["place"], "chances": hopes.cpu()}
+        # A run that is over has got past everything, or gets past nothing more.
+        over, won = (send(other[k], device)[:, None] for k in ("over", "won"))
+        hopes = judge(net, Batch.of(other, device)).masked_fill(over, 0.0).masked_fill(won, 1.0).half()
+        dealt = {"at": torch.from_numpy(at), "place": other["place"], "share": other["share"], "chances": hopes.cpu()}
     return Rollout(
         Batch.of(join(seen)), torch.cat(action).cpu(), torch.cat(logp).cpu(), {k: v.view(steps, -1) for k, v in join(ends).items()},
         last.place.cpu(), torch.cat([*chances, judge(net, last).half()]).view(steps + 1, -1, J.PLACES).cpu(), dealt,
@@ -183,7 +198,7 @@ def collect(sides: list[Side], steps: int) -> Rollout:
 def tables(plan: Plan, estimate: np.ndarray, first: int, record: float) -> list["J.Table"]:
     """The seats of one player, as many on each side."""
     seats, apart = plan.seats // plan.players // plan.sides, SEED_SPAN // plan.players // plan.sides
-    deal = lambda k: J.Table(seats, estimate, first + k * apart, plan.decks(), record=record, pause=True, redeals=plan.redeals)
+    deal = lambda k: J.Table(seats, estimate, first + k * apart, plan.decks(), record=record, pause=True)
     return [deal(k) for k in range(plan.sides)]
 
 
@@ -200,7 +215,7 @@ def player(which: int, orders, rounds, plan: Plan, shape: Shape, estimate: np.nd
     torch.backends.cuda.matmul.allow_tf32 = True
     net = Net(shape).to(device).requires_grad_(False)
     quicken(net)
-    sides = [Side(t, net) for t in tables(plan, estimate, first, record)]
+    sides = [Side(t, net, plan.again) for t in tables(plan, estimate, first, record)]
     while (order := orders.get()) is not None:
         t = time.time()
         net.load_state_dict(order["net"])
@@ -258,20 +273,21 @@ class Lesson:
         faced = value.furthest(place, over, places[-1], best)
         self.best = faced[-1]
         had, v = value.paid(faced, prizes), value.worth(chances, places, faced, prizes)
-        then, deals = (had + v)[1:].flatten(), torch.ones(t * n, device=device)
-        said = value.reach(chances, places)
-        luck = torch.zeros_like(said[1:])
+        said, luck = value.reach(chances, places), None
+        # What came of every step: a run that is over has been paid all there is, or no more than it had.
+        then = torch.where(over, torch.where(won, prizes.sum(), had[:-1]), (had + v)[1:])
         if r.dealt:
-            # What a step brought, beyond the mean of all it might have brought, was luck.
-            at, there, hopes = (r.dealt[k] for k in ("at", "place", "chances"))
+            # Beyond the mean of all it might have brought, what a step brought was luck.
+            at, there, share, hopes = (r.dealt[k] for k in ("at", "place", "share", "chances"))
             hopes, reached = hopes.float(), torch.maximum(faced[:-1].flatten()[at], there)
+            real = torch.ones(t * n, device=device).index_add(0, at, -share)
             others = value.paid(reached, prizes) + value.worth(hopes, there, reached, prizes)
-            deals = deals.index_add(0, at, torch.ones_like(others))
-            then = then.index_add(0, at, others) / deals
-            mean = said[1:].flatten(0, 1).index_add(0, at, value.reach(hopes, there)) / deals[:, None]
-            luck = said[1:] - mean.view_as(luck)
+            then = (then.flatten() * real).index_add(0, at, others * share).view(t, n)
+            past = torch.where(over[..., None], won[..., None].to(said.dtype), said[1:])
+            mean = (past.flatten(0, 1) * real[:, None]).index_add(0, at, value.reach(hopes, there) * share[:, None])
+            luck = past - mean.view_as(past)
         self.forecast, self.hope = said[:-1, :, -1].mean(), v[:-1].flatten()
-        self.advantage = value.advantages(lost, over, had[:-1], v[:-1], then.view(t, n), prizes, keep).flatten()
+        self.advantage = value.advantages(over, had[:-1], v[:-1], then, keep).flatten()
         # What the decisions teach about the chances to pass, as far as the runs have gone by now.
         self.got, self.past = (x.flatten(0, 1) for x in value.labels(value.survival(place, lost, over, said, trace, luck), place))
         self.action, self.logp = r.action, r.logp
