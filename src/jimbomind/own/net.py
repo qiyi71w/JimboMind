@@ -159,7 +159,9 @@ class Net(nn.Module):
     def _in_parts(self, b: Batch, run) -> tuple[Tensor, ...]:
         if len(b) <= MOST:
             return run(b)
-        return tuple(torch.cat(x) for x in zip(*(run(b.take(i)) for i in torch.arange(len(b)).split(MOST))))
+        # Even parts: for a handful of decisions left over the blocks would have to be compiled once more.
+        parts = torch.arange(len(b)).tensor_split(-(-len(b) // MOST))
+        return tuple(torch.cat(x) for x in zip(*(run(b.take(i)) for i in parts)))
 
     def _read(self, b: Batch) -> tuple[Tensor, Tensor, Tensor]:
         """What the layers make of everything: first the one, then the other token of the state of all decisions, then what is on

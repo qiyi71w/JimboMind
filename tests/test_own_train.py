@@ -1,6 +1,7 @@
 """The way from the games to what the policy learns from them."""
 
 import copy
+import queue
 from dataclasses import replace
 
 import numpy as np
@@ -18,11 +19,24 @@ from jimbomind.own.net import Batch, Net, Shape  # noqa: E402
 GPU = torch.device("cuda")
 
 
+def weights():
+    """An in-round estimate that knows nothing."""
+    layers = [J.FEATURES, *J.HIDDEN, 2]
+    return np.random.default_rng(0).normal(0, 0.03, sum((a + 1) * b for a, b in zip(layers, layers[1:]))).astype(np.float32)
+
+
+def networks(n):
+    """Small ones, all with other weights."""
+    nets = [Net(Shape(width=32, layers=1, heads=2)).to(GPU).requires_grad_(False) for _ in range(n)]
+    # Some weights are nothing at first, and would hide what comes before them.
+    for p in (w for n in nets for w in (n.passing.weight, n.blocks[0].out.weight, n.blocks[0].down.weight)):
+        torch.nn.init.normal_(p, std=0.3)
+    return nets
+
+
 def begin(plan, net):
     """Two sides that play by `net`, at the first decisions of their games."""
-    layers = [J.FEATURES, *J.HIDDEN, 2]
-    weights = np.random.default_rng(0).normal(0, 0.03, sum((a + 1) * b for a, b in zip(layers, layers[1:]))).astype(np.float32)
-    return [train.Side(t, net, plan.again) for t in train.tables(plan, weights, 1000, 0.0)]
+    return [train.Side(t, net, plan.again) for t in train.tables(plan, weights(), 1000, 0.0)]
 
 
 @pytest.fixture(scope="module")
@@ -31,13 +45,10 @@ def played():
     torch.manual_seed(0)
     # Such a network takes every run for lost: only a large number deals its steps again.
     plan = train.Plan(seats=64, players=1, sides=2, steps=24, again=1e4)
-    net, steady = (Net(Shape(width=32, layers=1, heads=2)).to(GPU).requires_grad_(False) for _ in range(2))
-    # Some weights are nothing at first, and would hide what comes before them.
-    for p in (w for n in (net, steady) for w in (n.passing.weight, n.blocks[0].out.weight, n.blocks[0].down.weight)):
-        torch.nn.init.normal_(p, std=0.3)
+    net, steady = networks(2)
     sides = begin(plan, net)
-    train.collect(sides, 3, steady)
-    return plan, net, steady, sides, train.collect(sides, plan.steps, steady)
+    train.collect(sides, 3)
+    return plan, net, steady, sides, train.collect(sides, plan.steps)(steady)
 
 
 def lesson(plan, r):
@@ -82,10 +93,64 @@ def test_the_averaged_weights_say_what_other_deals_are_worth(played):
     for p in (alike.passing.weight, alike.trust.weight, alike.follow):
         torch.nn.init.zeros_(p)
     torch.nn.init.constant_(alike.passing.bias, 2.0)
-    told = train.collect(begin(plan, net), 4, alike).dealt["chances"]
+    told = train.collect(begin(plan, net), 4)(alike).dealt["chances"]
     # Whatever the state, these weights give the same chances. A deal that ends the run leaves none, or all.
     open_ = ~((told == 0).all(1) | (told == 1).all(1))
     assert open_.sum() > 100 and torch.allclose(told[open_].float(), torch.tensor(2.0).sigmoid(), atol=1e-3)
+
+
+@pytest.fixture
+def playing(monkeypatch):
+    """Runs a player to the end of its orders, a round for every pair of networks: those that play and those that tell."""
+    monkeypatch.setattr(train.os, "nice", lambda _: None)
+    monkeypatch.setattr(train.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(train, "quicken", lambda *_: None)
+    plan = train.Plan(seats=64, players=1, sides=2, steps=6, again=1e4)
+    torch.manual_seed(1)
+    nets = networks(10)
+
+    def run():
+        orders, rounds = queue.Queue(), queue.Queue()
+        for pair in zip(nets[::2], nets[1::2]):
+            loads = ({name: v.cpu() for name, v in n.state_dict().items()} for n in pair)
+            orders.put(dict(zip(("net", "steady"), loads), estimate=None))
+        orders.put(None)
+        train.player(0, orders, rounds, plan, nets[0].shape, weights(), 1000, 0.0)
+        return [rounds.get() for _ in range(rounds.qsize())]
+
+    return plan, nets, run
+
+
+def test_a_player_tells_every_round_by_the_weights_that_came_with_it(playing):
+    """Though it does so while the next one is at play."""
+    plan, nets, run = playing
+    rounds = run()
+    assert len(rounds) == 5
+    net = networks(1)[0]
+    torch.manual_seed(plan.seed + 1000 + 1000 % 997)
+    sides = begin(plan, net)
+    for now, steady, (which, told, kept, *_) in zip(nets[::2], nets[1::2], rounds):
+        net.load_state_dict(now.state_dict())
+        r = train.collect(sides, plan.steps)(steady)
+        assert which == 0 and not kept and all(torch.equal(getattr(told, k), getattr(r, k)) for k in ("action", "last"))
+        assert torch.equal(told.dealt["at"], r.dealt["at"])
+        for a, b in ((told.chances, r.chances), (told.latest, r.latest), (told.dealt["chances"], r.dealt["chances"])):
+            assert torch.allclose(a.float(), b.float(), atol=2e-3)
+
+
+def test_a_player_stops_when_a_round_cannot_be_told(playing, monkeypatch):
+    *_, run = playing
+    whole, calls = train.Rollout, []
+
+    def rollout(*a):
+        calls.append(a)
+        if len(calls) == 4:
+            raise MemoryError("no room")
+        return whole(*a)
+
+    monkeypatch.setattr(train, "Rollout", rollout)
+    with pytest.raises(MemoryError):
+        run()
 
 
 def test_other_deals_stand_with_the_decision_that_led_to_them(played):

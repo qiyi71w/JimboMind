@@ -18,6 +18,7 @@ import queue
 import signal
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
@@ -172,8 +173,9 @@ def join(views: list[dict]) -> dict[str, Tensor]:
 
 
 @torch.no_grad()
-def collect(sides: list[Side], steps: int, steady: Net) -> Rollout:
-    """Plays `steps` decisions in every seat of all sides, which have as many each. `steady` has the averaged weights."""
+def collect(sides: list[Side], steps: int) -> Callable[[Net], Rollout]:
+    """Plays `steps` decisions in every seat of all sides, which have as many each. What it returns tells of them once it gets a
+    network with the averaged weights, to say what the states are worth. The sides may well play on by then."""
     seen, boards, chosen, came = [], [], [], []
     for t in range(steps):
         for s in sides:
@@ -183,23 +185,28 @@ def collect(sides: list[Side], steps: int, steady: Net) -> Rollout:
             boards.append(s.batch.table())
             chosen.append(s.play())
     came += [s.catch_up() for s in sides]
-    ends, others = zip(*came)
-    action, logp, latest = zip(*chosen)
-    net, device, other = sides[0].net, sides[0].device, join(others)
+    device, seats = sides[0].device, len(sides[0].view["counts"])
     last = Batch.cat([s.batch.table() for s in sides])
-    dealt = {}
-    if len(other["seat"]):
-        seats = len(sides[0].view["counts"])
-        at = np.concatenate([k * seats + o["seat"] for k, o in enumerate(others)])
-        # A run that is over has got past everything, or gets past nothing more.
-        over, won = (send(other[k], device)[:, None] for k in ("over", "won"))
-        hopes = judge(steady, Batch.of(other, device)).masked_fill(over, 0.0).masked_fill(won, 1.0).half()
-        dealt = {"at": torch.from_numpy(at), "place": other["place"], "share": other["share"], "chances": hopes.cpu()}
-    chances, latest = judge(steady, Batch.cat([*boards, last])).half(), torch.cat([*latest, judge(net, last).half()])
-    return Rollout(
-        Batch.of(join(seen)), torch.cat(action).cpu(), torch.cat(logp).cpu(), {k: v.view(steps, -1) for k, v in join(ends).items()},
-        last.place.cpu(), *(x.view(steps + 1, -1, J.PLACES).cpu() for x in (chances, latest)), dealt,
-    )
+    action, logp, latest = (torch.cat(x) for x in zip(*chosen))
+    latest = torch.cat([latest, judge(sides[0].net, last).half()])
+
+    @torch.no_grad()
+    def told(steady: Net) -> Rollout:
+        ends, others = zip(*came)
+        other, dealt = join(others), {}
+        if len(other["seat"]):
+            at = np.concatenate([k * seats + o["seat"] for k, o in enumerate(others)])
+            # A run that is over has got past everything, or gets past nothing more.
+            over, won = (send(other[k], device)[:, None] for k in ("over", "won"))
+            hopes = judge(steady, Batch.of(other, device)).masked_fill(over, 0.0).masked_fill(won, 1.0).half()
+            dealt = {"at": torch.from_numpy(at), "place": other["place"], "share": other["share"], "chances": hopes.cpu()}
+        chances = judge(steady, Batch.cat([*boards, last])).half()
+        return Rollout(
+            Batch.of(join(seen)), action.cpu(), logp.cpu(), {k: v.view(steps, -1) for k, v in join(ends).items()},
+            last.place.cpu(), *(x.view(steps + 1, -1, J.PLACES).cpu() for x in (chances, latest)), dealt,
+        )
+
+    return told
 
 
 def tables(plan: Plan, estimate: np.ndarray, first: int, record: float) -> list["J.Table"]:
@@ -211,7 +218,8 @@ def tables(plan: Plan, estimate: np.ndarray, first: int, record: float) -> list[
 
 def player(which: int, orders, rounds, plan: Plan, shape: Shape, estimate: np.ndarray, first: int, record: float) -> None:
     """The process of a player: plays a round with every order it gets, which holds the weights to play with, and hands it over
-    with the in-round estimates it kept and the number of games begun on any side."""
+    with the in-round estimates it kept and the number of games begun on any side. What the round's states are worth is worked
+    out while the next one is at play."""
     first += which * (SEED_SPAN // plan.players)
     os.nice(10)  # its threads take every core; the learner's single one should not have to queue
     signal.signal(signal.SIGTERM, signal.SIG_IGN)  # the learner is asked to stop, and still needs the round at hand
@@ -223,16 +231,31 @@ def player(which: int, orders, rounds, plan: Plan, shape: Shape, estimate: np.nd
     net, steady = (Net(shape).to(device).requires_grad_(False) for _ in range(2))
     quicken(net, steady)
     sides = [Side(t, net, plan.again) for t in tables(plan, estimate, first, record)]
-    while (order := orders.get()) is not None:
+    teller, stream = ThreadPoolExecutor(1), torch.cuda.Stream()
+
+    def hand_over(told: Callable[[Net], Rollout], weights: dict, *rest) -> None:
+        # On a stream of its own, or the moves of the next round would wait for all of it.
+        with torch.cuda.stream(stream):
+            stream.wait_stream(torch.cuda.default_stream())
+            steady.load_state_dict(weights)
+            rounds.put((which, told(steady), *rest))
+
+    late = None
+    for turn, order in enumerate(iter(orders.get, None)):
         t = time.time()
         net.load_state_dict(order["net"])
-        steady.load_state_dict(order["steady"])
         for s in sides:
             if order["estimate"] is not None:
                 s.table.set_estimate(order["estimate"].numpy())
-        played = collect(sides, plan.steps, steady)
+        told = collect(sides, plan.steps)
         kept = [{k: torch.from_numpy(v) for k, v in s.table.rounds().items()} for s in sides] if record else []
-        rounds.put((which, played, kept, max(s.table.dealt() for s in sides), time.time() - t))
+        if late:
+            late.result()
+        late = teller.submit(hand_over, told, order["steady"], kept, max(s.table.dealt() for s in sides), time.time() - t)
+        if turn < 2:
+            late.result()  # the networks are compiled as they first run: one after the other
+    if late:
+        late.result()
 
 
 def fetch(rounds, early: list[queue.Queue], device: torch.device) -> None:
