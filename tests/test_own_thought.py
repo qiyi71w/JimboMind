@@ -148,7 +148,8 @@ def test_an_exam_plays_what_it_thought_of(monkeypatch):
     first, other = exam([2, 2]), np.zeros(2, int)
     for view, live, actions in played():
         np.add.at(other, (view["global"][live, J.SPARE] > 0).astype(int), actions != best(view, live))
-    assert (other > 0).all() and exam([2, 2]) == first
+    done = [actions.tolist() for actions in taken]
+    assert (other > 0).all() and exam([2, 2]) == first and [actions.tolist() for actions in taken] == done
     # Whatever comes out of it is what is done: here the last action there is.
     last = lambda view, live: np.array([np.flatnonzero(view["offered"][i])[-1] for i in live])
     monkeypatch.setattr(thought, "think", lambda net, table, live, *_: last(table.observe(), live))
