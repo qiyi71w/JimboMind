@@ -20,19 +20,19 @@ GPU = torch.device("cuda")
 
 @pytest.fixture(scope="module")
 def played():
-    """A small network, two sides that play by it, and what they have played."""
+    """A small network, another one with the averaged weights, two sides that play by the first, and what they have played."""
     torch.manual_seed(0)
     layers = [J.FEATURES, *J.HIDDEN, 2]
     weights = np.random.default_rng(0).normal(0, 0.03, sum((a + 1) * b for a, b in zip(layers, layers[1:]))).astype(np.float32)
     # Such a network takes every run for lost: only a large number deals its steps again.
     plan = train.Plan(seats=64, players=1, sides=2, steps=24, again=1e4)
-    net = Net(Shape(width=32, layers=1, heads=2)).to(GPU).requires_grad_(False)
+    net, steady = (Net(Shape(width=32, layers=1, heads=2)).to(GPU).requires_grad_(False) for _ in range(2))
     # Some weights are nothing at first, and would hide what comes before them.
-    for p in (net.passing.weight, net.blocks[0].out.weight, net.blocks[0].down.weight):
+    for p in (w for n in (net, steady) for w in (n.passing.weight, n.blocks[0].out.weight, n.blocks[0].down.weight)):
         torch.nn.init.normal_(p, std=0.3)
     sides = [train.Side(t, net, plan.again) for t in train.tables(plan, weights, 1000, 0.0)]
-    train.collect(sides, 3)
-    return plan, net, sides, train.collect(sides, plan.steps)
+    train.collect(sides, 3, steady)
+    return plan, net, steady, sides, train.collect(sides, plan.steps, steady)
 
 
 def lesson(plan, r):
@@ -41,7 +41,7 @@ def lesson(plan, r):
 
 def test_the_learner_works_with_the_policy_that_played(played):
     """Before anything is learned, what was done is as likely to the learner as it was to the player."""
-    plan, net, sides, r = played
+    plan, net, _, sides, r = played
 
     def likely(b: Batch, action: torch.Tensor) -> torch.Tensor:
         with torch.autocast("cuda", torch.bfloat16):
@@ -55,9 +55,25 @@ def test_the_learner_works_with_the_policy_that_played(played):
     assert playing.any() and not playing.all()
 
 
+def test_the_averaged_weights_say_what_states_are_worth(played):
+    """The latest ones say how the chances go on that they learn from, and nothing else."""
+    plan, net, steady, sides, r = played
+    last = Batch.cat([s.batch for s in sides])
+    for told, by in ((r.chances, steady), (r.latest, net)):
+        said = torch.cat([train.judge(by, r.seen.to(GPU)), train.judge(by, last)])
+        assert torch.allclose(told.flatten(0, 1).float(), said.cpu(), atol=0.01)
+    assert (r.chances - r.latest).abs().max() > 0.1
+    # Sums on the GPU are only alike up to rounding.
+    v, alike = lesson(plan, r), lambda a, b: torch.allclose(a, b, atol=1e-5)
+    for k, same in (("latest", True), ("chances", False)):
+        other = lesson(plan, replace(r, **{k: getattr(r, k).flip(1)}))
+        assert alike(other.advantage, v.advantage) == alike(other.hope, v.hope) == same
+        assert not alike(other.past, v.past)
+
+
 def test_other_deals_stand_with_the_decision_that_led_to_them(played):
     """They face the blind that the run faces after that very decision, but for a few rounds that luck decides."""
-    plan, _, _, r = played
+    plan, *_, r = played
     after = torch.cat([r.seen.place, r.last]).view(plan.steps + 1, -1)[1:].flatten()
     # Where a run is over, its seat has begun the next one.
     on = ~r.ends["over"].flatten()[r.dealt["at"]]
@@ -87,7 +103,7 @@ def test_a_decision_brings_the_mean_of_all_its_deals():
     # One run is lost, one goes on, one is won.
     ends = {"over": torch.tensor([[True, False, True]]), "won": torch.tensor([[False, False, True]])}
     chances = torch.tensor([[hope(0.5)] * 3, [hope(0.9), hope(0.4), hope(0.9)]])
-    r = train.Rollout(seen, nowhere, torch.zeros(3), ends, nowhere, chances, dealt)
+    r = train.Rollout(seen, nowhere, torch.zeros(3), ends, nowhere, chances, chances, dealt)
     v = lesson(train.Plan(seats=3, keep=0.0), r)
     brought = [1 / 3, 0.4 / 4 + 0.6 / 2 + 0.2 / 4, 1 / 2]
     assert (v.advantage + 0.5).tolist() == pytest.approx(brought, abs=1e-5)
@@ -107,7 +123,7 @@ def test_what_hangs_on_a_step_says_how_often_it_is_dealt_again():
 
 def test_an_update_is_one_step_however_it_is_cut_up(played):
     """That the decisions are learned from a few at a time only takes less memory: the step is that of all of them."""
-    plan, net, _, r = played
+    plan, net, *_, r = played
     taught, d = [], train.cat([lesson(plan, r)])
     for chunk in (plan.chunk, 100):
         torch.manual_seed(1)
@@ -121,7 +137,7 @@ def test_an_update_is_one_step_however_it_is_cut_up(played):
 
 def test_decisions_teach_together_what_each_one_does_alone(played):
     """They stand in rows as long as the longest of their group, of which nothing may show."""
-    _, net, _, r = played
+    _, net, *_, r = played
     b = r.seen.to(GPU).take(r.seen.counts.argsort()[torch.linspace(0, len(r.seen) - 1, 90).long()])
     assert len(b.counts.unique()) > 15
     learner = copy.deepcopy(net).requires_grad_(True)
@@ -148,7 +164,7 @@ def test_a_few_of_the_sure_decisions_stand_for_all_of_them():
 
 def test_what_is_learned_from_a_few_is_on_average_what_all_would_teach(played, monkeypatch):
     """Of two decisions, one is learned from only every eighth time, but then for eight."""
-    plan, net, _, r = played
+    plan, net, *_, r = played
     d = train.cat([lesson(plan, r)])
     with torch.no_grad():
         logp = net(d["batch"])[0].log_softmax(-1)
