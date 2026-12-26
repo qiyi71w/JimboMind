@@ -7,7 +7,7 @@ use sim::game::Phase;
 use sim::{Action, CardMask, Game};
 
 use crate::odds::{
-	Luck, Move, Player, Typical, Work, assumed, conceal, copying, lay_out, line_up, put_cards_in_order, put_in_order,
+	Luck, Move, Player, Typical, Work, assumed, conceal, copying, lay_out, line_up, put_cards_in_order, put_in_order, standing,
 };
 use crate::spoils::Spoils;
 
@@ -165,8 +165,9 @@ impl Player {
 		// [`crate::odds::InRound::make`]).
 		let mut open: Vec<Open<'_>> = Vec::with_capacity(moves.len());
 		for m in moves.iter_mut().filter(|m| m.clear < 1.0) {
-			let jokers = usize::from(m.order).checked_sub(1).map_or(&[][..], |k| &orders[k]);
-			let cards = if m.play { line_up(view, m.mask, jokers, luck, &mut w.scratch) } else { None };
+			let jokers = standing(&orders, m.order);
+			let best = if m.play { line_up(view, m.mask, jokers, luck, &mut w.scratch) } else { None };
+			let cards = best.map(|best| best.1);
 			let sum = (1.0, m.clear, m.worth);
 			open.push(Open { m, jokers, cards, typical: None, sum });
 		}

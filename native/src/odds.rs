@@ -1413,7 +1413,7 @@ impl Player {
 		};
 		// Which card is best played first is only plain without Hanging Chad (see [`lay_out`]).
 		let chad = any(Joker::HangingChad);
-		let stand = |order: u8| usize::from(order).checked_sub(1).map_or(&[][..], |k| &orders[k]);
+		let stand = |order: u8| standing(orders, order);
 		// What a play scores when every chance effect fails, and the money it makes then.
 		let sure = |scratch: &mut Scratch, mask: u32, cards: &[u32], order: u8| -> (f32, f32) {
 			let streams = if unsure { 2 } else { 1 };
@@ -1655,7 +1655,7 @@ impl Player {
 				// Cards thrown along do not score: the order of those that do is the same with and without them.
 				let of = (if five { v.mask } else { v.core }, v.order);
 				let k = lined.iter().position(|l| l.0 == of).unwrap_or_else(|| {
-					lined.push((of, line_up(g, of.0, stand(of.1), luck, scratch)));
+					lined.push((of, line_up(g, of.0, stand(of.1), luck, scratch).map(|best| best.1)));
 					lined.len() - 1
 				});
 				if let Some(order) = &lined[k].1 {
@@ -1665,11 +1665,16 @@ impl Player {
 					cards.extend(hand.filter(|(i, _)| *i < POSITIONS && along >> i & 1 == 1).map(|(_, c)| c.core.id));
 				}
 			}
-			let (score, money) = if hidden {
+			let (mut score, mut money) = if hidden {
 				(v.score, v.paid)
 			} else {
 				sure(scratch, v.mask, &cards, v.order)
 			};
+			if chad && weighs && !hidden && score < p.need && 2.0 * score >= p.need {
+				// What is left in hand can make another order the better one: that is looked into where it may be enough.
+				cards = line_up(g, v.mask, stand(v.order), luck, scratch).map_or_else(Vec::new, |best| best.1);
+				(score, money) = sure(scratch, v.mask, &cards, v.order);
+			}
 			let paid = if hidden { money } else { money + spoils.play(v.core) };
 			let cleared = won + dollar * (paid + spoils.held(v.mask));
 			if score >= p.need && !unsure {
@@ -1901,6 +1906,11 @@ pub(crate) fn copying(g: &Game) -> Vec<Vec<u32>> {
 	all.filter(|order| *order != now).collect()
 }
 
+/// The one of the `orders` of [`copying`] that a move's number `order` stands for, empty where the jokers stay as they are.
+pub(crate) fn standing(orders: &[Vec<u32>], order: u8) -> &[u32] {
+	usize::from(order).checked_sub(1).map_or(&[][..], |k| &orders[k])
+}
+
 /// Puts the jokers of `g` in the `order` of their ids, passing over those that are gone.
 pub(crate) fn put_in_order(g: &mut Game, order: &[u32]) {
 	let mut to = 0;
@@ -1915,8 +1925,9 @@ pub(crate) fn put_in_order(g: &mut Game, order: &[u32]) {
 }
 
 /// The cards of the play `mask`, by their ids, in the order that scores most with the jokers in the order `jokers` (as they
-/// stand if it is empty), if it is not the one they are in (see [`lay_out`]): some jokers look at the first.
-pub(crate) fn line_up(view: &Game, mask: u32, jokers: &[u32], luck: &Luck, scratch: &mut Scratch) -> Option<Vec<u32>> {
+/// stand if it is empty), if it is not the one they are in (see [`lay_out`]): some jokers look at the first. With what it
+/// scores then without luck.
+pub(crate) fn line_up(view: &Game, mask: u32, jokers: &[u32], luck: &Luck, scratch: &mut Scratch) -> Option<(f64, Vec<u32>)> {
 	let hand = &view.areas.hand.cards;
 	let at: Vec<usize> = (0..hand.len().min(POSITIONS)).filter(|i| mask >> i & 1 == 1).collect();
 	let times = |i: usize| multiplies(view, &hand[i]);
@@ -1954,13 +1965,14 @@ pub(crate) fn line_up(view: &Game, mask: u32, jokers: &[u32], luck: &Luck, scrat
 		consider(end);
 	}
 	consider(later);
-	best.1.map(|order| order.into_iter().map(|i| hand[i].core.id).collect())
+	let (most, order) = best;
+	order.map(|order| (most, order.into_iter().map(|i| hand[i].core.id).collect()))
 }
 
-/// The action of the move `m` in `g`, with the cards of a play laid in the `order` that scores most (see [`line_up`]), if they
-/// are in another one.
-fn laid(g: &mut Game, m: &Move, order: Option<Vec<u32>>) -> Action {
-	let Some(order) = order else { return m.action() };
+/// The action of the move `m` in `g`, with the cards of a play laid in the order that scores most, if [`line_up`] has found
+/// another one than they are in.
+fn laid(g: &mut Game, m: &Move, best: Option<(f64, Vec<u32>)>) -> Action {
+	let Some((_, order)) = best else { return m.action() };
 	put_cards_in_order(g, &order);
 	Action::Play(CardMask::first(order.len()))
 }
@@ -2058,14 +2070,12 @@ impl InRound {
 		}
 		let need = view.blind.chips - view.round.chips;
 		let mut enough = |mask: u32| {
-			let order = if chad { line_up(view, mask, &[], &luck, scratch) } else { None };
+			if chad && let Some((most, _)) = line_up(view, mask, &[], &luck, scratch) {
+				return most >= need;
+			}
 			let copy = scratch.copy(view, luck.first());
 			copy.run.probabilities = 0.0;
-			let play = order.map_or(CardMask::from_bits(mask), |order| {
-				put_first(&mut copy.areas.hand.cards, order.iter().copied());
-				CardMask::first(order.len())
-			});
-			copy.preview_hand(play).is_ok_and(|score| score as f64 >= need)
+			copy.preview_hand(CardMask::from_bits(mask)).is_ok_and(|score| score as f64 >= need)
 		};
 		// If any play does, one of these: the best of every poker hand, and the strongest of the others.
 		let mut seen = [false; KINDS];
@@ -2147,6 +2157,15 @@ impl InRound {
 			}
 			if p + d == 0 {
 				break;
+			}
+		}
+		if view.areas.jokers.iter().any(|c| c.is_active_joker(Joker::HangingChad)) {
+			// What clears the blind for certain as it lies is played in the order that scores most all the same.
+			let orders = copying(view);
+			for m in out.iter_mut().filter(|m| m.play && m.clear >= 1.0) {
+				if let Some((most, _)) = line_up(view, m.mask, standing(&orders, m.order), &luck, &mut w.scratch) {
+					m.score = most as f32;
+				}
 			}
 		}
 		let rated = out.first().map_or(0.0, |m| m.clear);
@@ -2560,7 +2579,7 @@ mod tests {
 	/// On the last hand a play is found that clears the blind only with some idle cards thrown along.
 	#[test]
 	fn the_last_hand_counts_with_what_goes_along() {
-		use Rank::{Eight, Five, King, Six, Ten, Three, Two};
+		use Rank::{Eight, Five, Jack, King, Seven, Six, Ten, Three, Two};
 		let (player, mut w) = (player(), Work::default());
 		let mut g = against(BlindKind::Wall, &[Joker::Blackboard]);
 		hold(&mut g, [King, King, Two, Three, Five, Six, Eight, Ten], &[2, 5]);
@@ -2586,6 +2605,20 @@ mod tests {
 			g.blind.chips = need;
 			assert_eq!((round.clears(&g, None, &mut w), player.decide(&g, 3, 0, &mut w).clear == 1.0), (enough, enough));
 		}
+
+		// Hanging Chad has the first king score three times. While the two is held that had better be the one with more mult; with
+		// the eight the lowest card held, the one with more chips: (10 + 3 x 40 + 10) x (2 + 4 + 16).
+		let mut g = against(BlindKind::Wall, &[Joker::HangingChad, Joker::RaisedFist]);
+		hold(&mut g, [King, King, Two, Five, Seven, Eight, Ten, Jack], &[]);
+		g.areas.hand.cards[0].enhancement = Enhancement::Mult;
+		g.areas.hand.cards[1].enhancement = Enhancement::Bonus;
+		(g.round.hands_left, g.round.discards_left) = (1.0, 0.0);
+		for (need, enough) in [(3080.0, true), (3081.0, false)] {
+			g.blind.chips = need;
+			let m = player.decide(&g, 3, 0, &mut w);
+			assert_eq!((round.clears(&g, None, &mut w), m.clear == 1.0), (enough, enough), "{m:?}");
+			assert!(!enough || m.score == 3080.0, "{m:?}");
+		}
 	}
 
 	/// Cards that multiply go behind those that add, unless Hanging Chad has the first one score again. Plays are rated in the
@@ -2600,15 +2633,20 @@ mod tests {
 			hold(&mut g, [King, King, Two, Three, Five, Six, Eight, Ten], &[]);
 			g.areas.hand.cards[0].enhancement = Enhancement::Glass;
 			g.areas.hand.cards[1].enhancement = Enhancement::Mult;
-			g.blind.chips = 1e9;
 			lay_out(&mut g);
 			let mut round = InRound::new(1, false);
-			let (offered, _) = round.options(&g, &player, &mut w, 24, 16, 0);
-			let m = offered.iter().map(|c| c.m).find(|m| m.play && m.hand == H::Pair.index()).expect("the pair is offered");
-			assert_eq!(m.score, score);
-			let mut after = g.clone();
-			assert!(round.make(&mut after, &m, &mut w));
-			assert_eq!(after.round.chips, f64::from(score));
+			// It is all the same whether it clears the blind, or would as the cards lie.
+			let mut offer = |need: f64| {
+				g.blind.chips = need;
+				let (offered, _) = round.options(&g, &player, &mut w, 24, 16, 0);
+				let m = offered.iter().map(|c| c.m).find(|m| m.play && m.hand == H::Pair.index()).expect("the pair is offered");
+				let mut after = g.clone();
+				assert!(round.clone().make(&mut after, &m, &mut w));
+				assert_eq!((m.score, after.round.chips), (score, f64::from(score)), "{need} needed");
+				m
+			};
+			assert_eq!(offer(0.6 * f64::from(score)).clear, 1.0);
+			let m = offer(1e9);
 
 			// It clears the blind on each of three deals; that it is as likely as not counts as a fourth.
 			(g.round.hands_left, g.round.discards_left, g.blind.chips) = (1.0, 0.0, f64::from(score) - 1.0);
