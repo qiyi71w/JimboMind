@@ -8,7 +8,7 @@ use std::sync::Arc;
 use sim::actions::forced_mask;
 use sim::card::{AnyCard, Card, CardLike, Forced, Kind, Sticker, SuitTest};
 use sim::data::{
-	BlindKind, Booster, Edition, Enhancement, HandType, Joker, PackKind, Rank, Spectral, Suit, Tarot, Voucher,
+	BlindKind, Booster, Edition, Enhancement, HandType, Joker, PackKind, Rank, Spectral, Suit, TagKind, Tarot, Voucher,
 };
 use sim::game::{Blind, BlindSlot, HandLevels, Phase, Round, Scratch, State};
 use sim::rng::{PseudoRandom, splitmix64};
@@ -48,6 +48,31 @@ pub const SPARE: usize = 235;
 /// Plays and discards shown at each decision of a round at most.
 const PLAYS: usize = 8;
 const DISCARDS: usize = 16;
+/// The tags for which skipping a blind is offered, up to the ante `LURED`. For any other, or later on, the money, the shop
+/// and the cards that go with a blind win more games.
+const LURES: [TagKind; 10] = [
+	TagKind::Investment,
+	TagKind::Holo,
+	TagKind::Coupon,
+	TagKind::Charm,
+	TagKind::Buffoon,
+	TagKind::Foil,
+	TagKind::Polychrome,
+	TagKind::Skip,
+	TagKind::Economy,
+	TagKind::TopUp,
+];
+const LURED: i32 = 2;
+
+/// The money the `tag` of a skipped blind pays at once.
+fn pays(g: &Game, tag: TagKind) -> f64 {
+	match tag {
+		TagKind::Skip => 5.0 * (g.run.skips + 1.0),
+		TagKind::Economy => g.run.dollars.clamp(0.0, 40.0),
+		_ => 0.0,
+	}
+}
+
 /// Ways a decision was come to: by nothing before it, by a verb in one of four phases, by either action on a token.
 pub const WAYS: usize = 1 + 4 * VERBS + 2 * AREAS;
 
@@ -81,6 +106,8 @@ enum Place {
 	Discard,
 }
 pub const AREAS: usize = 11;
+/// The area of the tags, whose one action is to skip the blind that pays them.
+pub const TAG: usize = Place::Tag as usize;
 /// The first of the areas whose tokens are moves of a round.
 pub const MOVE: usize = Place::Play as usize;
 
@@ -108,7 +135,8 @@ impl Act {
 		match self {
 			Act::Game(a) => g.step(a),
 			Act::Copy { pack, index, from, to } => {
-				let last = (g.areas.hand.cards.len() - 1) as u8;
+				// A selection has no place for cards past its last one, however large the hand is.
+				let last = (g.areas.hand.cards.len().min(CardMask::CAPACITY) - 1) as u8;
 				if to != last {
 					g.step(Action::MoveHand { from: to, to: last })?;
 				}
@@ -1172,7 +1200,15 @@ impl Run {
 	/// Whether chance decides what the decision after the action `index` is about: a new shop, the cards of a pack, a boss.
 	fn reveals(&self, index: usize) -> bool {
 		let act = self.view.acts.iter().find(|&&(i, _)| usize::from(i) == index);
-		matches!(act, Some((_, Act::Game(Action::Reroll | Action::OpenBooster(_) | Action::RerollBoss))))
+		match act {
+			Some((_, Act::Game(Action::Reroll | Action::OpenBooster(_) | Action::RerollBoss))) => true,
+			Some((_, Act::Game(Action::SkipBlind))) => {
+				let b = &self.game.blind_select;
+				let tag = b.on_deck.and_then(|slot| b.skip_tags.of(slot));
+				matches!(tag, Some(TagKind::Charm | TagKind::Buffoon | TagKind::TopUp))
+			}
+			_ => false,
+		}
 	}
 
 	/// The seeds of this decision's other deals: the run's own choices stay what they are without them.
@@ -1622,7 +1658,7 @@ impl Run {
 			}
 		}
 
-		// The boss to come, and the tags of the blinds before it. Skipping those is not offered: it loses more than any tag brings.
+		// The boss to come, and the tags of the blinds before it, some of which can be worth the blind.
 		let boss = g.blind_select.boss;
 		let mut x = [0.0; ITEM];
 		x[13] = (boss.def().mult / 4.0) as f32;
@@ -1645,7 +1681,19 @@ impl Run {
 			}
 			let mut x = [0.0; ITEM];
 			x[21] = slot.index() as f32;
-			let _ = add(view, TAGS + tag.index() as u16, Place::Tag, x);
+			let can = phase == Phase::BlindSelect
+				&& g.blind_select.on_deck == Some(slot)
+				&& g.run.ante <= LURED
+				&& LURES.contains(&tag)
+				&& legal(Action::SkipBlind);
+			if can {
+				scene.effect(Act::Game(Action::SkipBlind), -pays(g, tag), false, desk, &mut x[side(0)]);
+			}
+			if let Some(k) = add(view, TAGS + tag.index() as u16, Place::Tag, x)
+				&& can
+			{
+				offer(view, k, 0, Act::Game(Action::SkipBlind));
+			}
 		}
 		survey(&scene, &mut view.global);
 		if let Some(round) = self.round.as_ref().filter(|_| phase == Phase::Round) {
@@ -2109,6 +2157,36 @@ mod tests {
 		assert!([1, 2].iter().all(|n| sets.iter().any(|s| s.count_ones() == *n)) && copies > 1, "{sets:?} {copies}");
 	}
 
+	/// A card can be turned into another in a hand of more cards than a selection has places for.
+	#[test]
+	fn a_card_can_be_copied_in_a_huge_hand() {
+		let mut g = Game::new_run("HUGE", Back::Red, Stake::Gold);
+		g.inject(Inject::Consumable {
+			card: Consumable::Tarot(Tarot::Death),
+			edition: None,
+		});
+		g.step(Action::SelectBlind).unwrap();
+		while g.areas.hand.cards.len() < CardMask::CAPACITY + 8 {
+			let card = g.areas.deck.pop().unwrap();
+			g.areas.hand.cards.push(card);
+		}
+		let mut run = Run::new(g, 1);
+		run.advance(&player(), &mut Desk::default());
+		let face = |c: &PlayingCard| (c.rank, c.suit);
+		let mut copies = 0;
+		for &(_, act) in &run.view.acts {
+			if let Act::Copy { to, .. } = act {
+				let wanted = face(&run.game.areas.hand.cards[usize::from(to)]);
+				let count = |g: &Game| g.areas.hand.cards.iter().filter(|c| face(c) == wanted).count();
+				let mut after = run.game.clone();
+				act.take(&mut after).unwrap();
+				assert_eq!(count(&after), count(&run.game) + 1);
+				copies += 1;
+			}
+		}
+		assert!(copies > 1, "{copies}");
+	}
+
 	/// A tarot that has a play clear the blind is said to, with the cards in the order they will be laid out in.
 	#[test]
 	fn a_tarot_that_clears_the_blind_is_said_to() {
@@ -2265,6 +2343,32 @@ mod tests {
 		assert!(n > 400, "{n}");
 	}
 
+	/// A blind may be skipped for a few tags in the first two antes, and only while it is up.
+	#[test]
+	fn some_tags_are_worth_a_blind_early_on() {
+		let first = |tags: [TagKind; 2], ante: i32| {
+			let mut g = Game::new_run("LURES", Back::Red, Stake::Gold);
+			g.run.ante = ante;
+			(g.blind_select.skip_tags.small, g.blind_select.skip_tags.big) = (Some(tags[0]), Some(tags[1]));
+			let mut run = Run::new(g, 1);
+			run.advance(&player(), &mut Desk::default());
+			run
+		};
+		let skip = |run: &Run| run.view.acts.iter().find(|(_, a)| matches!(a, Act::Game(Action::SkipBlind))).map(|a| usize::from(a.0));
+		let mut run = first([TagKind::Investment, TagKind::Skip], 1);
+		assert_eq!(run.view.acts.len(), 2);
+		let index = skip(&run).expect("the small blind can be skipped");
+		run.act(index, &player(), &mut Desk::default());
+		assert_eq!((place(&run.game), run.game.tags.held.len()), (1, 1));
+		let (money, index) = (run.game.run.dollars, skip(&run).expect("so can the big one"));
+		run.act(index, &player(), &mut Desk::default());
+		assert_eq!((place(&run.game), run.game.run.dollars - money), (2, 10.0));
+		assert_eq!(run.game.flow.phase, Phase::Round);
+		for run in [first([TagKind::Voucher, TagKind::Investment], 1), first([TagKind::Investment; 2], 3)] {
+			assert_eq!((run.game.flow.phase, skip(&run)), (Phase::Round, None));
+		}
+	}
+
 	/// A hand whose cards all have an enhancement can still be given another one, and what that brings is stated.
 	#[test]
 	fn a_card_that_has_everything_can_still_be_changed() {
@@ -2278,6 +2382,9 @@ mod tests {
 		});
 		let mut run = Run::new(g, 1);
 		run.advance(&player(), &mut Desk::default());
+		if run.game.flow.phase == Phase::BlindSelect {
+			run.act(0, &player(), &mut Desk::default());
+		}
 		let targets: Vec<usize> = (0..run.view.tokens.len()).filter(|&k| run.view.tokens[k].area == Place::Target as u8).collect();
 		assert_eq!(targets.len(), 4);
 		for k in targets {

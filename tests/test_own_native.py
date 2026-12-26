@@ -128,6 +128,33 @@ def test_chances_are_told_from_the_table_alone(weights):
         assert torch.allclose(net.foretell(batch), chances, atol=1e-4)
 
 
+def test_a_blind_is_skipped_as_often_as_the_gate_says_and_the_rest_is_shared_as_before(weights):
+    torch = pytest.importorskip("torch")
+    from jimbomind.own.net import Batch, Net, Shape
+
+    torch.manual_seed(0)
+    if not torch.cuda.is_available():
+        pytest.skip("states go to the GPU")
+    device = torch.device("cuda")
+    net = Net(Shape(32, 1, 2)).to(device)
+    batch = Batch.of(J.Table(500, weights, 6000, DECKS).observe(), device)
+    whose = torch.repeat_interleave(torch.arange(500), batch.counts).to(device)
+    tags = batch.offered.new_zeros(500, J.ACTIONS)
+    which = torch.cat([torch.arange(int(n)) for n in batch.counts]).to(device)
+    tags[whose, J.VERBS + 2 * which] = batch.areas == J.TAG
+    skips = batch.offered & tags
+    some = skips.any(-1)
+    assert 50 < some.sum() < 450
+    with torch.no_grad():
+        for bias in (-2.0, 1.0):
+            net.skip.bias.fill_(bias)
+            chances = net(batch)[0].softmax(-1)
+            assert torch.allclose(chances[skips], torch.full_like(chances[skips], bias).sigmoid(), atol=1e-4)
+            rest = chances.masked_fill(skips, 0.0) / chances.masked_fill(skips, 0.0).sum(-1, keepdim=True)
+            before = rest if bias < 0 else before
+            assert torch.allclose(rest, before, atol=1e-4)
+
+
 def test_arena_takes_arrays_of_the_right_shape_only():
     arena = J.Arena(2)
     for i in range(2):

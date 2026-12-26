@@ -264,6 +264,7 @@ fn jimbomind_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
 	m.add("AHEAD", strategy::AHEAD)?;
 	m.add("EFFECT", strategy::EFFECT)?;
 	m.add("MOVE", strategy::MOVE)?;
+	m.add("TAG", strategy::TAG)?;
 	m.add("SPARE", strategy::SPARE)?;
 	Ok(())
 }

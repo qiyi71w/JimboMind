@@ -126,15 +126,17 @@ class Net(nn.Module):
         self.change, self.rate = nn.Linear(J.EFFECT + 1, w, bias=False), nn.Linear(w, 2)
         # How far to follow the in-round player where a round is played.
         self.agree = nn.Linear(w, 1)
+        self.skip = nn.Linear(w, 1)
         for table in (self.id, self.area, self.came):
             nn.init.normal_(table.weight, std=0.05)
         for m in (self.verbs, self.acts, self.rate):
             nn.init.normal_(m.weight, std=0.01)
             nn.init.zeros_(m.bias)
-        for m in (self.weigh, self.passing, self.trust, self.agree):
+        for m in (self.weigh, self.passing, self.trust, self.agree, self.skip):
             nn.init.zeros_(m.weight)
         nn.init.zeros_(self.agree.bias)
         nn.init.constant_(self.passing.bias, 1.5)
+        nn.init.constant_(self.skip.bias, -2.0)
         self.register_buffer("seen", (torch.arange(J.TOLD) != J.WEAKEST).float(), persistent=False)
         # By the place a run faces: how many blinds ahead of it each blind is.
         places = torch.arange(J.PLACES)
@@ -187,8 +189,16 @@ class Net(nn.Module):
         acts = acts + (changes * self.weigh(state).float().index_select(0, whose)[:, None]).sum(-1)
         prefer = 10 * weakest * moves * self.agree(state).float().exp()[:, 0].index_select(0, whose)
         acts = acts + torch.stack([prefer, torch.zeros_like(prefer)], -1)
-        acts = acts.new_zeros(n * most, 2).index_copy(0, whose * most + which, acts).view(n, -1)
-        return torch.cat([self.verbs(state).float(), acts], -1).masked_fill(~b.offered, -torch.inf), self._chances(b, x)
+        # Whether to skip a blind for its tag is asked first, and all else there is to do shares what that leaves. It comes up
+        # too seldom to teach the layers anything.
+        tags, at = (b.areas == J.TAG)[:, None], whose * most + which
+        acts = torch.where(tags, self.skip(things.detach()).float(), acts)
+        acts = acts.new_zeros(n * most, 2).index_copy(0, at, acts).view(n, -1)
+        tags = tags.new_zeros(n * most, 2).index_copy(0, at, tags.expand(-1, 2)).view(n, -1)
+        scores = torch.cat([self.verbs(state).float(), acts], -1).masked_fill(~b.offered, -torch.inf)
+        skips = torch.cat([tags.new_zeros(n, J.VERBS), tags], -1)
+        rest = scores.masked_fill(skips, -torch.inf).logsumexp(-1, keepdim=True)
+        return torch.where(skips, scores + rest, scores), self._chances(b, x)
 
 
 def save(path: Path, shape: Shape, state: dict) -> None:

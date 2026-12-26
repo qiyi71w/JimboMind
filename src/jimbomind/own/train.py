@@ -66,6 +66,7 @@ class Plan:
     ground: float = 350_000.0  # games in which it is 1 at first: wins are too rare then to learn from them alone
     climb: float = 200_000.0  # games over which it rises after that
     scales: int = 16  # groups of decisions, by what their runs had left to hope for, whose advantages are put on one scale each
+    skip_from: float = 0.0  # games from which on it learns when to skip a blind; the chances have to know first what comes of it
     average: float = 0.1  # share of the updates so far that the averaged weights reach back over, 20 updates at least
     updates: int = 1000
     check: int = 500  # updates between measurements
@@ -461,6 +462,7 @@ def main() -> None:
         d = cat(lessons)
         ends = {k: np.concatenate([r.ends[k].numpy().ravel() for r in rollouts]) for k in rollouts[0].ends}
         t2 = time.time()
+        net.skip.requires_grad_(done["games"] >= plan.skip_from)
         stats = improve(net, opt, d, plan, plan.entropy + (plan.entropy_end - plan.entropy) * u / plan.updates)
         with torch.no_grad():
             torch._foreach_lerp_(list(average.parameters()), list(net.parameters()), 1 / max(20.0, plan.average * u))
