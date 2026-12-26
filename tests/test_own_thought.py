@@ -42,7 +42,7 @@ def test_moves_race_against_the_policys_own(monkeypatch):
     view["global"][live[:4], J.SPARE] = 1
     # What a move is worth by seat and action, on the first two deals and on the later ones.
     worth = {
-        0: {3: (0.5, 0.5), 5: (0.4, 0.9), 7: (0.6, 0.7), 9: (0.7, 0.6)},  # one falls behind, two stay ahead
+        0: {3: (0.5, 0.5), 5: (0.4, 0.9), 7: (0.6, 0.7), 9: (0.95, 0.6)},  # one falls behind, two stay ahead
         2: {3: (0.5, 0.5), 5: (0.6, 0.4), 7: (0.5, 0.9), 9: (0.4, 0.9)},  # the only one ahead falls behind later
         4: {3: (0.5, 0.5), 5: (0.4, 0.9), 7: (0.3, 0.9), 9: (0.2, 0.9)},  # none is ahead
     }
@@ -61,8 +61,8 @@ def test_moves_race_against_the_policys_own(monkeypatch):
     # Then on other deals, for its own move and those ahead of it. Where none is, there is no more to think about.
     assert second == ([0, 2], [[3, -1, 7, 9, *none], [3, 5, -1, -1, *none]], [2, 3, 4, 5])
     assert third == ([0], [[3, -1, 7, 9, *none]], [6])
-    # All deals count: 7 leads by 2 x 0.1 + 5 x 0.2, 9 by 2 x 0.2 + 5 x 0.1.
-    assert chosen.tolist() == [7, 3, 3, 3, 3]
+    # All deals count: 9 leads by 2 x 0.45 + 5 x 0.1, 7 by 2 x 0.1 + 5 x 0.2.
+    assert chosen.tolist() == [9, 3, 3, 3, 3]
 
 
 def test_what_the_policy_would_do_stands_where_nothing_speaks_for_another_move(monkeypatch):
@@ -111,6 +111,7 @@ def test_a_move_is_worth_what_the_policy_makes_of_it():
 
 @gpu
 def test_an_exam_plays_what_it_thought_of(monkeypatch):
+    """Without thinking it plays what the policy likes best."""
     net, taken = network(), []
 
     class Table:
@@ -128,12 +129,18 @@ def test_an_exam_plays_what_it_thought_of(monkeypatch):
     first, again = exam([2, 2]), exam([2, 2])
     assert first == again and sum(first["played"]) == 15
     # Whatever comes out of it is what is done: here the last action there is instead of the best.
+    last = lambda view, live: np.array([np.flatnonzero(view["offered"][i])[-1] for i in live])
+    best = lambda view, live: thought.ask(net, view, live)[0].argmax(-1).cpu().numpy()
     monkeypatch.setattr(J, "Table", Table)
-    monkeypatch.setattr(thought, "think", lambda net, table, view, live, *_: np.array([np.flatnonzero(view["offered"][i])[-1] for i in live]))
-    told = exam([2, 2])
-    plain = J_Table(15, weights(), 9500, train.DECKS, games=15)
-    for actions in taken:
-        offered = plain.observe()["offered"]
-        assert actions.tolist() == [np.flatnonzero(o)[-1] if o.any() else 0 for o in offered]
-        plain.step(actions)
-    assert sum(told["played"]) == 15 and len(taken) > 10
+    monkeypatch.setattr(thought, "think", lambda net, table, view, live, *_: last(view, live))
+    for stages, rule in (([2, 2], last), (None, best)):
+        taken.clear()
+        told = exam(stages)
+        plain = J_Table(15, weights(), 9500, train.DECKS, games=15)
+        for actions in taken:
+            view, expected = plain.observe(), np.zeros(15, np.int64)
+            live = np.flatnonzero(view["counts"] > 0)
+            expected[live] = rule(view, live)
+            assert actions.tolist() == expected.tolist()
+            plain.step(actions)
+        assert sum(told["played"]) == 15 and len(taken) > 10

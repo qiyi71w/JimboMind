@@ -2215,51 +2215,99 @@ mod tests {
 		}
 	}
 
-	/// A run in its first round, all of its cards stones with others under them for every `k`, that holds a tarot.
+	/// Another card under the `i`th stone for every `k`.
+	fn under(c: &mut PlayingCard, i: usize, k: usize) {
+		let suit = Suit::ALL[(i + k) % 4];
+		(c.enhancement, c.rank, c.suit, c.orig_suit) = (Enhancement::Stone, Rank::ALL[(i + 5 * k) % 13], suit, suit);
+	}
+
+	/// A run in its first round that holds a tarot, all of its cards stones: only what lies under them is another for every `k`.
 	fn stones(k: usize) -> Run {
+		let (player, mut desk) = (player(), Desk::default());
 		let mut g = Game::new_run("STONES", Back::Red, Stake::Gold);
-		for (i, c) in g.areas.deck.iter_mut().enumerate() {
-			c.enhancement = Enhancement::Stone;
-			(c.rank, c.suit) = (Rank::ALL[(i + 5 * k) % 13], Suit::ALL[(i + k) % 4]);
-		}
+		g.areas.deck.iter_mut().for_each(|c| c.enhancement = Enhancement::Stone);
 		g.inject(Inject::Consumable {
 			card: Consumable::Tarot(Tarot::Devil),
 			edition: None,
 		});
 		let mut run = Run::new(g, 1);
-		run.advance(&player(), &mut Desk::default());
+		run.advance(&player, &mut desk);
+		let a = &mut run.game.areas;
+		a.deck.iter_mut().chain(&mut a.hand.cards).enumerate().for_each(|(i, c)| under(c, i, k));
+		run.look(&player, &mut desk);
 		run
+	}
+
+	/// A run with Vampire that is offered a stone, in the shop or in a pack: only what lies under it is another for every `k`.
+	fn stone_on_offer(k: usize, pack: bool) -> Run {
+		let (player, mut desk) = (player(), Desk::default());
+		let mut run = shop("STONE");
+		run.game.inject(Inject::joker(Joker::Vampire));
+		run.game.inject(Inject::joker(Joker::Splash));
+		if pack {
+			run.game.areas.shop_boosters[0].kind = Kind::Booster(Booster::StandardNormal1);
+			run.look(&player, &mut desk);
+			let open = run.view.acts.iter().find(|(_, a)| matches!(a, Act::Game(Action::OpenBooster(0))));
+			run.act(usize::from(open.expect("offered").0), Again::default(), &player, &mut desk);
+		}
+		// It makes eight: a build is rated with all of these in hand, the one with the highest number first.
+		run.game.areas.deck.truncate(7);
+		let mut stone = PlayingCard::new(1000, Suit::Spades, Rank::Two);
+		under(&mut stone, 0, k);
+		let a = &mut run.game.areas;
+		(if pack { &mut a.pack_cards } else { &mut a.shop_jokers })[0] = AnyCard::Playing(stone);
+		run.look(&player, &mut desk);
+		run
+	}
+
+	fn shown(run: &Run) -> ([f32; GLOBAL], Vec<[f32; ITEM]>) {
+		(run.view.global, run.view.tokens.iter().map(|t| t.x).collect())
 	}
 
 	/// Nor does what a tarot would make of a stone bare the card under it.
 	#[test]
 	fn a_tarot_on_a_stone_tells_nothing_of_its_card() {
-		let view = |k: usize| {
-			let run = stones(k);
-			assert!(run.view.tokens.iter().any(|t| t.area == Place::Target as u8 && t.x[side(0)][1] == 1.0));
-			(run.view.global, run.view.tokens.iter().map(|t| t.x).collect::<Vec<_>>())
-		};
-		let first = view(0);
-		assert!((1..6).all(|k| view(k) == first));
+		let first = stones(0);
+		assert!(first.view.tokens.iter().any(|t| t.area == Place::Target as u8 && t.x[side(0)][1] == 1.0));
+		assert!((1..6).all(|k| shown(&stones(k)) == shown(&first)));
 	}
 
-	/// Nor do copies in which it was used on one: there any card can lie under it.
+	/// Nor does what a stone on offer would be worth.
+	#[test]
+	fn a_stone_on_offer_tells_nothing_of_its_card() {
+		for pack in [false, true] {
+			let first = shown(&stone_on_offer(0, pack));
+			assert!((1..6).all(|k| shown(&stone_on_offer(k, pack)) == first), "{pack}");
+		}
+	}
+
+	/// Nor do copies in which a tarot was used on one, others were drawn, or one was bought or picked: there any card can lie
+	/// under it.
 	#[test]
 	fn a_branch_tells_nothing_of_the_card_under_a_stone() {
-		let after = |k: usize, deal: u64| {
-			let run = stones(k);
-			let on_stone = |act: &Act| matches!(act, Act::Game(Action::UseConsumable { .. }));
-			let &(index, _) = run.view.acts.iter().find(|(_, act)| on_stone(act)).expect("the tarot can be used");
-			let copy = run.branch(usize::from(index), deal, &player(), &mut Desk::default());
-			let bare: Vec<_> = copy.game.areas.hand.cards.iter().filter(|c| !c.is_stone()).map(|c| (c.rank, c.suit)).collect();
-			assert_eq!(bare.len(), 1);
-			(bare, copy.view.global, copy.view.tokens.iter().map(|t| t.x).collect::<Vec<_>>())
-		};
-		for deal in 0..3 {
-			let first = after(0, deal);
-			assert!((1..6).all(|k| after(k, deal) == first), "{deal}");
+		type Case = (fn(usize) -> Run, fn(&Act) -> bool);
+		let cases: [Case; 4] = [
+			(stones, |act| matches!(act, Act::Game(Action::UseConsumable { .. }))),
+			(stones, |act| matches!(act, Act::Move(m) if !m.play)),
+			(|k| stone_on_offer(k, false), |act| matches!(act, Act::Game(Action::BuyShopCard(0)))),
+			(|k| stone_on_offer(k, true), |act| matches!(act, Act::Game(Action::PickPackCard { index: 0, .. }))),
+		];
+		for (n, (run, which)) in cases.into_iter().enumerate() {
+			let after = |k: usize, deal: u64| {
+				let run = run(k);
+				let &(index, _) = run.view.acts.iter().find(|(_, act)| which(act)).expect("offered");
+				let copy = run.branch(usize::from(index), deal, &player(), &mut Desk::default());
+				let a = &copy.game.areas;
+				let cards: Vec<PlayingCard> = a.deck.iter().chain(&a.hand.cards).copied().collect();
+				(cards, shown(&copy))
+			};
+			for deal in 0..3 {
+				let first = after(0, deal);
+				assert!((1..6).all(|k| after(k, deal) == first), "case {n}, deal {deal}");
+			}
+			let last = |deal| after(0, deal).0.into_iter().max_by_key(|c| c.core.id).map(|c| (c.rank, c.suit));
+			assert!((1..6).any(|deal| last(deal) != last(0)), "case {n}");
 		}
-		assert!((1..6).any(|deal| after(0, deal).0 != after(0, 0).0));
 	}
 
 	/// While the boss holds on to a card, tarots are offered on that one, whatever it is worth.

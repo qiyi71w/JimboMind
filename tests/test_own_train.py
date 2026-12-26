@@ -18,19 +18,24 @@ from jimbomind.own.net import Batch, Net, Shape  # noqa: E402
 GPU = torch.device("cuda")
 
 
+def begin(plan, net):
+    """Two sides that play by `net`, at the first decisions of their games."""
+    layers = [J.FEATURES, *J.HIDDEN, 2]
+    weights = np.random.default_rng(0).normal(0, 0.03, sum((a + 1) * b for a, b in zip(layers, layers[1:]))).astype(np.float32)
+    return [train.Side(t, net, plan.again) for t in train.tables(plan, weights, 1000, 0.0)]
+
+
 @pytest.fixture(scope="module")
 def played():
     """A small network, another one with the averaged weights, two sides that play by the first, and what they have played."""
     torch.manual_seed(0)
-    layers = [J.FEATURES, *J.HIDDEN, 2]
-    weights = np.random.default_rng(0).normal(0, 0.03, sum((a + 1) * b for a, b in zip(layers, layers[1:]))).astype(np.float32)
     # Such a network takes every run for lost: only a large number deals its steps again.
     plan = train.Plan(seats=64, players=1, sides=2, steps=24, again=1e4)
     net, steady = (Net(Shape(width=32, layers=1, heads=2)).to(GPU).requires_grad_(False) for _ in range(2))
     # Some weights are nothing at first, and would hide what comes before them.
     for p in (w for n in (net, steady) for w in (n.passing.weight, n.blocks[0].out.weight, n.blocks[0].down.weight)):
         torch.nn.init.normal_(p, std=0.3)
-    sides = [train.Side(t, net, plan.again) for t in train.tables(plan, weights, 1000, 0.0)]
+    sides = begin(plan, net)
     train.collect(sides, 3, steady)
     return plan, net, steady, sides, train.collect(sides, plan.steps, steady)
 
@@ -72,12 +77,12 @@ def test_the_averaged_weights_say_what_states_are_worth(played):
 
 
 def test_the_averaged_weights_say_what_other_deals_are_worth(played):
-    plan, _, steady, sides, _ = played
+    plan, net, steady, *_ = played
     alike = copy.deepcopy(steady)
     for p in (alike.passing.weight, alike.trust.weight, alike.follow):
         torch.nn.init.zeros_(p)
     torch.nn.init.constant_(alike.passing.bias, 2.0)
-    told = train.collect(sides, 4, alike).dealt["chances"]
+    told = train.collect(begin(plan, net), 4, alike).dealt["chances"]
     # Whatever the state, these weights give the same chances. A deal that ends the run leaves none, or all.
     open_ = ~((told == 0).all(1) | (told == 1).all(1))
     assert open_.sum() > 100 and torch.allclose(told[open_].float(), torch.tensor(2.0).sigmoid(), atol=1e-3)

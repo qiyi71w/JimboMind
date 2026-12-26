@@ -6,7 +6,7 @@
 use std::sync::LazyLock;
 
 use sim::actions::forced_mask;
-use sim::card::{Card, CardLike, Forced, SuitTest};
+use sim::card::{AnyCard, Card, CardLike, Forced, SuitTest};
 use sim::data::{Back, BlindKind, Edition, Enhancement, HandType, HandType as H, Joker, Rank, Seal, Suit};
 use sim::game::{Phase, Scratch};
 use sim::hand_eval::{self, EvalFlags};
@@ -1219,7 +1219,7 @@ pub fn redeal(g: &mut Game, seed: &str) {
 	mark(g, &mut r);
 	retarget(g, &mut r);
 	for c in stones(g) {
-		(c.rank, c.suit) = (Rank::ALL[r.below(Rank::ALL.len())], Suit::ALL[r.below(Suit::ALL.len())]);
+		lay(c, Rank::ALL[r.below(Rank::ALL.len())], Suit::ALL[r.below(Suit::ALL.len())]);
 	}
 }
 
@@ -1277,7 +1277,10 @@ fn retarget(g: &mut Game, r: &mut Xorshift) {
 pub fn assumed<'a>(g: &'a Game, copy: &'a mut Option<Game>, seed: &str) -> &'a Game {
 	let a = &g.areas;
 	let hidden = a.hand.cards.iter().any(|c| c.core.face_down) || a.jokers.iter().any(|c| c.core.face_down);
-	if !hidden && !a.deck.iter().chain(&a.hand.cards).chain(&a.discard).any(PlayingCard::is_stone) {
+	let stone = |c: &AnyCard| matches!(c, AnyCard::Playing(c) if c.is_stone());
+	let stones = a.deck.iter().chain(&a.hand.cards).chain(&a.discard).any(PlayingCard::is_stone)
+		|| a.shop_jokers.iter().chain(&a.pack_cards).any(stone);
+	if !hidden && !stones {
 		return g;
 	}
 	let copy = copy.get_or_insert_with(|| g.clone());
@@ -1289,16 +1292,25 @@ pub fn assumed<'a>(g: &'a Game, copy: &'a mut Option<Game>, seed: &str) -> &'a G
 	copy
 }
 
-/// The stones among the cards of `g`: nobody has seen their ranks and suits, but some effects bare them.
+/// The stones of `g`, those on offer too: nobody has seen their ranks and suits, but some effects bare them.
 fn stones(g: &mut Game) -> impl Iterator<Item = &mut PlayingCard> {
 	let a = &mut g.areas;
-	a.deck.iter_mut().chain(&mut a.hand.cards).chain(&mut a.discard).filter(|c| c.is_stone())
+	let offered = a.shop_jokers.iter_mut().chain(&mut a.pack_cards).filter_map(|c| match c {
+		AnyCard::Playing(c) => Some(c),
+		AnyCard::Card(_) => None,
+	});
+	a.deck.iter_mut().chain(&mut a.hand.cards).chain(&mut a.discard).chain(offered).filter(|c| c.is_stone())
+}
+
+/// Puts another card under the stone `c`. The hand is sorted by the suit a card came with, too.
+fn lay(c: &mut PlayingCard, rank: Rank, suit: Suit) {
+	(c.rank, c.suit, c.orig_suit) = (rank, suit, suit);
 }
 
 /// Puts the same card under every stone.
 pub fn conceal(g: &mut Game) {
 	for c in stones(g) {
-		(c.rank, c.suit) = (Rank::Eight, Suit::Spades);
+		lay(c, Rank::Eight, Suit::Spades);
 	}
 }
 
