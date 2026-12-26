@@ -110,7 +110,7 @@ def test_a_move_is_worth_what_the_policy_makes_of_it():
 
 @gpu
 def test_an_exam_plays_what_it_thought_of(monkeypatch):
-    """Without thinking it plays what the policy likes best."""
+    """Without thinking that is what the policy likes best, with it now and then something else, in rounds and between them."""
     net, taken = network(), []
 
     class Table:
@@ -124,22 +124,33 @@ def test_an_exam_plays_what_it_thought_of(monkeypatch):
             taken.append(actions.copy())
             return self.table.step(actions)
 
-    J_Table, exam = J.Table, lambda stages: train.check(net, weights(), 15, torch.device("cuda"), first=9500, think=stages)
-    first, again = exam([2, 2]), exam([2, 2])
-    assert first == again and sum(first["played"]) == 15
-    # Whatever comes out of it is what is done: here the last action there is instead of the best.
-    last = lambda view, live: np.array([np.flatnonzero(view["offered"][i])[-1] for i in live])
-    best = lambda view, live: thought.ask(net, view, live)[0].argmax(-1).cpu().numpy()
+    J_Table = J.Table
     monkeypatch.setattr(J, "Table", Table)
-    monkeypatch.setattr(thought, "think", lambda net, table, live, *_: last(table.observe(), live))
-    for stages, rule in (([2, 2], last), (None, best)):
+
+    def exam(stages):
         taken.clear()
-        told = exam(stages)
+        told = train.check(net, weights(), 15, torch.device("cuda"), first=9500, think=stages)
+        assert sum(told["played"]) == 15 and len(taken) > 10
+        return told
+
+    def played():
+        """The decisions of the last exam, with what was done."""
         plain = J_Table(15, weights(), 9500, train.DECKS, games=15)
         for actions in taken:
-            view, expected = plain.observe(), np.zeros(15, np.int64)
+            view = plain.observe()
             live = np.flatnonzero(view["counts"] > 0)
-            expected[live] = rule(view, live)
-            assert actions.tolist() == expected.tolist()
+            yield view, live, actions[live]
             plain.step(actions)
-        assert sum(told["played"]) == 15 and len(taken) > 10
+
+    best = lambda view, live: thought.ask(net, view, live)[0].argmax(-1).cpu().numpy()
+    exam(None)
+    assert all((actions == best(view, live)).all() for view, live, actions in played())
+    first, other = exam([2, 2]), np.zeros(2, int)
+    for view, live, actions in played():
+        np.add.at(other, (view["global"][live, J.SPARE] > 0).astype(int), actions != best(view, live))
+    assert (other > 0).all() and exam([2, 2]) == first
+    # Whatever comes out of it is what is done: here the last action there is.
+    last = lambda view, live: np.array([np.flatnonzero(view["offered"][i])[-1] for i in live])
+    monkeypatch.setattr(thought, "think", lambda net, table, live, *_: last(table.observe(), live))
+    exam([2, 2])
+    assert all((actions == last(view, live)).all() for view, live, actions in played())

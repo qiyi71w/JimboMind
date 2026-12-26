@@ -84,7 +84,8 @@ impl Table {
 		let back = self.decks[(k % self.decks.len() as u64) as usize];
 		let index = self.first + k;
 		let game = Game::new_run(&seed_from_index(index), back, Stake::Gold);
-		let mut run = Run::new(game, splitmix64(index ^ 0x6f77_6e61_6765_6e74));
+		// What the run draws for itself goes by the number of the game, not by its seed: the player never sees that.
+		let mut run = Run::new(game, splitmix64(k ^ 0x6f77_6e61_6765_6e74));
 		run.record = splitmix64(index) as f64 / (u64::MAX as f64) < self.record;
 		run.pause = self.pause;
 		run.close = self.games.is_some();
@@ -424,5 +425,45 @@ impl Table {
 		d.set_item("cleared", cleared.to_pyarray(py))?;
 		d.set_item("hands", hands.to_pyarray(py))?;
 		Ok(d)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::odds::Estimate;
+
+	/// The player never sees the seed of a game: the deals a choice is tried on are the same whatever it is.
+	#[test]
+	fn other_deals_do_not_hang_on_the_seed_of_the_game() {
+		let player = Player {
+			estimate: Estimate::new(&[0.0; Estimate::PARAMETERS]).unwrap(),
+			dollar: 0.004,
+			effort: None,
+		};
+		let deal = |first| {
+			let table = Table {
+				seats: Vec::new(),
+				player: player.clone(),
+				first,
+				decks: vec![Back::Red],
+				games: Some(9),
+				next: 0,
+				record: 0.0,
+				pause: true,
+				deals: 0,
+			};
+			table.deal(3, &mut Desk::default()).run
+		};
+		let (one, twin, mut other) = (deal(100), deal(100), deal(7000));
+		(other.game, other.view) = (twin.game, twin.view);
+		let hand = |run: &Run, k| -> Vec<u32> {
+			let copy = run.branch(run.view.offered().next().unwrap(), k, &player, &mut Desk::default());
+			copy.game.areas.hand.cards.iter().map(|c| c.core.id).collect()
+		};
+		for k in 0..4 {
+			assert_eq!(hand(&one, k), hand(&other, k), "deal {k}");
+		}
+		assert_ne!(hand(&one, 0), hand(&one, 1));
 	}
 }
