@@ -2527,6 +2527,24 @@ mod tests {
 		}
 	}
 
+	/// Jokers also grow by what becomes of the cards after they have scored: Sixth Sense takes a lone six of the first hand
+	/// away, a face card with Pareidolia, and Caino counts it.
+	#[test]
+	fn a_card_that_goes_makes_caino_grow() {
+		let (player, mut w) = (player(), Work::default());
+		let mut grown = |jokers: &[Joker], hands_played: f64| {
+			let mut g = against(BlindKind::Wall, jokers);
+			hold(&mut g, [Rank::Six; 8], &[]);
+			g.areas.hand.cards.truncate(1);
+			(g.round.hands_played, g.blind.chips) = (hands_played, 1e9);
+			let (offered, _) = InRound::new(1, false).options(&g, &player, &mut w, 24, 16, 0);
+			offered.iter().find(|c| c.m.play).expect("the six is offered").grown
+		};
+		let all = [Joker::SixthSense, Joker::Pareidolia, Joker::Caino];
+		assert_eq!(grown(&all, 0.0), [0.0, 0.0, 1.0]);
+		assert_eq!((grown(&all, 1.0), grown(&[Joker::SixthSense, Joker::Caino], 0.0)), ([0.0; 3], [0.0; 3]));
+	}
+
 	/// A joker that copies others copies for every play the one that helps it most, and goes back to where it was.
 	#[test]
 	fn a_copying_joker_follows_the_play() {

@@ -47,7 +47,7 @@ pub struct Made {
 	pub mult: f64,
 	/// The money it makes where every chance effect fails.
 	pub money: f64,
-	/// Whether a joker is used up by it.
+	/// Whether it uses up a joker, or a card that a joker may count.
 	pub gone: bool,
 }
 
@@ -383,6 +383,9 @@ impl<'a> Table<'a> {
 					numbers[place].chips -= 5.0;
 				}
 				Some(Worker { joker: J::Selzer, .. }) => gone |= self.jokers[place].ability.extra - 1.0 <= 0.0,
+				Some(Worker { joker: J::SixthSense, .. }) => {
+					gone |= n == 1 && g.round.hands_played == 0.0 && cards[0].has_rank(Rank::Six);
+				}
 				_ => {}
 			}
 		}
