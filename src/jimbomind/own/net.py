@@ -55,15 +55,16 @@ class Batch:
     def cat(parts: list["Batch"]) -> "Batch":
         return Batch(*(torch.cat([getattr(p, k) for p in parts]) for k in Batch.__dataclass_fields__))
 
+    def to(self, device: torch.device) -> "Batch":
+        return Batch(*(x if k == "counts" else send(x, device) for k in Batch.__dataclass_fields__ for x in [getattr(self, k)]))
+
     @staticmethod
-    def of(view: dict, device: torch.device) -> "Batch":
-        """From the arrays of `Table.observe`."""
-
-        def put(k: str) -> Tensor:
-            return send(torch.as_tensor(view[k]), device)
-
-        counts = torch.as_tensor(view["counts"]).long()
-        return Batch(put("global"), put("items"), put("ids"), put("areas"), counts, put("offered"), put("place"), put("came"))
+    def of(view: dict, device: torch.device | None = None) -> "Batch":
+        """From the arrays of `Table.observe`; without a device they stay where they are."""
+        names = ("global", "items", "ids", "areas", "counts", "offered", "place", "came")
+        b = Batch(*(torch.as_tensor(view[k]) for k in names))
+        b.counts = b.counts.long()
+        return b.to(device) if device else b
 
 
 STATE = 2  # tokens a network has for the state as a whole

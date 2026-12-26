@@ -1,7 +1,7 @@
 """Trains the strategist from nothing but its own games: python -m jimbomind.own.train RUN_DIR --odds ESTIMATE.npz
 
 The network decides everything: blinds, shops, packs, consumables, and what to play and discard among the moves the engine
-finds worth a look. Each update plays `steps` decisions in every seat and moves the policy by clipped policy gradients
+finds worth a look. Each update plays `steps` decisions in every seat and moves the policy one step along their gradient
 towards what paid off. The same network learns the chances to get past every blind, and so what states are worth. That leaves
 out of what paid off what was luck: how a blind went, and which shop or pack came up. Every boss passed pays, later ones
 more: in the end hardly anything but the last."""
@@ -16,9 +16,8 @@ import queue
 import signal
 import threading
 import time
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
 import numpy as np
@@ -44,7 +43,7 @@ class Plan:
     players: int = 2  # processes that share the seats: a single one cannot keep all cores and the GPU busy
     sides: int = 4  # groups of a player's seats that take turns: the network looks at one while the games of others play on
     steps: int = 16
-    minibatch: int = 8192
+    chunk: int = 8192  # decisions learned from at once, on the way to one step an update: more would only take memory
     lr: float = 6e-4  # at the start; then what moves the policy as far as `drift` says
     drift: float = 0.03  # how far an update takes the policy, as a KL divergence, at the start
     drift_end: float = 0.002  # the same later on: ever more games decide on ever smaller steps
@@ -52,8 +51,6 @@ class Plan:
     settle_from: float = 0.0  # from so many games on the steps shrink, evenly, to nothing at `settle_by`: small steps
     settle_by: float = 0.0  # take away what the noise of the larger ones costs; 0 for no such end
     least: float = 1e-6  # the smallest step size
-    clip: float = 0.2  # share by which an update makes what paid off likelier at most
-    passes: float = 1.0  # how often it learns from every decision between the rounds; from the moves of a round once
     sure: float = 0.95  # where the policy did what it was as sure of as this, there is little to learn: such decisions
     few: float = 0.125  # are learned from only this often, each for all of its kind that are not
     keep: float = 0.8  # trace of the advantages: the share of what follows a decision that is taken from the run
@@ -64,7 +61,7 @@ class Plan:
     entropy: float = 0.01
     entropy_end: float = 0.004
     grad: float = 1.0
-    momentum: float = 0.95
+    momentum: float = 0.8
     rise: float = 40.0  # the boss of ante k pays k to this power as much as the first one
     ground: float = 350_000.0  # games in which it is 1 at first: wins are too rare then to learn from them alone
     climb: float = 200_000.0  # games over which it rises after that
@@ -93,76 +90,57 @@ def prize(rise: float, device: torch.device) -> Tensor:
 
 @dataclass
 class Rollout:
-    """What one side played, on the CPU: what every decision saw (the arrays of `Table.observe`, one step after another),
-    what it chose, the log-probability the policy gave that, what came of it by [step, seat], and what the side saw when it
-    stopped. `chances` are the chances to pass every blind the network gave all of that, [step, seat, blind] and one row
-    more. `dealt` tells where other deals would have led some decisions, those `at` step * seats + seat: the `place` and the
-    `chances` there."""
+    """What a player's sides played, on the CPU: what every decision saw, one step after another and in each one side after
+    another, what it chose, the log-probability the policy gave that, what came of it by [step, seat], and the blinds the
+    seats faced when they stopped. `chances` are the chances to pass every blind the network gave all of that,
+    [step, seat, blind] and one row more. `dealt` tells where other deals would have led some decisions, those `at`
+    step * seats + seat: the `place` and the `chances` there."""
 
-    seen: dict[str, Tensor]
+    seen: Batch
     action: Tensor
     logp: Tensor
     ends: dict[str, Tensor]
-    last: dict[str, Tensor]
+    last: Tensor
     chances: Tensor
-    dealt: dict[str, Tensor] | None
+    dealt: dict[str, Tensor]
+
+    def to(self, device: torch.device) -> "Rollout":
+        """The same on the GPU, but for what came of the decisions."""
+        rest = {k: send(getattr(self, k), device) for k in ("action", "logp", "last", "chances")}
+        return replace(self, seen=self.seen.to(device), dealt={k: send(v, device) for k, v in self.dealt.items()}, **rest)
 
 
 class Side:
     """A group of a player's seats: while its games play on, the network looks at the next one."""
 
     def __init__(self, table: "J.Table", net: Net) -> None:
-        self.table, self.net, self.pool, self.coming = table, net, ThreadPoolExecutor(1), None
+        self.table, self.net, self.pool = table, net, ThreadPoolExecutor(1)
         self.device = next(net.parameters()).device
-        self.arrive(table.observe())
-        self.clear()
+        self.view = table.observe()
+        self.batch = Batch.of(self.view, self.device)
 
-    def arrive(self, view: dict) -> None:
-        self.view, self.batch = view, Batch.of(view, self.device)
-
-    def clear(self) -> None:
-        self.views, self.chosen, self.ends, self.dealt = [], [], [], []
-
-    def choose(self) -> np.ndarray:
-        """Draws an action for every decision at hand."""
+    def play(self) -> tuple[Tensor, Tensor, Tensor]:
+        """Draws an action for every decision at hand and has the games play on. Returns the actions, their log-probabilities,
+        and the chances to pass the blinds."""
         with torch.autocast("cuda", torch.bfloat16):
             logits, passing = self.net(self.batch)
         a = (logits - torch.empty_like(logits).exponential_().log()).argmax(-1)
-        self.views.append(self.view)
-        self.chosen.append((a, logits.log_softmax(-1).gather(1, a[:, None])[:, 0], passing.sigmoid().half()))
-        return a.cpu().numpy()
+        # It is the games that wait for the actions: meanwhile the next side can have its turn.
+        actions, drawn = a.to("cpu", non_blocking=True), torch.cuda.Event(blocking=True)
+        drawn.record()
 
-    def play(self, actions: np.ndarray) -> None:
-        self.coming = self.pool.submit(lambda: (self.table.step(actions), self.table.observe(), self.table.others()))
+        def games() -> tuple[dict, dict, dict, Batch]:
+            drawn.synchronize()
+            ends, view = self.table.step(actions.numpy()), self.table.observe()
+            return ends, self.table.others(), view, Batch.of(view, self.device)
 
-    def catch_up(self) -> None:
-        if self.coming is None:
-            return
-        ends, view, others = self.coming.result()
-        self.coming = None
-        if len(others["seat"]):
-            # A run that is over gets past nothing more.
-            over = send(torch.from_numpy(others["over"]), self.device)[:, None]
-            self.dealt.append({
-                "at": torch.from_numpy(len(self.ends) * len(view["counts"]) + others["seat"]),
-                "place": torch.from_numpy(others["place"]),
-                "chances": judge(self.net, Batch.of(others, self.device)).half().masked_fill(over, 0.0),
-            })
-        self.arrive(view)
-        self.ends.append(ends)
+        self.coming = self.pool.submit(games)
+        return a, logits.log_softmax(-1).gather(1, a[:, None])[:, 0], passing.sigmoid().half()
 
-    def take(self) -> Rollout:
-        self.catch_up()
-        join = lambda parts, how: {k: torch.from_numpy(how([p[k] for p in parts])) for k in parts[0]}
-        action, logp, chances = zip(*self.chosen)
-        out = Rollout(
-            join(self.views, np.concatenate), torch.cat(action).cpu(), torch.cat(logp).cpu(), join(self.ends, np.stack),
-            {k: torch.from_numpy(v) for k, v in self.view.items()},
-            torch.stack([*chances, judge(self.net, self.batch).half()]).cpu(),
-            {k: torch.cat([p[k] for p in self.dealt]).cpu() for k in self.dealt[0]} if self.dealt else None,
-        )
-        self.clear()
-        return out
+    def catch_up(self) -> tuple[dict, dict]:
+        """Waits for the games: what came of the actions, and what other deals would have shown."""
+        ends, others, self.view, self.batch = self.coming.result()
+        return ends, others
 
 
 def quicken(*nets: Net) -> None:
@@ -170,13 +148,36 @@ def quicken(*nets: Net) -> None:
         block.compile(dynamic=True)
 
 
+def join(views: list[dict]) -> dict[str, Tensor]:
+    """Their arrays, one view after another."""
+    return {k: torch.from_numpy(np.concatenate([v[k] for v in views])) for k in views[0]}
+
+
 @torch.no_grad()
-def collect(sides: list[Side], steps: int) -> list[Rollout]:
-    for _ in range(steps):
+def collect(sides: list[Side], steps: int) -> Rollout:
+    """Plays `steps` decisions in every seat of all sides, which have as many each."""
+    seen, chosen, came = [], [], []
+    for t in range(steps):
         for s in sides:
-            s.catch_up()
-            s.play(s.choose())
-    return [s.take() for s in sides]
+            if t:
+                came.append(s.catch_up())
+            seen.append(s.view)
+            chosen.append(s.play())
+    came += [s.catch_up() for s in sides]
+    ends, others = zip(*came)
+    action, logp, chances = zip(*chosen)
+    net, device, last, other = sides[0].net, sides[0].device, Batch.cat([s.batch for s in sides]), join(others)
+    dealt = {}
+    if len(other["seat"]):
+        seats = len(sides[0].view["counts"])
+        at = np.concatenate([k * seats + o["seat"] for k, o in enumerate(others)])
+        # A run that is over gets past nothing more.
+        hopes = judge(net, Batch.of(other, device)).half().masked_fill(send(other["over"], device)[:, None], 0.0)
+        dealt = {"at": torch.from_numpy(at), "place": other["place"], "chances": hopes.cpu()}
+    return Rollout(
+        Batch.of(join(seen)), torch.cat(action).cpu(), torch.cat(logp).cpu(), {k: v.view(steps, -1) for k, v in join(ends).items()},
+        last.place.cpu(), torch.cat([*chances, judge(net, last).half()]).view(steps + 1, -1, J.PLACES).cpu(), dealt,
+    )
 
 
 def tables(plan: Plan, estimate: np.ndarray, first: int, record: float) -> list["J.Table"]:
@@ -211,17 +212,24 @@ def player(which: int, orders, rounds, plan: Plan, shape: Shape, estimate: np.nd
         rounds.put((which, played, kept, max(s.table.dealt() for s in sides), time.time() - t))
 
 
-def next_round(rounds, early: list[deque], alive) -> tuple:
-    """What all players played, in their order. One can be a round ahead of another: what it brings waits in `early`."""
-    while not all(early):
+def fetch(rounds, early: list[queue.Queue], device: torch.device) -> None:
+    """Takes what the players hand over to the GPU as it comes, while the learner is at work, into the queue of each."""
+    while True:
+        which, played, *rest = rounds.get()
+        early[which].put((played.to(device), *rest))
+
+
+def next_round(early: list[queue.Queue], alive) -> tuple:
+    """What all players played, in their order. One can be a round ahead of another."""
+    round_ = []
+    while len(round_) < len(early):
         try:
-            which, *round_ = rounds.get(timeout=10)
-            early[which].append(round_)
+            round_.append(early[len(round_)].get(timeout=10))
         except queue.Empty:
             if not alive():
-                raise SystemExit("a player's process has stopped")
-    played, kept, begun, seconds = zip(*(q.popleft() for q in early))
-    return sum(played, []), sum(kept, []), max(begun), max(seconds)
+                raise SystemExit("no more rounds come from the players")
+    played, kept, begun, seconds = zip(*round_)
+    return played, sum(kept, []), max(begun), max(seconds)
 
 
 @torch.no_grad()
@@ -232,16 +240,16 @@ def judge(net: Net, b: Batch) -> Tensor:
 
 
 class Lesson:
-    """What one side's rollout teaches the policy: every decision with its advantage. `best` is the furthest blind each
-    seat's run had faced when the rollout began, and in the end when it stopped."""
+    """What a rollout teaches the policy: every decision with its advantage. `best` is the furthest blind each seat's run had
+    faced when the rollout began, and in the end when it stopped."""
 
     def __init__(self, r: Rollout, best: Tensor, prizes: Tensor, plan: Plan) -> None:
         device = best.device
         over, won = (send(r.ends[k], device) for k in ("over", "won"))
         lost, (t, n) = over & ~won, over.shape
-        self.batch = Batch.of(r.seen, device)
-        places = torch.cat([self.batch.place, send(r.last["place"], device)]).view(t + 1, n)
-        place, chances = places[:-1], send(r.chances, device).float()
+        self.batch = r.seen
+        places = torch.cat([self.batch.place, r.last]).view(t + 1, n)
+        place, chances = places[:-1], r.chances.float()
         # A round takes some moves more, which are not to shorten what a decision sees of the run after it. How the round went
         # is mostly luck to those before its first move.
         playing, first = (self.batch.world[:, J.SPARE + k].view(t, n) > 0 for k in (0, 6))
@@ -255,7 +263,7 @@ class Lesson:
         luck = torch.zeros_like(said[1:])
         if r.dealt:
             # What a step brought, beyond the mean of all it might have brought, was luck.
-            at, there, hopes = (send(r.dealt[k], device) for k in ("at", "place", "chances"))
+            at, there, hopes = (r.dealt[k] for k in ("at", "place", "chances"))
             hopes, reached = hopes.float(), torch.maximum(faced[:-1].flatten()[at], there)
             others = value.paid(reached, prizes) + value.worth(hopes, there, reached, prizes)
             deals = deals.index_add(0, at, torch.ones_like(others))
@@ -266,21 +274,13 @@ class Lesson:
         self.advantage = value.advantages(lost, over, had[:-1], v[:-1], then.view(t, n), prizes, keep).flatten()
         # What the decisions teach about the chances to pass, as far as the runs have gone by now.
         self.got, self.past = (x.flatten(0, 1) for x in value.labels(value.survival(place, lost, over, said, trace, luck), place))
-        self.action, self.logp = send(r.action, device), send(r.logp, device)
+        self.action, self.logp = r.action, r.logp
 
 
 def cat(lessons: list[Lesson]) -> dict:
     out = {k: torch.cat([getattr(v, k) for v in lessons]) for k in ("advantage", "hope", "action", "logp", "got", "past")}
     out["batch"] = Batch.cat([v.batch for v in lessons])
     return out
-
-
-def step(net: nn.Module, opt: Optimizer, loss: Tensor, limit: float) -> Tensor:
-    opt.zero_grad()
-    loss.backward()
-    norm = torch.nn.utils.clip_grad_norm_(net.parameters(), limit)
-    opt.step()
-    return norm
 
 
 def sample(logp: Tensor, plan: Plan) -> tuple[Tensor, Tensor]:
@@ -292,7 +292,7 @@ def sample(logp: Tensor, plan: Plan) -> tuple[Tensor, Tensor]:
 
 
 def improve(net: Net, opt: Optimizer, d: dict, plan: Plan, entropy: float) -> dict:
-    """Learns from the newest decisions."""
+    """Learns from the newest decisions, by one step for all of them."""
     free = (d["batch"].offered.sum(-1) > 1).float()  # not where a run only stops
     playing = d["batch"].world[:, J.SPARE] > 0
     adv = torch.zeros_like(d["advantage"])
@@ -304,48 +304,35 @@ def improve(net: Net, opt: Optimizer, d: dict, plan: Plan, entropy: float) -> di
             x = d["advantage"][some]
             adv[some] = (x - x.mean()) / (x.std(correction=0) + 1e-8)
     kept, stands = sample(d["logp"], plan)
-    count = free * stands
+    count, probe = free * stands, d["batch"].take(kept[:2048])
+    weight = count / count[send(kept, adv.device)].sum().clamp_min(1)
 
     @torch.no_grad()
-    def policy_now(some: Tensor, exact: bool = False) -> Tensor:
-        with torch.autocast("cuda", torch.bfloat16, enabled=not exact):
-            return net(d["batch"].take(some))[0].log_softmax(-1)
+    def policy_now() -> Tensor:
+        # In full: rounded, a policy is 4e-4 away from itself, further than the smallest steps take it.
+        return net(probe)[0].log_softmax(-1)
 
-    before, size, probe = policy_now(kept), min(plan.minibatch, len(kept)), kept[:2048]
-    # Rounded, a policy is 4e-4 away from itself, further than the smallest steps take it.
-    begun = policy_now(probe, exact=True)
-    shops = torch.nonzero(~playing.cpu()[kept]).flatten()
-    more = [shops[torch.randperm(len(shops))] for _ in range(math.ceil(plan.passes) - 1)]
-    turns = torch.cat([torch.arange(len(kept)), *more])[: len(kept) + int((plan.passes - 1) * len(shops))]
-    turns = turns[torch.randperm(len(turns))]
-    sums, steps = torch.zeros(5, device=adv.device), 0
-    for first in range(0, len(turns) - size // 2, size):
-        turn = turns[first : first + size]
-        some = kept[turn]
+    before, sums = policy_now(), torch.zeros(3, device=adv.device)
+    opt.zero_grad()
+    for some in kept.split(plan.chunk):
         i = send(some, adv.device)
         with torch.autocast("cuda", torch.bfloat16):
             logits, passing = net(d["batch"].take(some))
-        logp_all = logits.log_softmax(-1)
-        logp, was = (x.gather(1, d["action"][i, None])[:, 0] for x in (logp_all, before[send(turn, adv.device)]))
-        w = count[i] / count[i].sum().clamp_min(1e-6)
-        # The policy that played this is an update behind. Steps are measured from the policy at hand, or every update would
-        # take back some of the last one; what was done counts by how much more or less likely it has become since.
-        since = was - d["logp"][i]
-        a = adv[i] * since.exp().clamp_max(2.0) * w
-        # An action that has become likely enough is pushed no further, but one that went the other way is brought back. So the
-        # layers learn by large steps, and what the policy does still changes little by little.
-        moved = (logp - was).exp()
-        policy = -torch.minimum(moved * a, moved.clamp(1 - plan.clip, 1 + plan.clip) * a).sum()
+        logp_all, w = logits.log_softmax(-1), weight[i]
+        logp = logp_all.gather(1, d["action"][i, None])[:, 0]
+        # The policy that played this is an update behind: what was done counts by how much more or less likely it is now.
+        since = logp.detach() - d["logp"][i]
+        policy = -(logp * adv[i] * since.exp().clamp_max(2.0) * w).sum()
         spread = -((logp_all.exp() * logp_all.clamp_min(-1e4)).sum(-1) * w).sum()
         # Weighing the few for many would make the chances noisier by a third: they are learned alike everywhere.
-        fate = value.passing_loss(passing, d["got"][i], d["past"][i]).mean()
-        norm = step(net, opt, policy - entropy * spread + plan.fate * fate, plan.grad)
-        sums += torch.stack([policy, spread, ((since.exp() - 1 - since) * w).sum(), norm, fate]).detach()
-        steps += 1
-    there = count[send(probe, adv.device)]
-    kl = (begun.exp() * (begun - policy_now(probe, exact=True)).nan_to_num(0.0)).sum(-1)
-    kl = (kl * there).sum() / there.sum().clamp_min(1)
-    return dict(zip(("policy", "entropy", "behind", "grad", "fate"), (sums / steps).tolist())) | {"kl": float(kl)}
+        fate = value.passing_loss(passing, d["got"][i], d["past"][i]).sum() / len(kept)
+        (policy - entropy * spread + plan.fate * fate).backward()
+        sums += torch.stack([spread, ((since.exp() - 1 - since) * w).sum(), fate]).detach()
+    norm = torch.nn.utils.clip_grad_norm_(net.parameters(), plan.grad)
+    opt.step()
+    there = count[send(kept[:2048], adv.device)]
+    kl = ((before.exp() * (before - policy_now()).nan_to_num(0.0)).sum(-1) * there).sum() / there.sum().clamp_min(1)
+    return dict(zip(("entropy", "behind", "fate", "grad", "kl"), torch.stack([*sums, norm, kl]).tolist()))
 
 
 @torch.no_grad()
@@ -395,8 +382,6 @@ def main() -> None:
         p.error(f"--extra names no decks: {', '.join(sorted(unknown))}")
     if plan.check_games <= 0 or plan.check_games % len(DECKS):
         p.error(f"--check-games takes a multiple of {len(DECKS)}: as many games on every deck")
-    if plan.passes < 1:
-        p.error("--passes goes from 1: every decision is learned from once")
     if not (0 < plan.sure <= 1 and 0 < plan.few <= 1):
         p.error("--sure and --few are shares above 0")
     args.out.mkdir(parents=True, exist_ok=True)
@@ -445,7 +430,10 @@ def main() -> None:
         for q in orders:
             q.put(order)
 
-    early = [deque() for _ in range(plan.players)]
+    # What they play goes to the GPU while the learner is still at the round before.
+    early = [queue.Queue() for _ in range(plan.players)]
+    loader = threading.Thread(target=fetch, args=(rounds, early, device), daemon=True)
+    loader.start()
 
     def keep(*names: str) -> None:
         # The players are up to two rounds ahead: in each, a seat begins one game a step at most.
@@ -457,7 +445,7 @@ def main() -> None:
     # Asked to stop, it finishes the update at hand and keeps what it has.
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
-    best = [torch.zeros(side, dtype=torch.long, device=device) for _ in range(plan.sides * plan.players)]
+    best = [torch.zeros(plan.sides * side, dtype=torch.long, device=device) for _ in range(plan.players)]
     quicken(net, average)
     # They have the next order before they are done with the last, so they never stand still: they play with weights an update old.
     play_on(done["update"])
@@ -467,7 +455,7 @@ def main() -> None:
         # A new optimizer begins with small steps.
         opt.set_lr(done["lr"] * min(1.0, (u + 1) / 20))
         t0 = time.time()
-        rollouts, blinds_played, begun, played = next_round(rounds, early, lambda: all(w.is_alive() for w in workers))
+        rollouts, blinds_played, begun, played = next_round(early, lambda: loader.is_alive() and all(w.is_alive() for w in workers))
         t1 = time.time()
         done["dealt"] = dealt + begun
         for r in blinds_played:
@@ -517,11 +505,8 @@ def main() -> None:
     for q in orders:
         q.put(None)
     until = time.time() + 60
-    while any(w.is_alive() for w in workers) and time.time() < until:
-        try:
-            rounds.get(timeout=1)
-        except queue.Empty:
-            pass
+    for w in workers:
+        w.join(max(until - time.time(), 0))
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 """What an exam claims, and which rounds an update learns from."""
 
 import queue
-from collections import deque
+import threading
 
 import pytest
 
@@ -28,11 +28,17 @@ def test_an_exam_keeps_off_the_games_trained_on(monkeypatch, capsys):
 
 def test_a_player_ahead_of_the_others_waits_for_them():
     """Every update learns from the same round of all players, whichever is done first."""
-    rounds, early = queue.Queue(), [deque(), deque()]
+
+    class Played(str):
+        def to(self, device) -> "Played":
+            return Played(f"{self} on {device}")
+
+    rounds, early = queue.Queue(), [queue.Queue(), queue.Queue()]
+    threading.Thread(target=train.fetch, args=(rounds, early, "GPU"), daemon=True).start()
     for which, turn in [(0, 0), (0, 1), (1, 0), (1, 1)]:
-        rounds.put((which, [f"played {which}.{turn}"], [f"kept {which}.{turn}"], 10 * turn + which, 1.0))
+        rounds.put((which, Played(f"{which}.{turn}"), [f"kept {which}.{turn}"], 10 * turn + which, 1.0))
     for turn in range(2):
-        played, kept, begun, _ = train.next_round(rounds, early, lambda: True)
-        assert played == [f"played {which}.{turn}" for which in range(2)]
+        played, kept, begun, _ = train.next_round(early, lambda: True)
+        assert list(played) == [f"{which}.{turn} on GPU" for which in range(2)]
         assert kept == [f"kept {which}.{turn}" for which in range(2)]
         assert begun == 10 * turn + 1

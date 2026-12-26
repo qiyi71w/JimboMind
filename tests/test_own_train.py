@@ -29,9 +29,10 @@ def test_the_learner_works_with_the_policy_that_played():
         with torch.autocast("cuda", torch.bfloat16):
             return net(b)[0].log_softmax(-1).gather(1, action[:, None])[:, 0]
 
-    for r in train.collect(sides, plan.steps):
-        lesson = train.Lesson(r, torch.zeros(32, dtype=torch.long, device=GPU), train.prize(1.0, GPU), plan)
-        assert torch.allclose(likely(lesson.batch, lesson.action), lesson.logp, atol=0.03)
+    r = train.collect(sides, plan.steps)
+    assert torch.equal(r.last, torch.cat([torch.from_numpy(s.table.observe()["place"]) for s in sides]))
+    lesson = train.Lesson(r.to(GPU), torch.zeros(64, dtype=torch.long, device=GPU), train.prize(1.0, GPU), plan)
+    assert torch.allclose(likely(lesson.batch, lesson.action), lesson.logp, atol=0.03)
     # Both kinds of decisions are among them: moves of a round, and the others.
     playing = lesson.batch.world[:, J.SPARE] > 0
     assert playing.any() and not playing.all()
