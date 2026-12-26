@@ -42,7 +42,8 @@ def main() -> None:
     p.add_argument("--first", type=int, required=True, help="seed index of the first game")
     p.add_argument("--games", type=int, default=12000)
     p.add_argument("--weights", default="net_average", choices=["net_average", "net"], help="the averaged weights, or the last ones")
-    p.add_argument("--deals", type=int, default=0, help="deals of what is hidden on which every move of a round is followed up")
+    p.add_argument("--deals", type=int, default=0,
+                   help="deals of what is hidden on which the moves of a round are followed up, those far behind on a quarter of them")
     args = p.parse_args()
     if args.games <= 0 or args.games % len(train.DECKS):
         p.error(f"--games takes a multiple of {len(train.DECKS)}: as many games on every deck")

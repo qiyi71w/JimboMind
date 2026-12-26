@@ -1566,7 +1566,7 @@ impl Player {
 					.filter(|p| p.1 == c.mask && (!five || p.0.count_ones() as usize == LONGEST));
 				moves.extend(with.map(|&(mask, _)| after_play(mask, c, &q, &frame, &shared, &mut draws)));
 			}
-		} else if at_once.is_none() && (chancy || weighs) {
+		} else if at_once.is_none() && (chancy || weighs || chad) {
 			for c in cores.iter() {
 				let last = |mask: u32| Move {
 					mask,
@@ -1605,8 +1605,8 @@ impl Player {
 			(true, true) => 4 * CHECKED,
 			(true, false) => 12 * CHECKED,
 		};
-		if guess || weighs && p.hands == 1 {
-			// Which jokers come first tells more than any estimate; and on the last hand one play has to clear the blind.
+		if guess || chad || weighs && p.hands == 1 {
+			// Which jokers or cards come first tells more than any estimate; and on the last hand one play has to clear the blind.
 			looks *= 2;
 		}
 		let mut found: Vec<(u32, f32)> = Vec::new();
@@ -2015,7 +2015,7 @@ impl InRound {
 	/// The moves worth a look in `view`, a round as the player may assume it (see [`assumed`]), the best-rated first: at
 	/// most `plays` that score different cards and as many `discards`. Where a play clears the blind for certain, all that
 	/// do, up to `plays` more, and half as many of the others: jokers may grow and money come in by what is played and
-	/// discarded before. With `deals`, they are rated by what can follow on that many of them (see [`Player::foresee`]).
+	/// discarded before. With `deals`, they are rated by what can follow on up to that many (see [`Player::foresee`]).
 	/// Also the chance to clear the blind by the best of them as rated at once.
 	pub fn options(
 		&mut self,
@@ -2034,7 +2034,7 @@ impl InRound {
 			// Where one play clears the blind for certain, all others that do.
 			let need = (view.blind.chips - view.round.chips) as f32;
 			let mine = w.cores.iter().find(|c| best.play && c.play == best.mask);
-			best.score = mine.map_or(best.score, |c| c.score);
+			best.score = mine.map_or(best.score, |c| c.score.max(best.score));
 			out.push(best);
 			let (spoils, dollar) = (Spoils::new(view), player.worth_of_a_dollar(view));
 			let won = 1.0 + dollar * spoils.hand * (view.round.hands_left as f32 - 1.0);
@@ -2424,6 +2424,23 @@ mod tests {
 		assert_eq!(player.decide(&g, 3, 0, &mut w).clear, 1.0);
 		g.blind.chips = 271.0;
 		assert!(player.decide(&g, 3, 0, &mut w).clear < 1.0);
+
+		// Of three jokers, what is called certain holds in any order, whichever they lie in: the flush does, the kings score 480
+		// where Joker comes last.
+		let mut g = against(BlindKind::FinalAcorn, &[Joker::Joker, Joker::Cavendish, Joker::Duo]);
+		hold(&mut g, [King, King, Two, Three, Five, Six, Eight, Ten], &[]);
+		for (i, c) in g.areas.hand.cards.iter_mut().enumerate() {
+			c.suit = if i == 1 { Suit::Clubs } else { Suit::Spades };
+		}
+		(g.round.hands_left, g.round.discards_left, g.blind.chips) = (1.0, 0.0, 550.0);
+		for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+			let mut g = g.clone();
+			g.areas.jokers = order.map(|k: usize| g.areas.jokers[k].clone()).to_vec();
+			let (offered, _) = InRound::new(1, false).options(&g, &player, &mut w, 24, 16, 0);
+			let clear = |hand: H| offered.iter().map(|c| c.m).find(|m| m.hand == hand.index()).map(|m| m.clear);
+			assert_eq!(clear(H::Flush), Some(1.0));
+			assert!(clear(H::Pair).unwrap() < 1.0, "{order:?}");
+		}
 	}
 
 	/// A joker that copies others copies for every play the one that helps it most, and goes back to where it was.
@@ -2512,6 +2529,8 @@ mod tests {
 			let mut moves = [Move { clear: 0.5, ..m }];
 			player.foresee(&g, &mut moves, &t, &luck, 1, 3, &mut w);
 			assert_eq!(moves[0].clear, 0.875);
+			// It is found on the last hand as well.
+			assert_eq!(player.decide(&g, 3, 0, &mut w).clear, 1.0);
 		}
 	}
 

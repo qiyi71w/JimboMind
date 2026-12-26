@@ -1001,13 +1001,12 @@ impl Scene<'_> {
 			}
 			let (mut then, _) = power(&trial, self.player, desk, self.luck);
 			if let Some((round, now)) = self.round {
-				let clears = now < 1.0 && !self.close && round.clears(&trial, self.player, &mut desk.work);
+				lay_out(&mut trial);
 				then.ahead[0] = self.now.ahead[0]
-					+ if clears {
-						1.0 - now
-					} else if self.close || now >= 1.0 {
-						lay_out(&mut trial);
+					+ if self.close || now >= 1.0 {
 						round.chance(&trial, self.player, &mut desk.work) - now
+					} else if round.clears(&trial, self.player, &mut desk.work) {
+						1.0 - now
 					} else {
 						0.0
 					};
@@ -1109,7 +1108,7 @@ pub struct Run {
 	/// Whether to work out what the blind at play comes to after a consumable is used, not only whether that clears it at
 	/// once: it takes as long as a decision, and wins more.
 	pub close: bool,
-	/// On how many deals of what is hidden to follow up every move of a round.
+	/// On how many deals of what is hidden to follow up the moves of a round, but for those far behind (see [`Player::foresee`]).
 	pub deals: usize,
 	memo: Memo,
 	/// The round at play.
@@ -2108,6 +2107,35 @@ mod tests {
 		}
 		assert!(sets.iter().all(|s| s & held.bits() == held.bits()), "{sets:?}");
 		assert!([1, 2].iter().all(|n| sets.iter().any(|s| s.count_ones() == *n)) && copies > 1, "{sets:?} {copies}");
+	}
+
+	/// A tarot that has a play clear the blind is said to, with the cards in the order they will be laid out in.
+	#[test]
+	fn a_tarot_that_clears_the_blind_is_said_to() {
+		use Rank::{Eight, Five, King, Six, Ten, Three, Two};
+		let mut g = Game::new_run("JUSTICE", Back::Red, Stake::Gold);
+		g.inject(Inject::Consumable {
+			card: Consumable::Tarot(Tarot::Justice),
+			edition: None,
+		});
+		g.step(Action::SelectBlind).unwrap();
+		for (i, (c, rank)) in g.areas.hand.cards.iter_mut().zip([King, King, Two, Three, Five, Six, Eight, Ten]).enumerate() {
+			(c.rank, c.suit) = (rank, Suit::ALL[i % 4]);
+		}
+		g.areas.hand.cards[1].enhancement = Enhancement::Mult;
+		(g.round.hands_left, g.round.discards_left) = (1.0, 0.0);
+		// The kings score (10 + 20) x (2 + 4), and twice that with the other one of glass behind this one, not before it.
+		g.blind.chips = 300.0;
+		let mut run = Run::new(g, 1);
+		run.advance(&player(), &mut Desk::default());
+		let gain = |card: usize| {
+			let act = run.view.acts.iter().find(|(_, a)| {
+				matches!(a, Act::Game(Action::UseConsumable { targets, .. }) if targets.bits() == 1 << card)
+			});
+			let k = usize::from(act.expect("offered").0) - VERBS;
+			run.view.tokens[k / 2].x[side(k % 2)][2 + LEVELS]
+		};
+		assert_eq!((gain(0), gain(7)), (1.0, 0.0));
 	}
 
 	/// The first shop of a run with strong hands and $50.

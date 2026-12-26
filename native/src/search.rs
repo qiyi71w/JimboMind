@@ -145,8 +145,9 @@ impl Player {
 		better.max_by(|a, b| a.0.total_cmp(&b.0)).map_or(own, |(_, t)| t).m
 	}
 
-	/// Rates the `moves` of `view`, a round as the player may assume it, again: by the best that can follow each on as many
-	/// sampled `deals` of what is hidden. The rating it had counts as one deal more. `t` are the scores in `view`.
+	/// Rates the `moves` of `view`, a round as the player may assume it, again: by the best that can follow each on sampled
+	/// deals of what is hidden, all moves on a quarter of the `deals` and those that may still be the best on the rest. The
+	/// rating it had counts as one deal more. `t` are the scores in `view`.
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn foresee(
 		&self,
