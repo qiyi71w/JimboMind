@@ -205,6 +205,19 @@ def player(which: int, orders, rounds, plan: Plan, shape: Shape, estimate: np.nd
         rounds.put((which, played, kept, max(s.table.dealt() for s in sides), time.time() - t))
 
 
+def next_round(rounds, early: list[deque], alive) -> tuple:
+    """What all players played, in their order. One can be a round ahead of another: what it brings waits in `early`."""
+    while not all(early):
+        try:
+            which, *round_ = rounds.get(timeout=10)
+            early[which].append(round_)
+        except queue.Empty:
+            if not alive():
+                raise SystemExit("a player's process has stopped")
+    played, kept, begun, seconds = zip(*(q.popleft() for q in early))
+    return sum(played, []), sum(kept, []), max(begun), max(seconds)
+
+
 @torch.no_grad()
 def judge(net: Net, b: Batch) -> Tensor:
     """The chances to pass each blind from every decision of `b`."""
@@ -414,18 +427,6 @@ def main() -> None:
 
     early = [deque() for _ in range(plan.players)]
 
-    def next_round() -> tuple:
-        """What all players played, in their order. One can be a round ahead of another: what it brings early waits."""
-        while not all(early):
-            try:
-                which, *round_ = rounds.get(timeout=10)
-                early[which].append(round_)
-            except queue.Empty:
-                if not all(w.is_alive() for w in workers):
-                    raise SystemExit("a player's process has stopped")
-        played, kept, begun, seconds = zip(*(q.popleft() for q in early))
-        return sum(played, []), sum(kept, []), max(begun), max(seconds)
-
     def keep(*names: str) -> None:
         # The players are up to two rounds ahead: in each, a seat begins one game a step at most.
         ahead = done | {"dealt": done["dealt"] + 2 * plan.steps * side}
@@ -446,7 +447,7 @@ def main() -> None:
         # A new optimizer begins with small steps.
         opt.set_lr(done["lr"] * min(1.0, (u + 1) / 20))
         t0 = time.time()
-        rollouts, blinds_played, begun, played = next_round()
+        rollouts, blinds_played, begun, played = next_round(rounds, early, lambda: all(w.is_alive() for w in workers))
         t1 = time.time()
         done["dealt"] = dealt + begun
         for r in blinds_played:
