@@ -6,7 +6,7 @@
 use std::sync::LazyLock;
 
 use sim::actions::forced_mask;
-use sim::card::{Card, Forced, SuitTest};
+use sim::card::{Card, CardLike, Forced, SuitTest};
 use sim::data::{Back, BlindKind, Edition, Enhancement, HandType, HandType as H, Joker, Rank, Seal, Suit};
 use sim::game::{Phase, Scratch};
 use sim::hand_eval::{self, EvalFlags};
@@ -1210,16 +1210,22 @@ pub fn undrawn(g: &Game) -> impl Iterator<Item = &PlayingCard> {
 	g.areas.deck.iter().chain(g.areas.discard.iter().filter(|c| c.wheel_flipped))
 }
 
-/// Deals all anew that the player cannot see in `g`. What The Mark has lie face down is known to be a face card.
+/// Deals all anew that the player cannot see in `g`.
 pub fn redeal(g: &mut Game, seed: &str) {
 	g.resample_hidden(seed);
+	let mut r = Xorshift::new(seed.bytes().fold(0, |h, b| splitmix64(h ^ u64::from(b))));
+	mark(g, &mut r);
+	retarget(g, &mut r);
+}
+
+/// What The Mark has lie face down is known to be a face card.
+fn mark(g: &mut Game, r: &mut Xorshift) {
 	// With Pareidolia every card is one.
 	let all = g.areas.jokers.iter().any(|c| c.is_active_joker(Joker::Pareidolia));
 	if all || !g.blind.active(BlindKind::Mark) {
 		return;
 	}
 	let face = |c: &PlayingCard| c.is_face_from_boss(false);
-	let mut r = Xorshift::new(seed.bytes().fold(0, |h, b| splitmix64(h ^ u64::from(b))));
 	let a = &mut g.areas;
 	let hand = a.hand.cards.iter_mut().filter(|c| c.core.face_down);
 	for slot in hand.chain(a.discard.iter_mut().filter(|c| c.wheel_flipped)).filter(|c| !face(c)) {
@@ -1229,6 +1235,35 @@ pub fn redeal(g: &mut Game, seed: &str) {
 		std::mem::swap(slot, card);
 		std::mem::swap(&mut slot.core.face_down, &mut card.core.face_down);
 		std::mem::swap(&mut slot.wheel_flipped, &mut card.wheel_flipped);
+	}
+}
+
+/// What The Idol, Mail-In Rebate, Castle and Ancient Joker ask for this round is told by these jokers alone: none is in sight,
+/// none has told it.
+fn retarget(g: &mut Game, r: &mut Xorshift) {
+	let a = &g.areas;
+	let told = |j: Joker| {
+		let row = a.shop_jokers.iter().chain(&a.pack_cards).filter_map(CardLike::as_card);
+		a.jokers.iter().chain(row).any(|c| c.is_joker(j))
+	};
+	let [idol, mail, castle, ancient] = [Joker::Idol, Joker::Mail, Joker::Castle, Joker::Ancient].map(told);
+	let cards = || a.deck.iter().chain(&a.hand.cards).chain(&a.discard).filter(|c| !c.is_stone());
+	let n = cards().count().max(1);
+	let mut any = || cards().nth(r.below(n)).map_or((Rank::Ace, Suit::Spades), |c| (c.rank, c.suit));
+	let (wanted, posted, stacked) = (any(), any(), any());
+	let round = &mut g.round;
+	if !idol {
+		let card = &mut round.idol_card;
+		(card.rank, card.suit, card.id) = (wanted.0, wanted.1, Some(wanted.0));
+	}
+	if !mail {
+		(round.mail_rank.rank, round.mail_rank.id) = (posted.0, Some(posted.0));
+	}
+	if !castle {
+		round.castle_suit = stacked.1;
+	}
+	if !ancient {
+		round.ancient_suit = Suit::ALL[r.below(Suit::ALL.len())];
 	}
 }
 

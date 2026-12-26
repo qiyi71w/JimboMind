@@ -51,7 +51,7 @@ impl Seat {
 		}
 	}
 
-	/// Whether nothing is left to play: a copy that was only to play out a round is done with it (see [`Table::branch`]).
+	/// Whether nothing is left to play: a copy is done when its round is over (see [`Table::branch`]).
 	fn done(&self) -> bool {
 		self.idle || self.run.once && self.run.fought
 	}
@@ -344,9 +344,9 @@ impl Table {
 		tell(py, &ends)
 	}
 
-	/// Copies of the runs in `seats`, each after one of the `actions` of the round it is in, with all that is hidden dealt anew by
-	/// one of the `seeds` before: a table that only plays these rounds out, and what the first step came to, as told by `step`. A
-	/// copy whose round is over shows what the run faces then once more, and nothing after that.
+	/// Copies of the runs in `seats`, each after one of the `actions` it offers, with all that is hidden dealt anew by one of the
+	/// `seeds` before: a table that only plays out the rounds they are in, or else the next ones, and what the first step came to,
+	/// as told by `step`. A copy whose round is over shows what the run faces then once more, and nothing after that.
 	fn branch<'py>(
 		&self,
 		py: Python<'py>,
@@ -358,12 +358,12 @@ impl Table {
 		if actions.len() != seats.len() || seeds.len() != seats.len() {
 			return Err(PyValueError::new_err("one action and one seed per copy"));
 		}
-		let from = |i: i64| usize::try_from(i).ok().and_then(|i| self.seats.get(i));
-		let can = |i: i64, a: i64| {
-			from(i).is_some_and(|s| !s.idle && s.run.in_round() && s.run.view.offered().any(|k| k as i64 == a))
+		let offers = |i: i64, a: i64| {
+			let seat = usize::try_from(i).ok().and_then(|i| self.seats.get(i));
+			seat.is_some_and(|s| !s.idle && s.run.view.offered().any(|k| k as i64 == a))
 		};
-		if let Some((i, a)) = seats.iter().zip(actions).find(|&(&i, &a)| !can(i, a)) {
-			return Err(PyValueError::new_err(format!("seat {i} is in no round that offers action {a}")));
+		if let Some((i, a)) = seats.iter().zip(actions).find(|&(&i, &a)| !offers(i, a)) {
+			return Err(PyValueError::new_err(format!("seat {i}: action {a} is not offered")));
 		}
 		let copies: Vec<Seat> = py.detach(|| {
 			(seats.par_iter().zip(actions).zip(seeds))

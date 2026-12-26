@@ -1180,7 +1180,7 @@ pub struct Run {
 	pub close: bool,
 	/// On how many deals of what is hidden to follow up the moves of a round, but for those far behind (see [`Player::foresee`]).
 	pub deals: usize,
-	/// Whether only the round at play is played out. What comes after it is told plainly: nobody chooses there.
+	/// Whether only the round at play, or else the next, is played out. What comes after it is told plainly: nobody chooses there.
 	pub once: bool,
 	memo: Memo,
 	/// The round at play.
@@ -1241,8 +1241,8 @@ impl Run {
 		run
 	}
 
-	/// A copy of the run after the action `index` of the round it is in, with all that is hidden dealt anew by `seed` before.
-	/// Only that round is to be played out.
+	/// A copy of the run after the action `index`, with all that is hidden dealt anew by `seed` before. Only the round at play, or
+	/// else the next, is to be played out.
 	pub fn branch(&self, index: usize, seed: u64, player: &Player, desk: &mut Desk) -> Run {
 		let mut run = self.dealt_anew(seed);
 		(run.pause, run.plain, run.once) = (true, false, true);
@@ -1252,10 +1252,6 @@ impl Run {
 		run.apply(act, desk);
 		run.advance(player, desk);
 		run
-	}
-
-	pub fn in_round(&self) -> bool {
-		self.round.is_some()
 	}
 
 	/// How often to deal again what the `act` leads to, where chance decides that: the cards of a round, a new shop, a pack,
@@ -2079,6 +2075,34 @@ mod tests {
 		other
 	}
 
+	/// The run where `run` is with another hidden state, the `n`th: what lies unseen, and what jokers that nobody shows ask for.
+	fn unseen(run: &Run, n: usize, player: &Player, desk: &mut Desk) -> Run {
+		let mut other = twin(run);
+		let g = &mut other.game;
+		g.resample_hidden(&format!("again{n}"));
+		let shown = |j: Joker| {
+			let a = &run.game.areas;
+			let row = a.shop_jokers.iter().chain(&a.pack_cards).filter_map(CardLike::as_card);
+			a.jokers.iter().chain(row).any(|c| c.is_joker(j))
+		};
+		let (suit, rank) = (Suit::ALL[n % 4], Rank::ALL[n % 13]);
+		if !shown(Joker::Ancient) {
+			g.round.ancient_suit = suit;
+		}
+		if !shown(Joker::Castle) {
+			g.round.castle_suit = suit;
+		}
+		if !shown(Joker::Mail) {
+			(g.round.mail_rank.rank, g.round.mail_rank.id) = (rank, Some(rank));
+		}
+		if !shown(Joker::Idol) {
+			let idol = &mut g.round.idol_card;
+			(idol.rank, idol.suit, idol.id) = (rank, suit, Some(rank));
+		}
+		other.look(player, desk);
+		other
+	}
+
 	/// The view states nothing the player cannot see: it stays the same when the hidden state is dealt again and
 	/// when the round targets of jokers nobody shows change.
 	#[test]
@@ -2088,21 +2112,7 @@ mod tests {
 			wander(seed as u64, back, |run, player, desk| {
 				n += 1;
 				deepest = deepest.max(run.game.run.ante);
-				let mut other = twin(run);
-				let g = &mut other.game;
-				g.resample_hidden(&format!("again{n}"));
-				let shown = |j: Joker| {
-					let a = &run.game.areas;
-					let row = a.shop_jokers.iter().chain(&a.pack_cards).filter_map(CardLike::as_card);
-					a.jokers.iter().chain(row).any(|c| c.is_joker(j))
-				};
-				if !shown(Joker::Ancient) {
-					g.round.ancient_suit = Suit::ALL[n % 4];
-				}
-				if !shown(Joker::Castle) {
-					g.round.castle_suit = Suit::ALL[n % 4];
-				}
-				other.look(player, desk);
+				let other = unseen(run, n, player, desk);
 				assert_eq!(run.view.global, other.view.global, "{back:?} decision {n}");
 				assert_eq!(run.view.tokens.len(), other.view.tokens.len());
 				for (a, b) in run.view.tokens.iter().zip(&other.view.tokens) {
@@ -2114,30 +2124,30 @@ mod tests {
 		assert!(n > 1000 && deepest >= 4, "{n} decisions, ante {deepest}");
 	}
 
-	/// Nor do the copies that play a round out know more than the player: whatever is really hidden, they come to the same.
+	/// Nor do the copies that are played on know more than the player: whatever is really hidden, they come to the same.
 	#[test]
 	fn a_branch_ignores_the_hidden_state() {
 		let (mut n, mut ended) = (0, 0);
 		for (seed, back) in Back::simulated().enumerate() {
 			wander(100 + seed as u64, back, |run, player, desk| {
-				if !run.in_round() {
-					return;
-				}
 				n += 1;
-				let mut other = twin(run);
-				other.game.resample_hidden(&format!("again{n}"));
-				other.look(player, desk);
+				let other = unseen(run, n, player, desk);
 				let index = run.view.offered().nth(n % run.view.acts.len()).unwrap();
 				let a = run.branch(index, n as u64, player, desk);
 				let b = other.branch(index, n as u64, player, desk);
 				ended += usize::from(a.fought);
 				let state = |r: &Run| (r.over, r.fought, r.game.round.chips, r.game.run.dollars, r.view.global);
 				assert_eq!(state(&a), state(&b), "{back:?} decision {n}");
+				let asked = |r: &Run| {
+					let r = &r.game.round;
+					(r.ancient_suit, r.castle_suit, r.mail_rank, r.idol_card)
+				};
+				assert_eq!(asked(&a), asked(&b), "{back:?} decision {n}");
 				let tokens = |r: &Run| r.view.tokens.iter().map(|t| (t.id, t.area, t.x)).collect::<Vec<_>>();
 				assert_eq!(tokens(&a), tokens(&b), "{back:?} decision {n}");
 			});
 		}
-		assert!(n > 500 && ended > 50 && ended < n, "{ended} of {n}");
+		assert!(n > 1000 && ended > 50 && ended < n, "{ended} of {n}");
 	}
 
 	/// What Vampire on sale would score with stays the same whatever lies under the stones.
