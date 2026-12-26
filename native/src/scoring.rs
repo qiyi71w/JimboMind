@@ -201,7 +201,7 @@ fn needs(j: Joker) -> Option<(HandType, Gain)> {
 
 impl<'a> Table<'a> {
 	/// The table of `g` with the jokers in the `order` of their ids, as they lie if it is empty, and its draws from `luck`.
-	/// Without `chances` every chance effect fails.
+	/// Without `chances` every chance effect fails; what Misprint adds is drawn all the same.
 	pub fn new(g: &'a Game, order: &[u32], luck: &'a PseudoRandom, chances: bool) -> Table<'a> {
 		use Joker as J;
 		let mut jokers: Vec<&Card> = g.areas.jokers.iter().collect();

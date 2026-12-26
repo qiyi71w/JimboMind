@@ -34,11 +34,12 @@ def test_a_player_ahead_of_the_others_waits_for_them():
             return Played(f"{self} on {device}")
 
     rounds, early = queue.Queue(), [queue.Queue(), queue.Queue()]
-    threading.Thread(target=train.fetch, args=(rounds, early, "GPU"), daemon=True).start()
+    loader = threading.Thread(target=train.fetch, args=(rounds, early, "GPU"), daemon=True)
+    loader.start()
     for which, turn in [(0, 0), (0, 1), (1, 0), (1, 1)]:
         rounds.put((which, Played(f"{which}.{turn}"), [f"kept {which}.{turn}"], 10 * turn + which, 1.0))
     for turn in range(2):
-        played, kept, begun, _ = train.next_round(early, lambda: True)
+        played, kept, begun, _ = train.next_round(early, loader.is_alive)
         assert list(played) == [f"{which}.{turn} on GPU" for which in range(2)]
         assert kept == [f"kept {which}.{turn}" for which in range(2)]
         assert begun == 10 * turn + 1
