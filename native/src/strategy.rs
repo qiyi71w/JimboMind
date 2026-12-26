@@ -2298,7 +2298,8 @@ mod tests {
 				let &(index, _) = run.view.acts.iter().find(|(_, act)| which(act)).expect("offered");
 				let copy = run.branch(usize::from(index), deal, &player(), &mut Desk::default());
 				let a = &copy.game.areas;
-				let cards: Vec<PlayingCard> = a.deck.iter().chain(&a.hand.cards).copied().collect();
+				let cards: Vec<PlayingCard> = a.deck.iter().chain(&a.hand.cards).chain(&a.discard).copied().collect();
+				assert!(n > 0 || cards.iter().any(|c| !c.is_stone()), "the tarot bares a card");
 				(cards, shown(&copy))
 			};
 			for deal in 0..3 {
