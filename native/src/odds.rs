@@ -2059,13 +2059,15 @@ impl InRound {
 		let Work { scratch, picks, cores, .. } = w;
 		selections(view, picks, cores);
 		// What helps when it is thrown along, the first of it most: for Blackboard what is not black, for Raised Fist the lowest
-		// cards. With both of them that is the former and then the latter, or the latter alone.
+		// cards. With both of them that is the former and then the latter, or the latter alone. Where only five cards count, any
+		// others fill up.
+		let fill = fist || view.blind.active(BlindKind::Psychic);
 		let smeared = view.areas.eval_flags().smeared;
 		let black = |c: &PlayingCard| [Suit::Spades, Suit::Clubs].iter().any(|&s| c.is_suit(s, SuitTest::Flush, smeared));
 		let rank = |c: &PlayingCard| c.effective_rank().map_or(u8::MAX, |r| r.id());
 		let idle = |board: bool| {
 			let all = hand.iter().take(POSITIONS).enumerate().map(|(i, c)| (!board || black(c), rank(c), 1u32 << i));
-			let mut cards: Vec<_> = all.filter(|x| fist || !x.0).collect();
+			let mut cards: Vec<_> = all.filter(|x| fill || !x.0).collect();
 			cards.sort_unstable();
 			cards
 		};
@@ -2083,11 +2085,11 @@ impl InRound {
 		let mut seen = [false; KINDS];
 		cores.sort_by_cached_key(|c| std::mem::replace(&mut seen[c.hand], true));
 		cores.iter().filter(|c| part.is_none_or(|p| c.play & p != 0)).take(SCORED).any(|c| {
-			let free = LONGEST - c.play.count_ones() as usize;
+			let free = LONGEST - c.mask.count_ones() as usize;
 			enough(c.play)
 				|| along.iter().any(|cards| {
-					let mut mask = c.play;
-					cards.iter().filter(|x| c.play & x.2 == 0).take(free).any(|x| {
+					let mut mask = c.mask;
+					cards.iter().filter(|x| c.mask & x.2 == 0).take(free).any(|x| {
 						mask |= x.2;
 						enough(mask)
 					})
@@ -2616,6 +2618,18 @@ mod tests {
 		for (need, enough) in [(840.0, true), (841.0, false)] {
 			g.blind.chips = need;
 			assert_eq!((round.clears(&g, None, &mut w), player.decide(&g, 3, 0, &mut w).clear == 1.0), (enough, enough));
+		}
+
+		// The Psychic wants five cards: the red ones among them, with black ones where those are too few.
+		for red in [&[5, 6, 7][..], &[7]] {
+			let mut g = against(BlindKind::Psychic, &[Joker::Blackboard]);
+			hold(&mut g, [King, King, Two, Three, Five, Seven, Eight, Ten], red);
+			(g.round.hands_left, g.round.discards_left) = (1.0, 0.0);
+			for (need, enough) in [(180.0, true), (181.0, false)] {
+				g.blind.chips = need;
+				let sure = player.decide(&g, 3, 0, &mut w).clear == 1.0;
+				assert_eq!((round.clears(&g, None, &mut w), sure), (enough, enough), "{red:?}");
+			}
 		}
 
 		// Hanging Chad has the first king score three times. While the two is held that had better be the one with more mult; with
