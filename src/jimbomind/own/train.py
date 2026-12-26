@@ -338,7 +338,7 @@ def check(
     net: Net, estimate: np.ndarray, games: int, device: torch.device, first: int = CHECK_SEEDS, seats: int = 1500, deals: int = 0
 ) -> dict:
     """Plays fixed games by the best-rated action, as many on every deck: wins and games per deck, the mean of the decks'
-    win rates, and the mean blind reached. With `deals`, every move of a round is followed up on that many of them."""
+    win rates, and the mean blind reached. With `deals`, the moves of a round that may be the best are followed up on that many."""
     table = J.Table(min(seats, games), estimate, first, DECKS, games=games, deals=deals)
     wins, played, places = np.zeros(len(DECKS), int), np.zeros(len(DECKS), int), []
     left = games

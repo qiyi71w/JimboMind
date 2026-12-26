@@ -64,13 +64,15 @@ const LURES: [TagKind; 10] = [
 ];
 const LURED: i32 = 2;
 
-/// The money the `tag` of a skipped blind pays at once.
+/// The money the `tag` of a skipped blind pays at once, and again for every Double Tag held.
 fn pays(g: &Game, tag: TagKind) -> f64 {
-	match tag {
-		TagKind::Skip => 5.0 * (g.run.skips + 1.0),
-		TagKind::Economy => g.run.dollars.clamp(0.0, 40.0),
-		_ => 0.0,
-	}
+	let held = g.tags.held.iter().filter(|t| t.kind == TagKind::Double).count();
+	let after = (0..=held).fold(g.run.dollars, |dollars, _| match tag {
+		TagKind::Skip => dollars + 5.0 * (g.run.skips + 1.0),
+		TagKind::Economy => dollars + dollars.clamp(0.0, 40.0),
+		_ => dollars,
+	});
+	after - g.run.dollars
 }
 
 /// Ways a decision was come to: by nothing before it, by a verb in one of four phases, by either action on a token.
@@ -1075,8 +1077,9 @@ impl Scene<'_> {
 	/// without those can score otherwise than before, too.
 	fn touched(&self, act: Act, after: &Game) -> u32 {
 		let (index, targets) = match act {
-			Act::Game(Action::UseConsumable { index, targets }) => (index, targets),
+			Act::Game(Action::UseConsumable { index, targets }) if targets.len() > 0 => (index, targets),
 			Act::Copy { index, from, .. } => (index, CardMask::from_bits(1 << from)),
+			// A level raised and money made count for any play.
 			_ => return u32::MAX,
 		};
 		let g = self.g;
@@ -1084,7 +1087,9 @@ impl Scene<'_> {
 		let steel = |c: &PlayingCard| c.enhancement == Enhancement::Steel;
 		let used = g.areas.consumables[usize::from(index)].kind;
 		let (before, hand) = (&g.areas.hand.cards, &after.areas.hand.cards);
-		if used == Kind::Tarot(Tarot::Chariot) || g.areas.jokers.iter().any(counts) || before.iter().any(steel) {
+		// Some jokers count the cards that come to the deck or leave it.
+		let others = used == Kind::Tarot(Tarot::Chariot) || before.len() != hand.len();
+		if others || g.areas.jokers.iter().any(counts) || before.iter().any(steel) {
 			return u32::MAX;
 		}
 		let same = |c: &PlayingCard| before.iter().position(|b| b.core.id == c.core.id).is_some_and(|i| !targets.contains(i));
@@ -1107,7 +1112,7 @@ impl Scene<'_> {
 			if let Some((round, now)) = self.round {
 				lay_out(&mut trial);
 				let part = (!self.close && now < 1.0).then(|| self.touched(act, &trial));
-				let chance = if round.clears(&trial, self.player, part, &mut desk.work) {
+				let chance = if round.clears(&trial, part, &mut desk.work) {
 					1.0
 				} else if self.close || now >= 1.0 {
 					round.chance(&trial, self.player, &mut desk.work)
@@ -1769,8 +1774,7 @@ impl Run {
 			let can = phase == Phase::BlindSelect
 				&& g.blind_select.on_deck == Some(slot)
 				&& g.run.ante <= LURED
-				&& LURES.contains(&tag)
-				&& legal(Action::SkipBlind);
+				&& LURES.contains(&tag);
 			if can {
 				scene.effect(Act::Game(Action::SkipBlind), -pays(g, tag), false, desk, &mut x[side(0)]);
 			}
@@ -2058,7 +2062,7 @@ mod tests {
 	use super::*;
 	use crate::odds::Estimate;
 	use sim::Stake;
-	use sim::data::{ALL_BLINDS, ALL_JOKERS, Back, Seal};
+	use sim::data::{ALL_BLINDS, ALL_JOKERS, Back, Planet, Seal};
 	use sim::inject::{Consumable, Inject};
 	use sim::rng::Xorshift;
 
@@ -2272,33 +2276,47 @@ mod tests {
 		assert!(copies > 1, "{copies}");
 	}
 
-	/// A tarot that has a play clear the blind is said to, with the cards in the order they will be laid out in.
+	/// A consumable that has a play clear the blind is said to: by the cards it changes, in the order they are played in, or by
+	/// the level it raises, and with all that jokers make of it.
 	#[test]
-	fn a_tarot_that_clears_the_blind_is_said_to() {
-		use Rank::{Eight, Five, King, Six, Ten, Three, Two};
-		let mut g = Game::new_run("JUSTICE", Back::Red, Stake::Gold);
-		g.inject(Inject::Consumable {
-			card: Consumable::Tarot(Tarot::Justice),
-			edition: None,
-		});
-		g.step(Action::SelectBlind).unwrap();
-		for (i, (c, rank)) in g.areas.hand.cards.iter_mut().zip([King, King, Two, Three, Five, Six, Eight, Ten]).enumerate() {
-			(c.rank, c.suit) = (rank, Suit::ALL[i % 4]);
-		}
-		g.areas.hand.cards[1].enhancement = Enhancement::Mult;
-		(g.round.hands_left, g.round.discards_left) = (1.0, 0.0);
-		// The kings score (10 + 20) x (2 + 4), and twice that with the other one of glass behind this one, not before it.
-		g.blind.chips = 300.0;
-		let mut run = Run::new(g, 1);
-		run.advance(&player(), &mut Desk::default());
-		let gain = |card: usize| {
-			let act = run.view.acts.iter().find(|(_, a)| {
-				matches!(a, Act::Game(Action::UseConsumable { targets, .. }) if targets.bits() == 1 << card)
-			});
-			let k = usize::from(act.expect("offered").0) - VERBS;
+	fn a_consumable_that_clears_the_blind_is_said_to() {
+		use Rank::{Eight, Five, Jack, King, Six, Ten, Three, Two};
+		// What using `card` on the positions `on` adds to the chance to clear the blind with a pair of `rank` as the last hand.
+		let gain = |jokers: &[Joker], card: Consumable, on: u32, rank: Rank, second: Enhancement, need: f64| {
+			let mut g = Game::new_run("GAIN", Back::Red, Stake::Gold);
+			for &joker in jokers {
+				g.inject(Inject::joker(joker));
+			}
+			g.inject(Inject::Consumable { card, edition: None });
+			g.step(Action::SelectBlind).unwrap();
+			for (i, (c, rank)) in g.areas.hand.cards.iter_mut().zip([rank, rank, Two, Three, Five, Six, Eight, Ten]).enumerate() {
+				(c.rank, c.suit) = (rank, Suit::ALL[i % 4]);
+			}
+			g.areas.hand.cards[1].enhancement = second;
+			(g.round.hands_left, g.round.discards_left, g.blind.chips) = (1.0, 0.0, need);
+			let mut run = Run::new(g, 1);
+			run.advance(&player(), &mut Desk::default());
+			let used = |a: &Act| matches!(a, Act::Game(Action::UseConsumable { targets, .. }) if targets.bits() == on);
+			let k = usize::from(run.view.acts.iter().find(|(_, a)| used(a)).expect("offered").0) - VERBS;
 			run.view.tokens[k / 2].x[side(k % 2)][2 + LEVELS]
 		};
-		assert_eq!((gain(0), gain(7)), (1.0, 0.0));
+		let (justice, strength) = (Consumable::Tarot(Tarot::Justice), Consumable::Tarot(Tarot::Strength));
+		let (plain, mult) = (Enhancement::Base, Enhancement::Mult);
+		for (jokers, card, on, rank, second, most) in [
+			// (10 + 20) x (2 + 4) x 2, with the glass card behind the other one.
+			(&[][..], justice, 0b1, King, mult, 360.0),
+			// The first card scores three times: (10 + 40) x 2 x 2 x 2 x 2, and (10 + 40) x (2 + 12) x 2.
+			(&[Joker::HangingChad], justice, 0b1, King, plain, 800.0),
+			(&[Joker::HangingChad], justice, 0b1, King, mult, 1400.0),
+			// Two queens: (10 + 20) x 2 x 2 x 2.
+			(&[Joker::Triboulet], strength, 0b11, Jack, plain, 240.0),
+			// (25 + 20) x 3.
+			(&[], Consumable::Planet(Planet::Mercury), 0, King, plain, 135.0),
+		] {
+			let gains = [most, most + 1.0].map(|need| gain(jokers, card, on, rank, second, need));
+			assert_eq!(gains, [1.0, 0.0], "{card:?} with {jokers:?}");
+		}
+		assert_eq!(gain(&[], justice, 0b1000_0000, King, mult, 300.0), 0.0);
 	}
 
 	/// Luchador, sold against The Wall, ends the round where half of what the boss asks for is scored: what comes after is no
@@ -2522,6 +2540,25 @@ mod tests {
 		assert_eq!(run.game.flow.phase, Phase::Round);
 		for run in [first([TagKind::Voucher, TagKind::Investment], 1), first([TagKind::Investment; 2], 3)] {
 			assert_eq!((run.game.flow.phase, skip(&run)), (Phase::Round, None));
+		}
+		// Every Double Tag held has it paid again.
+		for (tag, held, paid) in [(TagKind::Economy, 0, 10.0), (TagKind::Economy, 1, 30.0), (TagKind::Skip, 0, 5.0), (TagKind::Skip, 2, 15.0)] {
+			let mut run = first([tag; 2], 1);
+			for id in 0..held {
+				run.game.tags.held.push(sim::game::Tag {
+					kind: TagKind::Double,
+					triggered: false,
+					orbital_hand: None,
+					id: 100 + id,
+				});
+			}
+			run.game.run.dollars = 10.0;
+			run.look(&player(), &mut Desk::default());
+			let index = skip(&run).expect("the small blind can be skipped");
+			let stated = run.view.tokens[(index - VERBS) / 2].x[side(0)][2 + LEVELS + AHEAD + 1];
+			let mut after = run.game.clone();
+			after.step(Action::SkipBlind).unwrap();
+			assert_eq!((after.run.dollars - 10.0, stated), (paid, paid as f32 / 10.0), "{tag:?} with {held}");
 		}
 	}
 

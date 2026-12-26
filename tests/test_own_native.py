@@ -137,6 +137,8 @@ def test_a_blind_is_skipped_as_often_as_the_gate_says_and_the_rest_is_shared_as_
         pytest.skip("states go to the GPU")
     device = torch.device("cuda")
     net = Net(Shape(32, 1, 2)).to(device)
+    for p in net.parameters():
+        torch.nn.init.normal_(p, std=0.1)
     batch = Batch.of(J.Table(500, weights, 6000, DECKS).observe(), device)
     whose = torch.repeat_interleave(torch.arange(500), batch.counts).to(device)
     tags = batch.offered.new_zeros(500, J.ACTIONS)
@@ -145,14 +147,22 @@ def test_a_blind_is_skipped_as_often_as_the_gate_says_and_the_rest_is_shared_as_
     skips = batch.offered & tags
     some = skips.any(-1)
     assert 50 < some.sum() < 450
-    with torch.no_grad():
-        for bias in (-2.0, 1.0):
-            net.skip.bias.fill_(bias)
+    batch.offered[some, 1] = True  # as if there were more to do than to play or to skip
+    net.skip.weight.data.zero_()
+    shares = []
+    for bias in (-2.0, 1.0):
+        net.skip.bias.data.fill_(bias)
+        with torch.no_grad():
             chances = net(batch)[0].softmax(-1)
-            assert torch.allclose(chances[skips], torch.full_like(chances[skips], bias).sigmoid(), atol=1e-4)
-            rest = chances.masked_fill(skips, 0.0) / chances.masked_fill(skips, 0.0).sum(-1, keepdim=True)
-            before = rest if bias < 0 else before
-            assert torch.allclose(rest, before, atol=1e-4)
+        assert torch.allclose(chances[skips], torch.full_like(chances[skips], bias).sigmoid(), atol=1e-4)
+        rest = chances.masked_fill(skips, 0.0)
+        shares.append(rest / rest.sum(-1, keepdim=True))
+    assert torch.allclose(*shares, atol=1e-4) and (shares[0][some].max(-1).values < 0.99).any()
+    # What comes of skipping teaches the gate and nothing else.
+    torch.nn.init.normal_(net.skip.weight, std=0.1)
+    net(batch)[0].log_softmax(-1)[skips].sum().backward()
+    moved = {k: float(p.grad.abs().max()) for k, p in net.named_parameters() if p.grad is not None}
+    assert moved["skip.weight"] > 1 and max(v for k, v in moved.items() if not k.startswith("skip.")) < 1e-3
 
 
 def test_arena_takes_arrays_of_the_right_shape_only():

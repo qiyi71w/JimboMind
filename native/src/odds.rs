@@ -1846,7 +1846,9 @@ impl Player {
 					self.choose(view, t, &luck, w, noise)
 				}
 			};
-			match p.make(g, &m, m.action()) {
+			let order = if m.play { line_up(view, m.mask, &[], &luck, &mut w.scratch) } else { None };
+			let action = laid(g, &m, order);
+			match p.make(g, &m, action) {
 				Ok(Some(row)) => log(&row),
 				Ok(None) => {}
 				Err(_) => break,
@@ -1955,6 +1957,14 @@ pub(crate) fn line_up(view: &Game, mask: u32, jokers: &[u32], luck: &Luck, scrat
 	best.1.map(|order| order.into_iter().map(|i| hand[i].core.id).collect())
 }
 
+/// The action of the move `m` in `g`, with the cards of a play laid in the `order` that scores most (see [`line_up`]), if they
+/// are in another one.
+fn laid(g: &mut Game, m: &Move, order: Option<Vec<u32>>) -> Action {
+	let Some(order) = order else { return m.action() };
+	put_cards_in_order(g, &order);
+	Action::Play(CardMask::first(order.len()))
+}
+
 /// What the numbers on the jokers add up to: mult, chips, and all times mult as a binary logarithm.
 fn counters(g: &Game) -> [f64; 3] {
 	let mut sum = [0.0; 3];
@@ -1997,9 +2007,6 @@ pub struct Choice {
 	pub grown: [f32; 3],
 }
 
-/// How far a play may score beyond what the strongest one lets expect of it.
-const NEAR: f32 = 2.5;
-
 /// A round whose moves someone else chooses among those worth a look.
 #[derive(Clone)]
 pub struct InRound {
@@ -2007,8 +2014,6 @@ pub struct InRound {
 	/// The typical scores until the next hand is played.
 	typical: Option<Typical>,
 	pub turn: u32,
-	/// How many times what its cards alone would the strongest play scored when the moves were last rated.
-	lift: f32,
 	/// The inputs of the estimates along the way, if they are kept.
 	pub rows: Option<Vec<Row>>,
 }
@@ -2019,7 +2024,6 @@ impl InRound {
 			seed,
 			typical: None,
 			turn: 0,
-			lift: 0.0,
 			rows: record.then(Vec::new),
 		}
 	}
@@ -2030,35 +2034,54 @@ impl InRound {
 	}
 
 	/// Whether a play clears the blind for certain in `view`, the round after something other than a move has changed it. With
-	/// `part` only plays with one of these hand positions are looked at, as the others clear it no more than before, and of
-	/// those only the ones that may come near.
-	pub fn clears(&self, view: &Game, player: &Player, part: Option<u32>, w: &mut Work) -> bool {
-		let guess = |c: &Card| c.core.face_down || c.is_active_joker(Joker::Misprint);
-		if view.blind.active(BlindKind::Hook) || view.areas.jokers.iter().any(guess) {
+	/// `part` only plays with one of these hand positions are looked at, as the others clear it no more than before.
+	pub fn clears(&self, view: &Game, part: Option<u32>, w: &mut Work) -> bool {
+		let (jokers, hand) = (&view.areas.jokers, &view.areas.hand.cards);
+		let any = |j: Joker| jokers.iter().any(|c| c.is_active_joker(j));
+		let (board, fist, chad) = (any(Joker::Blackboard), any(Joker::RaisedFist), any(Joker::HangingChad));
+		let guess = any(Joker::Misprint) || jokers.iter().any(|c| c.core.face_down);
+		if view.blind.active(BlindKind::Hook) || guess || (board || fist) && hand.iter().any(|c| c.core.face_down) {
 			return false;
 		}
 		let luck = Luck::new(self.seed);
-		selections(view, &mut w.picks, &mut w.cores);
-		let need = view.blind.chips - view.round.chips;
-		let along = |c: &Card| c.is_active_joker(Joker::Blackboard) || c.is_active_joker(Joker::RaisedFist);
-		let along = view.areas.jokers.iter().any(along);
-		// Without the red cards held, Blackboard multiplies by three.
-		let reach = NEAR * self.lift * if along { 3.0 } else { 1.0 };
-		let wanted = |c: &&Core| part.is_none_or(|p| c.play & p != 0 && f64::from(reach * c.estimate) >= need);
-		if along {
-			// What is thrown along can make the difference. The scores from before will do: only certainty counts here.
-			let some = w.cores.iter().any(|c| wanted(&c));
-			let t = some.then(|| self.typical.unwrap_or_else(|| Typical::new(view, luck.first(), &mut w.scratch)));
-			return t.is_some_and(|t| player.rate(view, &t, &luck, w, false, &[]).is_some_and(|m| m.clear >= 1.0));
+		let Work { scratch, picks, cores, .. } = w;
+		selections(view, picks, cores);
+		// What helps when it is thrown along: what is not black, for Blackboard; then the lowest cards, for Raised Fist.
+		let mut idle: Vec<(bool, u8, u32)> = Vec::new();
+		if board || fist {
+			let smeared = view.areas.eval_flags().smeared;
+			let black = |c: &PlayingCard| [Suit::Spades, Suit::Clubs].iter().any(|&s| c.is_suit(s, SuitTest::Flush, smeared));
+			let rank = |c: &PlayingCard| c.effective_rank().map_or(u8::MAX, |r| r.id());
+			let all = hand.iter().take(POSITIONS).enumerate().map(|(i, c)| (!board || black(c), rank(c), 1 << i));
+			idle.extend(all.filter(|x| fist || !x.0));
+			idle.sort_unstable();
 		}
-		let Work { scratch, cores, .. } = w;
+		let need = view.blind.chips - view.round.chips;
+		let mut enough = |mask: u32| {
+			let order = if chad { line_up(view, mask, &[], &luck, scratch) } else { None };
+			let copy = scratch.copy(view, luck.first());
+			copy.run.probabilities = 0.0;
+			let play = order.map_or(CardMask::from_bits(mask), |order| {
+				put_first(&mut copy.areas.hand.cards, order.iter().copied());
+				CardMask::first(order.len())
+			});
+			copy.preview_hand(play).is_ok_and(|score| score as f64 >= need)
+		};
 		// If any play does, one of these: the best of every poker hand, and the strongest of the others.
 		let mut seen = [false; KINDS];
 		cores.sort_by_cached_key(|c| std::mem::replace(&mut seen[c.hand], true));
-		cores.iter().filter(wanted).take(SCORED / 2).any(|c| {
-			let copy = scratch.copy(view, luck.first());
-			copy.run.probabilities = 0.0;
-			copy.preview_hand(CardMask::from_bits(c.play)).is_ok_and(|score| score as f64 >= need)
+		cores.iter().filter(|c| part.is_none_or(|p| c.play & p != 0)).take(SCORED).any(|c| {
+			let mut mask = c.play;
+			let mut rest = idle.iter().map(|x| x.2).filter(|card| c.play & card == 0);
+			loop {
+				if enough(mask) {
+					return true;
+				}
+				match rest.next() {
+					Some(card) if (mask.count_ones() as usize) < LONGEST => mask |= card,
+					_ => return false,
+				}
+			}
 		})
 	}
 
@@ -2091,8 +2114,6 @@ impl InRound {
 		let mut out: Vec<Move> = Vec::with_capacity(2 * plays + discards);
 		let (mut p, mut d) = (plays, discards);
 		let sure = player.rate(view, t, &luck, w, true, &copying(view));
-		let strongest = w.cores.iter().max_by(|a, b| a.score.total_cmp(&b.score));
-		self.lift = strongest.map_or(0.0, |c| c.score / c.estimate.max(1.0));
 		if let Some(mut best) = sure {
 			// Where one play clears the blind for certain, all others that do.
 			let need = (view.blind.chips - view.round.chips) as f32;
@@ -2177,13 +2198,8 @@ impl InRound {
 			position = Some(Position::new(view, t));
 		}
 		self.turn += 1;
-		let mut action = m.action();
-		if m.play
-			&& let Some(order) = line_up(view, m.mask, &[], &luck, &mut w.scratch)
-		{
-			put_cards_in_order(g, &order);
-			action = Action::Play(CardMask::first(order.len()));
-		}
+		let order = if m.play { line_up(view, m.mask, &[], &luck, &mut w.scratch) } else { None };
+		let action = laid(g, m, order);
 		let done = match position {
 			Some(p) => p.make(g, m, action),
 			None => g.step(action).map(|()| None),
@@ -2558,9 +2574,18 @@ mod tests {
 		g.hands.level_up(H::Pair, 1.0);
 		g.blind.chips = 405.0;
 		let round = InRound::new(1, false);
-		assert!(round.clears(&g, &player, None, &mut w));
+		assert!(round.clears(&g, None, &mut w));
 		g.blind.chips = 406.0;
-		assert!(!round.clears(&g, &player, None, &mut w));
+		assert!(!round.clears(&g, None, &mut w));
+
+		// With the three lowest cards gone Raised Fist doubles the six: (10 + 20) x (2 + 12).
+		let mut g = against(BlindKind::Wall, &[Joker::RaisedFist]);
+		hold(&mut g, [King, King, Two, Three, Five, Six, Eight, Ten], &[]);
+		(g.round.hands_left, g.round.discards_left) = (1.0, 0.0);
+		for (need, enough) in [(420.0, true), (421.0, false)] {
+			g.blind.chips = need;
+			assert_eq!((round.clears(&g, None, &mut w), player.decide(&g, 3, 0, &mut w).clear == 1.0), (enough, enough));
+		}
 	}
 
 	/// Cards that multiply go behind those that add, unless Hanging Chad has the first one score again. Plays are rated in the
@@ -2594,6 +2619,11 @@ mod tests {
 			assert_eq!(moves[0].clear, 0.875);
 			// It is found on the last hand as well.
 			assert_eq!(player.decide(&g, 3, 0, &mut w).clear, 1.0);
+			assert!(player.play(&mut g.clone(), 3, 0.0, &mut w, |_| {}));
+			for (need, enough) in [(score, true), (score + 1.0, false)] {
+				g.blind.chips = f64::from(need);
+				assert_eq!(round.clears(&g, None, &mut w), enough);
+			}
 		}
 	}
 
