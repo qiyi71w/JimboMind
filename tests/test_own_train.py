@@ -110,3 +110,22 @@ def test_a_few_of_the_sure_decisions_stand_for_all_of_them():
     assert len(kept.unique()) == len(kept) == pytest.approx(20_000, rel=0.02)
     assert (kept >= 40_000).sum() == 10_000
     assert stands[kept.to(GPU)].sum().item() == pytest.approx(50_000, rel=0.02)
+
+
+def test_what_is_learned_from_a_few_is_on_average_what_all_would_teach(played, monkeypatch):
+    """Of two decisions, one is learned from only every eighth time, but then for eight."""
+    plan, net, _, r = played
+    d = train.cat([lesson(plan, r)])
+    with torch.no_grad():
+        logp = net(d["batch"])[0].log_softmax(-1)
+    spread = -(logp.exp() * logp.clamp_min(-1e4)).sum(-1)
+    two = torch.stack([spread.argmax(), torch.where(spread > 0.1, spread, torch.inf).argmin()])
+    pair = {k: v[two] for k, v in d.items() if k != "batch"} | {"batch": d["batch"].take(two.cpu())}
+
+    def taught(kept: list[int], stands: list[float]) -> float:
+        monkeypatch.setattr(train, "sample", lambda *_: (torch.tensor(kept), torch.tensor(stands, device=GPU)))
+        learner = copy.deepcopy(net).requires_grad_(True)
+        return train.improve(learner, Optimizer(learner, 1e-4), pair, plan, 0.01)["entropy"]
+
+    both, all_but = taught([0, 1], [8.0, 1.0]), taught([1], [8.0, 1.0])
+    assert both / 8 + all_but * 7 / 8 == pytest.approx(taught([0, 1], [1.0, 1.0]), rel=0.01)

@@ -320,13 +320,14 @@ def improve(net: Net, opt: Optimizer, d: dict, plan: Plan, entropy: float) -> di
             x = d["advantage"][some]
             adv[some] = (x - x.mean()) / (x.std(correction=0) + 1e-8)
     kept, stands = sample(d["logp"], plan)
-    count, probe = free * stands, d["batch"].take(kept[:2048])
-    weight = count / count[send(kept, adv.device)].sum().clamp_min(1)
+    # On average over the draws, those kept come to the mean of all decisions.
+    weight, probe = free * stands / free.sum().clamp_min(1), kept[:2048]
+    seen = d["batch"].take(probe)
 
     @torch.no_grad()
     def policy_now() -> Tensor:
-        # In full: rounded, a policy is 4e-4 away from itself, further than the smallest steps take it.
-        return net(probe)[0].log_softmax(-1)
+        # Not in half precision: there a policy is 4e-4 away from itself, further than the smallest steps take it.
+        return net(seen)[0].log_softmax(-1)
 
     before, sums = policy_now(), torch.zeros(3, device=adv.device)
     opt.zero_grad()
@@ -346,8 +347,8 @@ def improve(net: Net, opt: Optimizer, d: dict, plan: Plan, entropy: float) -> di
         sums += torch.stack([spread, ((since.exp() - 1 - since) * w).sum(), fate]).detach()
     norm = torch.nn.utils.clip_grad_norm_(net.parameters(), plan.grad)
     opt.step()
-    there = count[send(kept[:2048], adv.device)]
-    kl = ((before.exp() * (before - policy_now()).nan_to_num(0.0)).sum(-1) * there).sum() / there.sum().clamp_min(1)
+    far = (before.exp() * (before - policy_now()).nan_to_num(0.0)).sum(-1)
+    kl = (far * weight[send(probe, adv.device)]).sum() * len(kept) / len(probe)
     return dict(zip(("entropy", "behind", "fate", "grad", "kl"), torch.stack([*sums, norm, kl]).tolist()))
 
 
@@ -488,8 +489,8 @@ def main() -> None:
         with torch.no_grad():
             torch._foreach_lerp_(list(average.parameters()), list(net.parameters()), 1 / max(20.0, plan.average * u))
         left = (plan.settle_by - done["games"]) / max(plan.settle_by - plan.settle_from, 1.0) if plan.settle_by else 1.0
-        # The way a step goes grows with its square.
-        drift = max(plan.drift_end, plan.drift * math.exp(-u / plan.drift_fall)) * min(max(left, 0.02), 1.0) ** 2
+        # The way a step goes grows with its square. Less than a twentieth of it cannot be told from rounding.
+        drift = max(plan.drift_end, plan.drift * math.exp(-u / plan.drift_fall)) * min(max(left, 0.05), 1.0) ** 2
         done["lr"] = min(max(done["lr"] * min(max((drift / max(stats["kl"], 1e-6)) ** 0.25, 0.8), 1.15), plan.least), 2e-3)
         t3 = time.time()
         over = ends["over"]
@@ -503,7 +504,8 @@ def main() -> None:
             learner.practise(made, len(made), u)
             stats["odds"] = learner.fit(100, 1e-4)
             estimate = learner.weights()
-        play_on(u + 2)
+        if not stop.is_set():
+            play_on(u + 2)
         note(
             "update", **done, drift=drift, ended=len(won), win=float(won.mean()) if len(won) else 0.0, blinds=float(place.mean()) if len(won) else 0.0,
             forecast=float(sum(v.forecast for v in lessons) / len(lessons)),

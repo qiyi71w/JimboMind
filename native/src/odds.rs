@@ -109,6 +109,11 @@ fn chips_of(r: usize) -> f32 {
 	}
 }
 
+/// Whether money counts for the score of a play.
+fn rich(g: &Game) -> bool {
+	g.areas.jokers.iter().any(|c| c.is_active_joker(Joker::Bull) || c.is_active_joker(Joker::Bootstraps))
+}
+
 /// By rank id, which of the jokers held that look at a scoring card's rank count it: ranks marked alike score alike
 /// but for their chips.
 fn marks(g: &Game) -> [u32; 15] {
@@ -117,7 +122,7 @@ fn marks(g: &Game) -> [u32; 15] {
 	let ranks = |ids: &[usize]| ids.iter().fold(0u32, |m, r| m | 1 << r);
 	let faces = [J::SockAndBuskin, J::ScaryFace, J::Smiley, J::Photograph, J::RideTheBus, J::MidasMask];
 	let sets = [
-		(any(&faces), ranks(&[11, 12, 13])),
+		(any(&faces) || rich(g) && any(&[J::Business]), ranks(&[11, 12, 13])),
 		(any(&[J::Fibonacci]), ranks(&[14, 2, 3, 5, 8])),
 		(any(&[J::EvenSteven]), ranks(&[2, 4, 6, 8, 10])),
 		(any(&[J::OddTodd]), ranks(&[14, 3, 5, 7, 9])),
@@ -223,7 +228,7 @@ impl Typical {
 				J::FlowerPot,
 				J::SeeingDouble,
 			]
-		});
+		}) || rich(g) && held_any(&[Joker::RoughGem]);
 		// What a card adds beyond the chips of its rank: nothing if it is plain, all told by its suit and debuff.
 		let plain = |c: &PlayingCard| {
 			let bare = c.enhancement == Enhancement::Base && c.seal.is_none() && c.core.edition.is_none() && c.perma_bonus == 0.0;
@@ -2269,6 +2274,12 @@ mod tests {
 			let mut g = Game::new_run(&format!("TYPICAL{seed}"), back, Stake::Gold);
 			for _ in 0..r.below(5) {
 				g.inject(Inject::joker(sim::data::ALL_JOKERS[r.below(sim::data::ALL_JOKERS.len())]));
+			}
+			// What a card pays counts for the score with these.
+			if seed % 10 == 0 {
+				for joker in [Joker::RoughGem, Joker::Business, [Joker::Bull, Joker::Bootstraps][seed / 10 % 2]] {
+					g.inject(Inject::joker(joker));
+				}
 			}
 			for c in &mut g.areas.deck {
 				match r.below(12) {
