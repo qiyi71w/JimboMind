@@ -24,7 +24,6 @@ struct End {
 	/// The blind it ended at, [`PLACES`] if it was won.
 	place: i32,
 	game: u64,
-	decisions: i32,
 }
 
 struct Seat {
@@ -287,7 +286,6 @@ impl Table {
 						won,
 						place: if won { PLACES as i32 } else { place(&run.game) as i32 },
 						game: seat.game,
-						decisions: run.decisions as i32,
 						..end
 					}
 				})
@@ -313,14 +311,6 @@ impl Table {
 		d.set_item("fought", ends.iter().map(|e| e.fought).collect::<Vec<_>>().to_pyarray(py))?;
 		d.set_item("place", ends.iter().map(|e| e.place).collect::<Vec<_>>().to_pyarray(py))?;
 		d.set_item("game", ends.iter().map(|e| e.game).collect::<Vec<_>>().to_pyarray(py))?;
-		d.set_item(
-			"decisions",
-			ends.iter().map(|e| e.decisions).collect::<Vec<_>>().to_pyarray(py),
-		)?;
-		d.set_item(
-			"idle",
-			self.seats.iter().map(|s| s.idle).collect::<Vec<_>>().to_pyarray(py),
-		)?;
 		Ok(d)
 	}
 

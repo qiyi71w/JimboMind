@@ -6,7 +6,7 @@
 use std::sync::LazyLock;
 
 use sim::actions::forced_mask;
-use sim::card::{Forced, SuitTest};
+use sim::card::{Card, Forced, SuitTest};
 use sim::data::{Back, BlindKind, Edition, Enhancement, HandType, HandType as H, Joker, Rank, Seal, Suit};
 use sim::game::{Phase, Scratch};
 use sim::hand_eval::{self, EvalFlags};
@@ -15,7 +15,7 @@ use sim::{Action, ActionError, CardMask, Game, PlayingCard};
 
 use crate::search::Effort;
 use crate::spoils::Spoils;
-use crate::strategy::{PLACES, place};
+use crate::strategy::{PLACES, place, turn};
 
 /// Hand positions the player considers; a longer hand's last cards are only ever held.
 const WIDTH: usize = 13;
@@ -1318,9 +1318,11 @@ impl Player {
 		let any = |j: Joker| g.areas.jokers.iter().any(|c| c.is_active_joker(j));
 		let misprint = any(Joker::Misprint);
 		let lucky = |c: &PlayingCard| c.enhancement == Enhancement::Lucky && !c.core.debuff;
-		// What no play escapes: Misprint's draw, and the held cards The Hook takes before the hand scores.
+		// What no play escapes: Misprint's draw, the held cards The Hook takes before the hand scores, and the order of jokers
+		// that lie face down.
 		let hook = g.blind.active(BlindKind::Hook);
-		let unsure = misprint || hook;
+		let guess = g.areas.jokers.iter().any(|c| c.core.face_down);
+		let unsure = misprint || hook || guess;
 		let chancy = unsure || any(Joker::Bloodstone) || any(Joker::Space) || g.areas.hand.cards.iter().any(lucky);
 		let hidden = g.areas.hand.cards.iter().any(|c| c.core.face_down);
 		let five = g.blind.active(BlindKind::Psychic) && g.areas.hand.cards.len() >= LONGEST;
@@ -1334,41 +1336,57 @@ impl Player {
 		let steel = |c: &PlayingCard| c.enhancement == Enhancement::Steel && !c.core.debuff;
 		let holding = [Joker::Baron, Joker::ShootTheMoon, Joker::RaisedFist, Joker::Blackboard, Joker::Half];
 		let weighs = !hidden && (g.areas.hand.cards.iter().any(steel) || holding.into_iter().any(any));
-		// Jokers that copy others can be put before every play where they bring the most for it.
-		let set_out = |copy: &mut Game, order: u8| {
+		// Jokers that copy others can be put before every play where they bring the most for it. Where they lie face down every
+		// stream has another order.
+		let set_out = |copy: &mut Game, order: u8, stream: usize| {
+			let jokers = &mut copy.areas.jokers;
 			if let Some(k) = usize::from(order).checked_sub(1) {
-				copy.areas.jokers.sort_by_key(|c| orders[k].iter().position(|&id| id == c.core.id));
+				jokers.sort_by_key(|c| orders[k].iter().position(|&id| id == c.core.id));
+			}
+			if guess {
+				let mut r = Xorshift::new(stream as u64 + 1);
+				for i in (1..jokers.len()).rev() {
+					jokers.swap(i, r.below(i + 1));
+				}
 			}
 		};
 		// What a play scores when every chance effect fails, and the money it makes then.
 		let sure = |scratch: &mut Scratch, mask: u32, order: u8| -> (f32, f32) {
 			let streams = if unsure { 2 } else { 1 };
-			let score = |l| {
+			let score = |(k, l): (usize, &PseudoRandom)| {
 				let copy = scratch.copy(g, l);
-				set_out(copy, order);
+				set_out(copy, order, k);
 				copy.run.probabilities = 0.0;
 				let score = copy.preview_hand(CardMask::from_bits(mask)).unwrap_or(-1.0) as f32;
 				(score, (copy.run.dollars - g.run.dollars) as f32)
 			};
-			let least = luck.0[..streams].iter().map(score).min_by(|a, b| a.0.total_cmp(&b.0));
+			let least = luck.0[..streams].iter().enumerate().map(score).min_by(|a, b| a.0.total_cmp(&b.0));
 			least.expect("a stream")
 		};
 		// How often it clears the blind with them.
 		let clears = |scratch: &mut Scratch, mask: u32, order: u8| -> f32 {
-			let hit = |l: &&PseudoRandom| {
+			let hit = |&(k, l): &(usize, &PseudoRandom)| {
 				let copy = scratch.copy(g, l);
-				set_out(copy, order);
+				set_out(copy, order, k);
 				copy.preview_play(CardMask::from_bits(mask)).unwrap_or(-1.0) as f32 >= p.need
 			};
-			luck.0.iter().filter(hit).count() as f32 / luck.0.len() as f32
+			luck.0.iter().enumerate().filter(hit).count() as f32 / luck.0.len() as f32
 		};
-		// Whether it does even if every chance effect fails, Misprint draws nothing and, against The Hook, nothing held
-		// counts for it.
+		// Whether it does even if every chance effect fails, Misprint draws nothing, face-down jokers stand in the worst order
+		// and, against The Hook, nothing held counts for it.
 		let certain = |scratch: &mut Scratch, mask: u32, order: u8| -> bool {
 			let copy = scratch.copy(g, luck.first());
-			set_out(copy, order);
+			set_out(copy, order, 0);
 			copy.run.probabilities = 0.0;
-			for c in copy.areas.jokers.iter_mut().filter(|c| c.is_joker(Joker::Misprint) || hook && c.is_joker(Joker::Blackboard)) {
+			if guess {
+				copy.areas.jokers.sort_by_key(|c| std::cmp::Reverse(turn(c)));
+			}
+			let idle = |c: &Card| {
+				c.is_joker(Joker::Misprint)
+					|| hook && c.is_joker(Joker::Blackboard)
+					|| guess && (c.is_joker(Joker::Blueprint) || c.is_joker(Joker::Brainstorm))
+			};
+			for c in copy.areas.jokers.iter_mut().filter(|c| idle(c)) {
 				c.core.debuff = true;
 			}
 			let mut mask = CardMask::from_bits(mask);
@@ -1416,9 +1434,7 @@ impl Player {
 		};
 		let mut at_once = None;
 		if !unsure && best.is_some_and(|b| b.score >= p.need) {
-			// The order of face-down jokers is a guess: nothing but the highest score will do.
-			let guess = g.areas.jokers.iter().any(|c| c.core.face_down);
-			let brings = |c: &Core| if guess { 0.0 } else { c.paid + spoils.held(c.play) };
+			let brings = |c: &Core| c.paid + spoils.held(c.play);
 			let core = cores
 				.iter()
 				.filter(|c| c.score >= p.need)
@@ -1551,8 +1567,8 @@ impl Player {
 			(true, true) => 4 * CHECKED,
 			(true, false) => 12 * CHECKED,
 		};
-		if weighs && p.hands == 1 {
-			// One of them has to clear the blind.
+		if guess || weighs && p.hands == 1 {
+			// Which jokers come first tells more than any estimate; and on the last hand one play has to clear the blind.
 			looks *= 2;
 		}
 		let mut found: Vec<(u32, f32)> = Vec::new();
@@ -1929,14 +1945,18 @@ impl InRound {
 
 	/// Whether a play clears the blind for certain in `view`, the round after something other than a move has changed it.
 	pub fn clears(&self, view: &Game, w: &mut Work) -> bool {
-		if view.blind.active(BlindKind::Hook) || view.areas.jokers.iter().any(|c| c.is_active_joker(Joker::Misprint)) {
+		let guess = |c: &Card| c.core.face_down || c.is_active_joker(Joker::Misprint);
+		if view.blind.active(BlindKind::Hook) || view.areas.jokers.iter().any(guess) {
 			return false;
 		}
 		let luck = Luck::new(self.seed);
 		let Work { scratch, picks, cores, .. } = w;
 		selections(view, picks, cores);
 		let need = view.blind.chips - view.round.chips;
-		cores.iter().take(SCORED).any(|c| {
+		// If any play does, one of these: the best of every poker hand, and the strongest of the others.
+		let mut seen = [false; KINDS];
+		cores.sort_by_cached_key(|c| std::mem::replace(&mut seen[c.hand], true));
+		cores.iter().take(SCORED / 2).any(|c| {
 			let copy = scratch.copy(view, luck.first());
 			copy.run.probabilities = 0.0;
 			copy.preview_hand(CardMask::from_bits(c.play)).is_ok_and(|score| score as f64 >= need)

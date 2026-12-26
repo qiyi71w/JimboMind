@@ -137,10 +137,9 @@ impl Player {
 	) {
 		let (spoils, dollar) = (Spoils::new(view), self.worth_of_a_dollar(view));
 		let orders = copying(view);
-		// What clears the blind for certain needs no second look, unless the order of face-down jokers was a guess.
-		let guess = view.areas.jokers.iter().any(|c| c.core.face_down);
+		// What clears the blind for certain needs no second look.
 		let mut open: Vec<(&mut Move, Option<Typical>)> =
-			moves.iter_mut().filter(|m| m.clear < 1.0 || guess).map(|m| (m, None)).collect();
+			moves.iter_mut().filter(|m| m.clear < 1.0).map(|m| (m, None)).collect();
 		let mut sums: Vec<(f32, f32)> = open.iter().map(|(m, _)| (m.clear, m.worth)).collect();
 		let (mut deal, mut after) = (view.clone(), view.clone());
 		for k in 0..deals {

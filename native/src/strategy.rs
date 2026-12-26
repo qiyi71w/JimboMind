@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use sim::actions::forced_mask;
 use sim::card::{AnyCard, Card, CardLike, Forced, Kind, Sticker, SuitTest};
 use sim::data::{
 	BlindKind, Booster, Edition, Enhancement, HandType, Joker, PackKind, Rank, Spectral, Suit, Tarot, Voucher,
@@ -597,7 +598,7 @@ fn against(
 }
 
 /// Jokers that multiply go after those that add; Ceremonial Dagger goes last, where it has no neighbour to destroy.
-fn turn(c: &Card) -> u8 {
+pub(crate) fn turn(c: &Card) -> u8 {
 	use Joker as J;
 	let Some(j) = c.joker() else { return 0 };
 	let times =
@@ -637,8 +638,16 @@ fn turn(c: &Card) -> u8 {
 	}
 }
 
-/// Orders the jokers for score: adders before multipliers, copying jokers where the typical scores are highest.
-fn arrange(g: &mut Game, desk: &mut Desk) {
+/// The joker that `id` copies where the jokers stand in this `order`: Blueprint its right neighbour, Brainstorm the leftmost.
+fn copied(order: &[u32], id: u32, brainstorm: bool) -> Option<u32> {
+	let at = if brainstorm { 0 } else { order.iter().position(|&o| o == id)? + 1 };
+	order.get(at).copied().filter(|&o| o != id)
+}
+
+/// Orders the jokers for score: adders before multipliers, copying jokers where the typical scores are highest. The jokers
+/// `before` a purchase or a sale stood like that already: one that copies goes on to copy the same as then or turns to one
+/// that is new, if the other is still there.
+fn arrange(g: &mut Game, before: &[u32], desk: &mut Desk) {
 	let jokers = &g.areas.jokers;
 	if jokers.len() < 2 || jokers.iter().any(|c| c.core.face_down) {
 		return;
@@ -646,35 +655,33 @@ fn arrange(g: &mut Game, desk: &mut Desk) {
 	let mut order: Vec<(u8, u32)> = jokers.iter().map(|c| (turn(c), c.core.id)).collect();
 	order.sort_by_key(|&(t, _)| t);
 	let mut order: Vec<u32> = order.into_iter().map(|(_, id)| id).collect();
-	let copying = |j: Joker| jokers.iter().find(|c| c.is_active_joker(j)).map(|c| c.core.id);
-	let copiers = [copying(Joker::Blueprint), copying(Joker::Brainstorm)];
-	if copiers.iter().any(Option::is_some) {
-		let luck = PseudoRandom::new_untraced("arrange");
-		let value = |order: &[u32], desk: &mut Desk| -> f32 {
-			let mut trial = desk.trial.take().unwrap_or_else(|| g.clone());
-			trial.clone_from(g);
-			put_in_order(&mut trial, order);
-			let total = typical(&trial, desk, &luck).total();
-			desk.trial = Some(trial);
-			total
-		};
-		let mut best = value(&order, desk);
-		for (k, id) in copiers.into_iter().enumerate() {
-			let Some(id) = id else { continue };
-			for try_ in copies(&order.clone(), id, k == 1) {
-				let v = value(&try_, desk);
-				if v > best + 1e-3 {
-					best = v;
-					order = try_;
+	for (joker, brainstorm) in [(Joker::Blueprint, false), (Joker::Brainstorm, true)] {
+		let Some(id) = jokers.iter().find(|c| c.is_active_joker(joker)).map(|c| c.core.id) else { continue };
+		let mut tries: Vec<Vec<u32>> = copies(&order, id, brainstorm).collect();
+		if let Some(same) = copied(before, id, brainstorm).filter(|c| order.contains(c)) {
+			let open = |c: u32| c == same || !before.contains(&c);
+			tries.retain(|order| copied(order, id, brainstorm).is_some_and(open));
+		}
+		if tries.len() > 1 {
+			let luck = PseudoRandom::new_untraced("arrange");
+			let mut trial = g.clone();
+			let mut best = f32::NEG_INFINITY;
+			for try_ in tries {
+				put_in_order(&mut trial, &try_);
+				let value = typical(&trial, desk, &luck).total();
+				if value > best + 1e-3 {
+					(best, order) = (value, try_);
 				}
 			}
+		} else if let Some(only) = tries.pop() {
+			order = only;
 		}
 	}
 	put_in_order(g, &order);
 }
 
 /// What a consumable would be used on.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Target {
 	Cards(CardMask),
 	Copy { from: usize, to: usize },
@@ -988,8 +995,9 @@ impl Scene<'_> {
 		trial.run.dollars += lent;
 		let then = act.take(&mut trial).is_ok().then(|| {
 			let ids = |g: &Game| g.areas.jokers.iter().map(|c| c.core.id).collect::<Vec<_>>();
-			if ids(&trial) != ids(self.g) {
-				arrange(&mut trial, desk);
+			let before = ids(self.g);
+			if ids(&trial) != before {
+				arrange(&mut trial, &before, desk);
 			}
 			let (mut then, _) = power(&trial, self.player, desk, self.luck);
 			if let Some((round, now)) = self.round {
@@ -1268,7 +1276,7 @@ impl Run {
 			self.over = Some(false);
 		}
 		if jokers(&self.game) != before {
-			arrange(&mut self.game, desk);
+			arrange(&mut self.game, &before, desk);
 		}
 	}
 
@@ -1300,7 +1308,7 @@ impl Run {
 				}
 				Phase::Round if self.round.is_none() => {
 					self.shed(player, desk);
-					arrange(&mut self.game, desk);
+					arrange(&mut self.game, &[], desk);
 					self.round = Some(InRound::new(self.next_seed(), self.record));
 				}
 				_ => {
@@ -1331,7 +1339,10 @@ impl Run {
 		// Who chooses the moves is shown those worth a look, and knows the blind by where the round stands.
 		let (moves, rated) = match &mut self.round {
 			Some(round) if g.flow.phase == Phase::Round => {
-				round.options(g, player, &mut desk.work, PLAYS, DISCARDS, self.deals)
+				// While the order of the jokers is hidden, what a play scores is a guess that only many deals make a good one.
+				let guess = self.close && g.areas.jokers.iter().any(|c| c.core.face_down);
+				let deals = if guess { self.deals.max(16) } else { self.deals };
+				round.options(g, player, &mut desk.work, PLAYS, DISCARDS, deals)
 			}
 			_ => (Vec::new(), 0.0),
 		};
@@ -1454,7 +1465,7 @@ impl Run {
 				targets: CardMask::EMPTY,
 			};
 			let sell = Action::SellConsumable(i as u8);
-			let can_use = matches!(phase, Phase::Shop | Phase::Round) && !takes_cards(c.kind) && legal(use_);
+			let can_use = matches!(phase, Phase::Shop | Phase::Pack | Phase::Round) && !takes_cards(c.kind) && legal(use_);
 			let can_sell = phase == Phase::Shop && legal(sell);
 			if can_use {
 				scene.effect(Act::Game(use_), price(g, c.kind), settled(c.kind), desk, &mut x[side(0)]);
@@ -1667,10 +1678,35 @@ fn price(g: &Game, kind: Kind) -> f64 {
 	}
 }
 
+/// The sets `all` with the cards the boss holds on to among them, `forced`, each in place of another.
+fn with_forced(all: Vec<Target>, forced: CardMask) -> Vec<Target> {
+	let mut out: Vec<Target> = Vec::with_capacity(all.len());
+	for target in all {
+		let target = match target {
+			Target::Cards(set) => {
+				let mut free = set.bits() & !forced.bits();
+				for _ in 0..(forced.bits() & !set.bits()).count_ones() {
+					free &= free.wrapping_sub(1);
+				}
+				Target::Cards(CardMask::from_bits(free | forced.bits()))
+			}
+			copy => copy,
+		};
+		if !out.contains(&target) {
+			out.push(target);
+		}
+	}
+	out
+}
+
 /// Offers the target sets of a consumable, a token each.
 fn aim(scene: &Scene<'_>, kind: Kind, pack: bool, index: u8, view: &mut View, desk: &mut Desk) {
 	let hand = &scene.g.areas.hand.cards;
-	for target in targets(scene.g, kind, &scene.t) {
+	let mut all = targets(scene.g, kind, &scene.t);
+	if let Some(forced) = forced_mask(hand) {
+		all = with_forced(all, forced);
+	}
+	for target in all {
 		let mut x = [0.0; ITEM];
 		let face = PLAIN..PLAIN + FACE;
 		let act = match target {
@@ -1999,6 +2035,61 @@ mod tests {
 		for k in 1..6 {
 			assert!(view(k) == first, "{k}");
 		}
+	}
+
+	/// Nor does what a tarot would make of a stone bare the card under it.
+	#[test]
+	fn a_tarot_on_a_stone_tells_nothing_of_its_card() {
+		let view = |k: usize| {
+			let mut g = Game::new_run("STONES", Back::Red, Stake::Gold);
+			for (i, c) in g.areas.deck.iter_mut().enumerate() {
+				c.enhancement = Enhancement::Stone;
+				(c.rank, c.suit) = (Rank::ALL[(i + 5 * k) % 13], Suit::ALL[(i + k) % 4]);
+			}
+			g.inject(Inject::Consumable {
+				card: Consumable::Tarot(Tarot::Devil),
+				edition: None,
+			});
+			let mut run = Run::new(g, 1);
+			run.advance(&player(), &mut Desk::default());
+			assert!(run.view.tokens.iter().any(|t| t.area == Place::Target as u8 && t.x[side(0)][1] == 1.0));
+			(run.view.global, run.view.tokens.iter().map(|t| t.x).collect::<Vec<_>>())
+		};
+		let first = view(0);
+		assert!((1..6).all(|k| view(k) == first));
+	}
+
+	/// While the boss holds on to a card, tarots are offered on that one, whatever it is worth.
+	#[test]
+	fn a_tarot_can_be_used_on_the_card_a_boss_holds() {
+		let mut g = Game::new_run("BELL", Back::Red, Stake::Gold);
+		for tarot in [Tarot::Justice, Tarot::Empress] {
+			g.inject(Inject::Consumable {
+				card: Consumable::Tarot(tarot),
+				edition: None,
+			});
+		}
+		g.blind_select.boss = BlindKind::FinalBell;
+		for slot in [BlindSlot::Small, BlindSlot::Big] {
+			g.blind_select.states[slot] = sim::game::BlindStatus::Defeated;
+		}
+		g.blind_select.states[BlindSlot::Boss] = sim::game::BlindStatus::Select;
+		g.blind_select.on_deck = Some(BlindSlot::Boss);
+		g.step(Action::SelectBlind).unwrap();
+		let held = forced_mask(&g.areas.hand.cards).expect("Cerulean Bell holds a card");
+		let mut run = Run::new(g, 1);
+		run.advance(&player(), &mut Desk::default());
+		let sets: Vec<CardMask> = run
+			.view
+			.acts
+			.iter()
+			.filter_map(|(_, act)| match act {
+				Act::Game(Action::UseConsumable { targets, .. }) if targets.len() > 0 => Some(*targets),
+				_ => None,
+			})
+			.collect();
+		assert!(sets.iter().any(|s| s.len() == 1) && sets.iter().any(|s| s.len() == 2), "{sets:?}");
+		assert!(sets.iter().all(|s| s.bits() & held.bits() == held.bits()), "{sets:?}");
 	}
 
 	/// Other deals show what a step brought by luck: the shop after a blind, a new one, the cards of a pack.
