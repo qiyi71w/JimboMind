@@ -46,7 +46,7 @@ class Plan:
     minibatch: int = 8192
     lr: float = 6e-4  # at the start; then what moves the policy as far as `drift` says
     drift: float = 0.03  # how far an update takes the policy, as a KL divergence, at the start
-    drift_end: float = 0.0025  # the same later on: ever more games decide on ever smaller steps
+    drift_end: float = 0.002  # the same later on: ever more games decide on ever smaller steps
     drift_fall: float = 1000.0  # updates in which it falls to a third
     settle_from: float = 0.0  # from so many games on the steps shrink, evenly, to nothing at `settle_by`: small steps
     settle_by: float = 0.0  # take away what the noise of the larger ones costs; 0 for no such end
@@ -295,11 +295,13 @@ def improve(net: Net, opt: Optimizer, d: dict, plan: Plan, entropy: float) -> di
     kept = torch.randperm(len(free))
 
     @torch.no_grad()
-    def policy_now(some: Tensor) -> Tensor:
-        with torch.autocast("cuda", torch.bfloat16):
+    def policy_now(some: Tensor, exact: bool = False) -> Tensor:
+        with torch.autocast("cuda", torch.bfloat16, enabled=not exact):
             return net(d["batch"].take(some))[0].log_softmax(-1)
 
-    before, size, probe = policy_now(kept), min(plan.minibatch, len(kept)), min(2048, len(kept))
+    before, size, probe = policy_now(kept), min(plan.minibatch, len(kept)), kept[:2048]
+    # Rounded, a policy is 4e-4 away from itself, further than the smallest steps take it.
+    begun = policy_now(probe, exact=True)
     shops = torch.nonzero(~playing.cpu()[kept]).flatten()
     more = [shops[torch.randperm(len(shops))] for _ in range(math.ceil(plan.passes) - 1)]
     turns = torch.cat([torch.arange(len(kept)), *more])[: len(kept) + int((plan.passes - 1) * len(shops))]
@@ -327,8 +329,8 @@ def improve(net: Net, opt: Optimizer, d: dict, plan: Plan, entropy: float) -> di
         norm = step(net, opt, policy - entropy * spread + plan.fate * fate, plan.grad)
         sums += torch.stack([policy, spread, ((since.exp() - 1 - since) * w).sum(), norm, fate]).detach()
         steps += 1
-    there = free[send(kept[:probe], adv.device)]
-    kl = (before[:probe].exp() * (before[:probe] - policy_now(kept[:probe])).nan_to_num(0.0)).sum(-1)
+    there = free[send(probe, adv.device)]
+    kl = (begun.exp() * (begun - policy_now(probe, exact=True)).nan_to_num(0.0)).sum(-1)
     kl = (kl * there).sum() / there.sum().clamp_min(1)
     return dict(zip(("policy", "entropy", "behind", "grad", "fate"), (sums / steps).tolist())) | {"kl": float(kl)}
 
