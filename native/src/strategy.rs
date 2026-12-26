@@ -1353,17 +1353,24 @@ impl Run {
 		self.advance(player, desk);
 	}
 
-	/// Makes the move `m` of the round in play, and settles the blind if that ends it.
+	/// Makes the move `m` of the round in play.
 	fn make(&mut self, m: &Move, desk: &mut Desk) {
 		let Some(round) = &mut self.round else { return };
 		if !round.make(&mut self.game, m, &mut desk.work) {
 			// An offered action the game refuses would be offered again forever.
 			self.over = Some(false);
-		} else if self.game.flow.phase == Phase::Round {
+		}
+		self.settle();
+	}
+
+	/// Settles the blind if the round in play is over: by a move, or by a sale that has the boss ask for less.
+	fn settle(&mut self) {
+		if self.over.is_none() && self.game.flow.phase == Phase::Round {
 			return;
 		}
+		let Some(round) = self.round.take() else { return };
 		let cleared = self.over.is_none() && self.game.flow.phase != Phase::GameOver;
-		if let Some(rows) = self.round.take().and_then(|round| round.rows) {
+		if let Some(rows) = round.rows {
 			self.rounds.push((rows, cleared, self.game.round.hands_left as f32));
 		}
 		self.fought = true;
@@ -1390,6 +1397,7 @@ impl Run {
 		if jokers(&self.game) != before {
 			arrange(&mut self.game, &before, desk);
 		}
+		self.settle();
 	}
 
 	/// Against Verdant Leaf, sells the joker it takes to end the debuff of all cards, if that helps.
@@ -2291,6 +2299,32 @@ mod tests {
 			run.view.tokens[k / 2].x[side(k % 2)][2 + LEVELS]
 		};
 		assert_eq!((gain(0), gain(7)), (1.0, 0.0));
+	}
+
+	/// Luchador, sold against The Wall, ends the round where half of what the boss asks for is scored: what comes after is no
+	/// part of it.
+	#[test]
+	fn a_sale_can_end_the_round() {
+		let (player, mut desk) = (player(), Desk::default());
+		let mut g = Game::new_run("WALL", Back::Red, Stake::Gold);
+		g.inject(Inject::joker(Joker::Luchador));
+		g.blind_select.boss = BlindKind::Wall;
+		for slot in [BlindSlot::Small, BlindSlot::Big] {
+			g.blind_select.states[slot] = sim::game::BlindStatus::Defeated;
+		}
+		g.blind_select.states[BlindSlot::Boss] = sim::game::BlindStatus::Select;
+		g.blind_select.on_deck = Some(BlindSlot::Boss);
+		g.step(Action::SelectBlind).unwrap();
+		g.round.chips = 0.6 * g.blind.chips;
+		let mut run = Run::new(g, 1);
+		run.record = true;
+		run.advance(&player, &mut desk);
+		assert!(run.round.is_some());
+		let act = run.view.acts.iter().find(|(_, a)| matches!(a, Act::Game(Action::SellJoker(0))));
+		run.act(usize::from(act.expect("offered").0), &player, &mut desk);
+		assert_eq!((run.game.flow.phase, run.over), (Phase::Shop, None));
+		assert!(run.round.is_none() && run.fought);
+		assert!(matches!(run.rounds[..], [(_, true, _)]));
 	}
 
 	/// The first shop of a run with strong hands and $50.
