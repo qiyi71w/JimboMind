@@ -3,10 +3,12 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use sim::Game;
 use sim::game::Phase;
+use sim::{Action, CardMask, Game};
 
-use crate::odds::{Luck, Move, Player, Typical, Work, assumed, conceal, copying, lay_out, put_in_order};
+use crate::odds::{
+	Luck, Move, Player, Typical, Work, assumed, conceal, copying, lay_out, line_up, put_cards_in_order, put_in_order,
+};
 use crate::spoils::Spoils;
 
 /// How many moves to try, and on how many deals.
@@ -50,6 +52,27 @@ impl Trial {
 		mean - EDGE * (var / n as f32).sqrt()
 	}
 }
+
+/// A move that does not clear the blind for certain, followed up on deals of what is hidden.
+struct Open<'a> {
+	m: &'a mut Move,
+	/// The orders in which the jokers and the cards played stand for it.
+	jokers: &'a [u32],
+	cards: Option<Vec<u32>>,
+	/// The hands a play changed what they score for: asked of the engine once.
+	typical: Option<Typical>,
+	/// The deals it was tried on so far, and what they add up to: the chance to clear the blind, and the worth.
+	sum: (f32, f32, f32),
+}
+
+impl Open<'_> {
+	fn worth(&self) -> f32 {
+		self.sum.2 / self.sum.0
+	}
+}
+
+/// How far behind the best a move may be after the first deals to be tried on more.
+const BEHIND: f32 = 0.06;
 
 impl Player {
 	/// The move to make in `g` after trying the best-rated ones. `view` is `g` as the player may assume it.
@@ -137,35 +160,52 @@ impl Player {
 	) {
 		let (spoils, dollar) = (Spoils::new(view), self.worth_of_a_dollar(view));
 		let orders = copying(view);
-		// What clears the blind for certain needs no second look.
-		let mut open: Vec<(&mut Move, Option<Typical>)> =
-			moves.iter_mut().filter(|m| m.clear < 1.0).map(|m| (m, None)).collect();
-		let mut sums: Vec<(f32, f32)> = open.iter().map(|(m, _)| (m.clear, m.worth)).collect();
+		// What clears the blind for certain needs no second look. The others go on as they would be made (see
+		// [`crate::odds::InRound::make`]).
+		let mut open: Vec<Open<'_>> = Vec::with_capacity(moves.len());
+		for m in moves.iter_mut().filter(|m| m.clear < 1.0) {
+			let jokers = usize::from(m.order).checked_sub(1).map_or(&[][..], |k| &orders[k]);
+			let cards = if m.play { line_up(view, m.mask, jokers, luck, &mut w.scratch) } else { None };
+			let sum = (1.0, m.clear, m.worth);
+			open.push(Open { m, jokers, cards, typical: None, sum });
+		}
 		let (mut deal, mut after) = (view.clone(), view.clone());
+		let mut least = f32::NEG_INFINITY;
 		for k in 0..deals {
+			if k == (deals / 4).max(4) {
+				// The rest of the deals are for those that may still be the best.
+				least = open.iter().map(Open::worth).fold(least, f32::max) - BEHIND;
+			}
 			deal.clone_from(view);
 			deal.resample_hidden(&format!("s{seed:x}.{k}"));
 			conceal(&mut deal);
-			for ((m, typical), sum) in open.iter_mut().zip(&mut sums) {
-				after.clone_from(&deal);
-				if let Some(k) = usize::from(m.order).checked_sub(1) {
-					put_in_order(&mut after, &orders[k]);
+			for o in &mut open {
+				if o.worth() < least {
+					continue;
 				}
-				let paid = 1.0 + dollar * m.paid;
-				let (clear, worth) = match after.step(m.action()).map(|()| after.flow.phase) {
+				after.clone_from(&deal);
+				if !o.jokers.is_empty() {
+					put_in_order(&mut after, o.jokers);
+				}
+				let mut action = o.m.action();
+				if let Some(cards) = &o.cards {
+					put_cards_in_order(&mut after, cards);
+					action = Action::Play(CardMask::first(cards.len()));
+				}
+				let paid = 1.0 + dollar * o.m.paid;
+				let (clear, worth) = match after.step(action).map(|()| after.flow.phase) {
 					Err(_) | Ok(Phase::GameOver) => (0.0, 0.0),
 					Ok(Phase::Round) => {
 						lay_out(&mut after);
-						let best = self.stand(&after, &copying(&after), t, m.play, typical, luck, w);
+						let best = self.stand(&after, &copying(&after), t, o.m.play, &mut o.typical, luck, w);
 						(best.clear, paid * best.worth)
 					}
-					Ok(_) => (1.0, paid + dollar * (spoils.hand * after.round.hands_left as f32 + spoils.held(m.mask))),
+					Ok(_) => (1.0, paid + dollar * (spoils.hand * after.round.hands_left as f32 + spoils.held(o.m.mask))),
 				};
-				*sum = (sum.0 + clear, sum.1 + worth);
+				o.sum = (o.sum.0 + 1.0, o.sum.1 + clear, o.sum.2 + worth);
 			}
 		}
-		for ((m, _), (clear, worth)) in open.into_iter().zip(sums) {
-			let n = deals as f32 + 1.0;
+		for Open { m, sum: (n, clear, worth), .. } in open {
 			(m.clear, m.worth) = (clear / n, worth / n);
 		}
 	}

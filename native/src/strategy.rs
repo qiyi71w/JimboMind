@@ -1001,7 +1001,7 @@ impl Scene<'_> {
 			}
 			let (mut then, _) = power(&trial, self.player, desk, self.luck);
 			if let Some((round, now)) = self.round {
-				let clears = now < 1.0 && !self.close && round.clears(&trial, &mut desk.work);
+				let clears = now < 1.0 && !self.close && round.clears(&trial, self.player, &mut desk.work);
 				then.ahead[0] = self.now.ahead[0]
 					+ if clears {
 						1.0 - now
@@ -1339,10 +1339,7 @@ impl Run {
 		// Who chooses the moves is shown those worth a look, and knows the blind by where the round stands.
 		let (moves, rated) = match &mut self.round {
 			Some(round) if g.flow.phase == Phase::Round => {
-				// While the order of the jokers is hidden, what a play scores is a guess that only many deals make a good one.
-				let guess = self.close && g.areas.jokers.iter().any(|c| c.core.face_down);
-				let deals = if guess { self.deals.max(16) } else { self.deals };
-				round.options(g, player, &mut desk.work, PLAYS, DISCARDS, deals)
+				round.options(g, player, &mut desk.work, PLAYS, DISCARDS, self.deals)
 			}
 			_ => (Vec::new(), 0.0),
 		};
@@ -1468,7 +1465,8 @@ impl Run {
 			let can_use = matches!(phase, Phase::Shop | Phase::Pack | Phase::Round) && !takes_cards(c.kind) && legal(use_);
 			let can_sell = phase == Phase::Shop && legal(sell);
 			if can_use {
-				scene.effect(Act::Game(use_), price(g, c.kind), settled(c.kind), desk, &mut x[side(0)]);
+				let cost = takes(c.kind, g.run.dollars);
+				scene.effect(Act::Game(use_), cost, settled(c.kind), desk, &mut x[side(0)]);
 			}
 			if can_sell {
 				scene.effect(Act::Game(sell), -c.core.sell_cost, false, desk, &mut x[side(1)]);
@@ -1514,8 +1512,9 @@ impl Run {
 					scene.effect(Act::Game(buy), cost, !consumable, desk, &mut x[side(0)]);
 				}
 				if can_use {
-					let (price, settled) = c.as_card().map_or((0.0, false), |c| (price(g, c.kind), settled(c.kind)));
-					scene.effect(Act::Game(at_once), cost + price, settled, desk, &mut x[side(1)]);
+					let left = g.run.dollars - cost;
+					let (more, settled) = c.as_card().map_or((0.0, false), |c| (takes(c.kind, left), settled(c.kind)));
+					scene.effect(Act::Game(at_once), cost + more, settled, desk, &mut x[side(1)]);
 				}
 				if let Some(k) = add(view, id, Place::Shop, x) {
 					if can_buy {
@@ -1572,8 +1571,8 @@ impl Run {
 					}
 					continue;
 				}
-				let (id, price, settled) = match c {
-					AnyCard::Card(card) => (identity(card.kind), price(g, card.kind), settled(card.kind)),
+				let (id, cost, settled) = match c {
+					AnyCard::Card(card) => (identity(card.kind), takes(card.kind, g.run.dollars), settled(card.kind)),
 					AnyCard::Playing(card) => {
 						draw_face(card, 1.0, &mut x[PLAIN..PLAIN + FACE]);
 						(PLAYING, 0.0, true)
@@ -1582,13 +1581,14 @@ impl Run {
 				let aimed = c.as_card().is_some_and(|c| takes_cards(c.kind));
 				let can = !aimed && legal(pick);
 				if can {
-					scene.effect(Act::Game(pick), price, settled, desk, &mut x[side(0)]);
+					scene.effect(Act::Game(pick), cost, settled, desk, &mut x[side(0)]);
 				}
 				// The joker it makes needs room.
 				let swap = weakest.filter(|_| !can && makes_joker(c)).map(|joker| Act::Swap { joker, then: pick });
-				if let Some(Act::Swap { joker, .. }) = swap {
+				if let Some((Act::Swap { joker, .. }, card)) = swap.zip(c.as_card()) {
 					let sold = g.areas.jokers[usize::from(joker)].core.sell_cost;
-					scene.effect(Act::Game(pick), if price > 0.0 { price } else { -sold }, false, desk, &mut x[side(1)]);
+					let cost = takes(card.kind, g.run.dollars + sold) - sold;
+					scene.effect(Act::Game(pick), cost, false, desk, &mut x[side(1)]);
 				}
 				let Some(k) = add(view, id, Place::Pack, x) else {
 					continue;
@@ -1669,31 +1669,40 @@ fn settled(kind: Kind) -> bool {
 	)
 }
 
-/// The money that using a consumable of `kind` takes, where the rest of what it does is up to chance.
-fn price(g: &Game, kind: Kind) -> f64 {
+/// The money that using a consumable of `kind` takes from a player with `dollars`, where the rest of what it does is up to
+/// chance.
+fn takes(kind: Kind, dollars: f64) -> f64 {
 	match kind {
-		Kind::Spectral(Spectral::Wraith) => g.run.dollars,
+		Kind::Spectral(Spectral::Wraith) => dollars,
 		Kind::Spectral(Spectral::Immolate) => -20.0,
 		_ => 0.0,
 	}
 }
 
-/// The sets `all` with the cards the boss holds on to among them, `forced`, each in place of another.
+/// The targets `all` with the cards the boss holds on to among them, `forced`, each in place of another.
 fn with_forced(all: Vec<Target>, forced: CardMask) -> Vec<Target> {
 	let mut out: Vec<Target> = Vec::with_capacity(all.len());
+	let mut add = |target: Target| {
+		if !out.contains(&target) {
+			out.push(target);
+		}
+	};
 	for target in all {
-		let target = match target {
+		match target {
 			Target::Cards(set) => {
 				let mut free = set.bits() & !forced.bits();
 				for _ in 0..(forced.bits() & !set.bits()).count_ones() {
 					free &= free.wrapping_sub(1);
 				}
-				Target::Cards(CardMask::from_bits(free | forced.bits()))
+				add(Target::Cards(CardMask::from_bits(free | forced.bits())));
 			}
-			copy => copy,
-		};
-		if !out.contains(&target) {
-			out.push(target);
+			Target::Copy { from, to } => match forced.indices().next() {
+				Some(held) if held != from && held != to => {
+					add(Target::Copy { from: held, to });
+					add(Target::Copy { from, to: held });
+				}
+				_ => add(target),
+			},
 		}
 	}
 	out
@@ -2063,7 +2072,8 @@ mod tests {
 	#[test]
 	fn a_tarot_can_be_used_on_the_card_a_boss_holds() {
 		let mut g = Game::new_run("BELL", Back::Red, Stake::Gold);
-		for tarot in [Tarot::Justice, Tarot::Empress] {
+		g.areas.limits.consumables.limit = 3.0;
+		for tarot in [Tarot::Justice, Tarot::Empress, Tarot::Death] {
 			g.inject(Inject::Consumable {
 				card: Consumable::Tarot(tarot),
 				edition: None,
@@ -2077,26 +2087,33 @@ mod tests {
 		g.blind_select.on_deck = Some(BlindSlot::Boss);
 		g.step(Action::SelectBlind).unwrap();
 		let held = forced_mask(&g.areas.hand.cards).expect("Cerulean Bell holds a card");
+		// It is worth neither the most nor the least.
+		let mut others = [Rank::Two, Rank::Three, Rank::Four, Rank::Jack, Rank::Queen, Rank::King, Rank::Ace].into_iter();
+		for (i, c) in g.areas.hand.cards.iter_mut().enumerate() {
+			c.rank = if held.bits() >> i & 1 == 1 { Rank::Eight } else { others.next().unwrap() };
+			c.suit = Suit::ALL[i % 4];
+		}
 		let mut run = Run::new(g, 1);
 		run.advance(&player(), &mut Desk::default());
-		let sets: Vec<CardMask> = run
-			.view
-			.acts
-			.iter()
-			.filter_map(|(_, act)| match act {
-				Act::Game(Action::UseConsumable { targets, .. }) if targets.len() > 0 => Some(*targets),
-				_ => None,
-			})
-			.collect();
-		assert!(sets.iter().any(|s| s.len() == 1) && sets.iter().any(|s| s.len() == 2), "{sets:?}");
-		assert!(sets.iter().all(|s| s.bits() & held.bits() == held.bits()), "{sets:?}");
+		let (mut sets, mut copies) = (Vec::new(), 0);
+		for (_, act) in &run.view.acts {
+			match *act {
+				Act::Game(Action::UseConsumable { targets, .. }) => sets.push(targets.bits()),
+				Act::Copy { from, to, .. } => {
+					assert!(held.bits() == 1 << from || held.bits() == 1 << to);
+					copies += 1;
+				}
+				_ => {}
+			}
+		}
+		assert!(sets.iter().all(|s| s & held.bits() == held.bits()), "{sets:?}");
+		assert!([1, 2].iter().all(|n| sets.iter().any(|s| s.count_ones() == *n)) && copies > 1, "{sets:?} {copies}");
 	}
 
-	/// A consumable held that picks its cards itself can be used on the hand an open pack shows.
-	#[test]
-	fn a_held_consumable_can_be_used_while_a_pack_is_open() {
+	/// The first shop of a run with strong hands and $50.
+	fn shop(seed: &str) -> Run {
 		let (player, mut desk) = (player(), Desk::default());
-		let mut g = Game::new_run("PACK", Back::Red, Stake::Gold);
+		let mut g = Game::new_run(seed, Back::Red, Stake::Gold);
 		for hand in HandType::ALL {
 			g.hands.level_up(hand, 30.0);
 		}
@@ -2107,6 +2124,36 @@ mod tests {
 			let first = run.view.offered().next().unwrap();
 			run.act(first, &player, &mut desk);
 		}
+		run
+	}
+
+	/// Wraith bought and used takes its price and all the money that is left.
+	#[test]
+	fn wraith_is_said_to_take_what_is_left() {
+		let (player, mut desk) = (player(), Desk::default());
+		let mut run = shop("WRAITH");
+		run.game.inject(Inject::Consumable {
+			card: Consumable::Spectral(Spectral::Wraith),
+			edition: None,
+		});
+		let mut wraith = run.game.areas.consumables.pop().unwrap();
+		wraith.core.cost = 4.0;
+		run.game.areas.shop_jokers[0] = AnyCard::Card(wraith);
+		run.game.run.dollars = 10.0;
+		run.look(&player, &mut desk);
+		let act = run.view.acts.iter().find(|(_, a)| matches!(a, Act::Game(Action::BuyAndUse { index: 0, .. })));
+		let index = usize::from(act.expect("offered").0);
+		let k = index - VERBS;
+		assert_eq!(run.view.tokens[k / 2].x[side(k % 2)][2 + LEVELS + AHEAD + 1], -1.0);
+		run.act(index, &player, &mut desk);
+		assert_eq!(run.game.run.dollars, 0.0);
+	}
+
+	/// A consumable held that picks its cards itself can be used on the hand an open pack shows.
+	#[test]
+	fn a_held_consumable_can_be_used_while_a_pack_is_open() {
+		let (player, mut desk) = (player(), Desk::default());
+		let mut run = shop("PACK");
 		run.game.areas.shop_boosters[0].kind = Kind::Booster(Booster::ArcanaNormal1);
 		run.game.inject(Inject::Consumable {
 			card: Consumable::Spectral(Spectral::Immolate),
@@ -2293,6 +2340,18 @@ mod tests {
 		let (mut n, luck) = (0, PseudoRandom::new_untraced("look"));
 		for (seed, back) in Back::simulated().enumerate() {
 			wander(300 + seed as u64, back, |run, player, desk| {
+				// The money it leaves is known even where the rest is up to chance.
+				for &(index, act) in &run.view.acts {
+					let Some(k) = usize::from(index).checked_sub(VERBS) else { continue };
+					let x = &run.view.tokens[k / 2].x[side(k % 2)];
+					if matches!(act, Act::Move(_)) || x[0] != 1.0 {
+						continue;
+					}
+					let mut other = twin(run);
+					other.apply(act, desk);
+					let brought = (other.game.run.dollars - run.game.run.dollars) as f32 / 10.0;
+					assert_eq!(x[2 + LEVELS + AHEAD + 1], brought.clamp(-3.0, 3.0), "{act:?}");
+				}
 				if !matches!(run.game.flow.phase, Phase::Shop | Phase::Pack) {
 					return;
 				}
