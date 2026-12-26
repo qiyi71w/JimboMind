@@ -2092,6 +2092,39 @@ mod tests {
 		assert!(sets.iter().all(|s| s.bits() & held.bits() == held.bits()), "{sets:?}");
 	}
 
+	/// A consumable held that picks its cards itself can be used on the hand an open pack shows.
+	#[test]
+	fn a_held_consumable_can_be_used_while_a_pack_is_open() {
+		let (player, mut desk) = (player(), Desk::default());
+		let mut g = Game::new_run("PACK", Back::Red, Stake::Gold);
+		for hand in HandType::ALL {
+			g.hands.level_up(hand, 30.0);
+		}
+		g.run.dollars = 50.0;
+		let mut run = Run::new(g, 1);
+		run.advance(&player, &mut desk);
+		while run.game.flow.phase != Phase::Shop {
+			let first = run.view.offered().next().unwrap();
+			run.act(first, &player, &mut desk);
+		}
+		run.game.areas.shop_boosters[0].kind = Kind::Booster(Booster::ArcanaNormal1);
+		run.game.inject(Inject::Consumable {
+			card: Consumable::Spectral(Spectral::Immolate),
+			edition: None,
+		});
+		run.look(&player, &mut desk);
+		let cards = |g: &Game| g.areas.deck.len() + g.areas.hand.cards.len() + g.areas.discard.len();
+		let before = cards(&run.game);
+		for which in [
+			(|a| matches!(a, Action::OpenBooster(0))) as fn(&Action) -> bool,
+			|a| matches!(a, Action::UseConsumable { index: 0, targets } if targets.len() == 0),
+		] {
+			let act = run.view.acts.iter().find(|(_, a)| matches!(a, Act::Game(a) if which(a)));
+			run.act(usize::from(act.expect("offered").0), &player, &mut desk);
+		}
+		assert_eq!((run.game.flow.phase, cards(&run.game)), (Phase::Pack, before - 5));
+	}
+
 	/// Other deals show what a step brought by luck: the shop after a blind, a new one, the cards of a pack.
 	#[test]
 	fn whatever_chance_brings_is_dealt_again() {

@@ -10,7 +10,7 @@ use sim::card::{Card, Forced, SuitTest};
 use sim::data::{Back, BlindKind, Edition, Enhancement, HandType, HandType as H, Joker, Rank, Seal, Suit};
 use sim::game::{Phase, Scratch};
 use sim::hand_eval::{self, EvalFlags};
-use sim::rng::{PseudoRandom, Xorshift};
+use sim::rng::{PseudoRandom, Xorshift, splitmix64};
 use sim::{Action, ActionError, CardMask, Game, PlayingCard};
 
 use crate::search::Effort;
@@ -1336,17 +1336,21 @@ impl Player {
 		let steel = |c: &PlayingCard| c.enhancement == Enhancement::Steel && !c.core.debuff;
 		let holding = [Joker::Baron, Joker::ShootTheMoon, Joker::RaisedFist, Joker::Blackboard, Joker::Half];
 		let weighs = !hidden && (g.areas.hand.cards.iter().any(steel) || holding.into_iter().any(any));
-		// Jokers that copy others can be put before every play where they bring the most for it. Where they lie face down every
-		// stream has another order.
+		// Jokers that copy others can be put before every play where they bring the most for it. Where they lie face down the
+		// streams differ in their order.
 		let set_out = |copy: &mut Game, order: u8, stream: usize| {
 			let jokers = &mut copy.areas.jokers;
 			if let Some(k) = usize::from(order).checked_sub(1) {
 				jokers.sort_by_key(|c| orders[k].iter().position(|&id| id == c.core.id));
 			}
 			if guess {
-				let mut r = Xorshift::new(stream as u64 + 1);
+				// One order for every two streams, the second has it reversed: each joker comes before each other in half of them.
+				let mut r = Xorshift::new(splitmix64(stream as u64 / 2));
 				for i in (1..jokers.len()).rev() {
 					jokers.swap(i, r.below(i + 1));
+				}
+				if stream % 2 == 1 {
+					jokers.reverse();
 				}
 			}
 		};
@@ -1740,7 +1744,7 @@ impl Player {
 	/// left behind to `log`. Returns whether it was cleared. With `explore`, that share of the moves is sampled
 	/// instead of the best.
 	pub fn play(&self, g: &mut Game, seed: u64, explore: f64, w: &mut Work, mut log: impl FnMut(&Row)) -> bool {
-		let mut rng = Xorshift::new(sim::rng::splitmix64(seed));
+		let mut rng = Xorshift::new(splitmix64(seed));
 		let luck = Luck::new(seed);
 		let mut typical: Option<Typical> = None;
 		let mut copy: Option<Game> = None;
@@ -2358,6 +2362,24 @@ mod tests {
 		g.blind.chips = 150.0;
 		let seen: Vec<f32> = (0..200).map(|seed| player.decide(&g, seed, 0, &mut w).clear).collect();
 		assert!(seen.iter().all(|c| *c < 0.95) && seen.iter().any(|c| *c > 0.0), "{seen:?}");
+	}
+
+	/// Jokers face down may lie in any order, and a play that clears the blind in only one is not certain.
+	#[test]
+	fn jokers_face_down_lie_in_any_order() {
+		use Rank::{Eight, Five, King, Six, Ten, Three, Two};
+		let (player, mut w) = (player(), Work::default());
+		let mut g = against(BlindKind::FinalAcorn, &[Joker::Joker, Joker::Cavendish]);
+		assert!(g.areas.jokers.iter().all(|c| c.core.face_down));
+		hold(&mut g, [King, King, Two, Three, Five, Six, Eight, Ten], &[]);
+		(g.round.hands_left, g.round.discards_left) = (1.0, 0.0);
+		// (10 + 20) x (2 + 4) x 3 one way, (10 + 20) x (2 x 3 + 4) the other.
+		g.blind.chips = 400.0;
+		let m = player.decide(&g, 3, 0, &mut w);
+		assert!(m.play && m.clear == 0.5, "{m:?}");
+		g.blind.chips = 300.0;
+		let m = player.decide(&g, 3, 0, &mut w);
+		assert!(m.play && m.clear == 1.0, "{m:?}");
 	}
 
 	/// A joker that copies others copies for every play the one that helps it most, and goes back to where it was.
