@@ -142,18 +142,43 @@ fn through(points: &[(f32, f32)], x: f32) -> f32 {
 	(0..points.len()).map(part).sum()
 }
 
+/// A set of cards to score, by their ids, with the hands and discards left then.
+type Set = ([u32; LONGEST], [f64; 2]);
+
+/// The chips and the mult that sets of cards come to.
+#[derive(Default)]
+pub struct Sets(Vec<(Set, (f64, f64))>);
+
+impl Sets {
+	fn find(&self, set: &Set) -> Option<(f64, f64)> {
+		self.0.iter().find(|(s, _)| s == set).map(|(_, made)| *made)
+	}
+
+	/// Adds those of `others` in which none of the cards `changed` is.
+	pub fn add(&mut self, others: &Sets, changed: &[u32]) {
+		for (set, made) in &others.0 {
+			if !set.0.iter().any(|id| changed.contains(id)) && self.find(set).is_none() {
+				self.0.push((*set, *made));
+			}
+		}
+	}
+}
+
 impl Typical {
 	/// `g` with its hidden state as the player may assume it: a face-down card counts as the card it stands for there.
 	pub fn new(g: &Game, luck: &PseudoRandom, scratch: &mut Scratch) -> Typical {
-		Typical::work_out(g, luck, scratch, None)
+		Typical::work_out(g, luck, scratch, None, &mut Sets::default())
 	}
 
-	/// The scores now that the level of `hand` has changed, and nothing else that they count.
-	pub fn raised(&self, hand: HandType, g: &Game, luck: &PseudoRandom, scratch: &mut Scratch) -> Typical {
-		Typical::work_out(g, luck, scratch, Some((self, hand)))
-	}
-
-	fn work_out(g: &Game, luck: &PseudoRandom, scratch: &mut Scratch, known: Option<(&Typical, HandType)>) -> Typical {
+	/// The same from what is `known`: the scores before the level of a hand changed, and nothing else that they count, and what
+	/// `sets` of the cards come to. The others it needs are added to those.
+	pub fn work_out(
+		g: &Game,
+		luck: &PseudoRandom,
+		scratch: &mut Scratch,
+		known: Option<(&Typical, HandType)>,
+		sets: &mut Sets,
+	) -> Typical {
 		let flags = g.areas.eval_flags();
 		let held: Vec<PlayingCard> = g
 			.areas
@@ -177,6 +202,10 @@ impl Typical {
 		}
 		// The chips and the mult a play of `cards` comes to.
 		let mut play = |cards: &[PlayingCard], hands: f64, discards: f64| -> (f64, f64) {
+			let set = (std::array::from_fn(|i| cards.get(i).map_or(u32::MAX, |c| c.core.id)), [hands, discards]);
+			if let Some(made) = sets.find(&set) {
+				return made;
+			}
 			let copy = scratch.copy(g, luck);
 			copy.round.hands_left = hands;
 			copy.round.discards_left = discards;
@@ -185,10 +214,12 @@ impl Typical {
 			hand.extend_from_slice(cards);
 			hand.extend_from_slice(&rest[..rest.len().saturating_sub(cards.len())]);
 			let n = if fill { LONGEST.min(hand.len()) } else { cards.len() };
-			match copy.preview_play(CardMask::first(n)) {
+			let made = match copy.preview_play(CardMask::first(n)) {
 				Ok(_) => (copy.run.last_hand_chips, copy.run.last_hand_mult),
 				Err(_) => (0.0, 0.0),
-			}
+			};
+			sets.0.push((set, made));
+			made
 		};
 		let value = |(chips, mult): (f64, f64)| (chips * mult).floor() as f32;
 		let (hands, discards) = (g.round.hands_left, g.round.discards_left);
@@ -1966,6 +1997,9 @@ pub struct Choice {
 	pub grown: [f32; 3],
 }
 
+/// How far a play may score beyond what the strongest one lets expect of it.
+const NEAR: f32 = 2.5;
+
 /// A round whose moves someone else chooses among those worth a look.
 #[derive(Clone)]
 pub struct InRound {
@@ -1973,6 +2007,8 @@ pub struct InRound {
 	/// The typical scores until the next hand is played.
 	typical: Option<Typical>,
 	pub turn: u32,
+	/// How many times what its cards alone would the strongest play scored when the moves were last rated.
+	lift: f32,
 	/// The inputs of the estimates along the way, if they are kept.
 	pub rows: Option<Vec<Row>>,
 }
@@ -1983,6 +2019,7 @@ impl InRound {
 			seed,
 			typical: None,
 			turn: 0,
+			lift: 0.0,
 			rows: record.then(Vec::new),
 		}
 	}
@@ -1992,26 +2029,33 @@ impl InRound {
 		self.typical = None;
 	}
 
-	/// Whether a play clears the blind for certain in `view`, the round after something other than a move has changed it.
-	pub fn clears(&self, view: &Game, player: &Player, w: &mut Work) -> bool {
+	/// Whether a play clears the blind for certain in `view`, the round after something other than a move has changed it. With
+	/// `part` only plays with one of these hand positions are looked at, as the others clear it no more than before, and of
+	/// those only the ones that may come near.
+	pub fn clears(&self, view: &Game, player: &Player, part: Option<u32>, w: &mut Work) -> bool {
 		let guess = |c: &Card| c.core.face_down || c.is_active_joker(Joker::Misprint);
 		if view.blind.active(BlindKind::Hook) || view.areas.jokers.iter().any(guess) {
 			return false;
 		}
 		let luck = Luck::new(self.seed);
-		let along = |c: &Card| c.is_active_joker(Joker::Blackboard) || c.is_active_joker(Joker::RaisedFist);
-		if view.areas.jokers.iter().any(along) {
-			// What is thrown along can make the difference. The scores from before will do: only certainty counts here.
-			let t = self.typical.unwrap_or_else(|| Typical::new(view, luck.first(), &mut w.scratch));
-			return player.rate(view, &t, &luck, w, false, &[]).is_some_and(|m| m.clear >= 1.0);
-		}
-		let Work { scratch, picks, cores, .. } = w;
-		selections(view, picks, cores);
+		selections(view, &mut w.picks, &mut w.cores);
 		let need = view.blind.chips - view.round.chips;
+		let along = |c: &Card| c.is_active_joker(Joker::Blackboard) || c.is_active_joker(Joker::RaisedFist);
+		let along = view.areas.jokers.iter().any(along);
+		// Without the red cards held, Blackboard multiplies by three.
+		let reach = NEAR * self.lift * if along { 3.0 } else { 1.0 };
+		let wanted = |c: &&Core| part.is_none_or(|p| c.play & p != 0 && f64::from(reach * c.estimate) >= need);
+		if along {
+			// What is thrown along can make the difference. The scores from before will do: only certainty counts here.
+			let some = w.cores.iter().any(|c| wanted(&c));
+			let t = some.then(|| self.typical.unwrap_or_else(|| Typical::new(view, luck.first(), &mut w.scratch)));
+			return t.is_some_and(|t| player.rate(view, &t, &luck, w, false, &[]).is_some_and(|m| m.clear >= 1.0));
+		}
+		let Work { scratch, cores, .. } = w;
 		// If any play does, one of these: the best of every poker hand, and the strongest of the others.
 		let mut seen = [false; KINDS];
 		cores.sort_by_cached_key(|c| std::mem::replace(&mut seen[c.hand], true));
-		cores.iter().take(SCORED / 2).any(|c| {
+		cores.iter().filter(wanted).take(SCORED / 2).any(|c| {
 			let copy = scratch.copy(view, luck.first());
 			copy.run.probabilities = 0.0;
 			copy.preview_hand(CardMask::from_bits(c.play)).is_ok_and(|score| score as f64 >= need)
@@ -2046,7 +2090,10 @@ impl InRound {
 		let t = self.typical.get_or_insert_with(|| Typical::new(view, luck.first(), &mut w.scratch));
 		let mut out: Vec<Move> = Vec::with_capacity(2 * plays + discards);
 		let (mut p, mut d) = (plays, discards);
-		if let Some(mut best) = player.rate(view, t, &luck, w, true, &copying(view)) {
+		let sure = player.rate(view, t, &luck, w, true, &copying(view));
+		let strongest = w.cores.iter().max_by(|a, b| a.score.total_cmp(&b.score));
+		self.lift = strongest.map_or(0.0, |c| c.score / c.estimate.max(1.0));
+		if let Some(mut best) = sure {
 			// Where one play clears the blind for certain, all others that do.
 			let need = (view.blind.chips - view.round.chips) as f32;
 			let mine = w.cores.iter().find(|c| best.play && c.play == best.mask);
@@ -2248,7 +2295,7 @@ mod tests {
 			for hand in HandType::ALL {
 				let mut higher = g.clone();
 				higher.hands.level_up(hand, 2.0);
-				let raised = t.raised(hand, &higher, &luck, &mut scratch);
+				let raised = Typical::work_out(&higher, &luck, &mut scratch, Some((&t, hand)), &mut Sets::default());
 				assert_eq!(raised, Typical::new(&higher, &luck, &mut scratch), "{hand:?}");
 			}
 		}
@@ -2511,9 +2558,9 @@ mod tests {
 		g.hands.level_up(H::Pair, 1.0);
 		g.blind.chips = 405.0;
 		let round = InRound::new(1, false);
-		assert!(round.clears(&g, &player, &mut w));
+		assert!(round.clears(&g, &player, None, &mut w));
 		g.blind.chips = 406.0;
-		assert!(!round.clears(&g, &player, &mut w));
+		assert!(!round.clears(&g, &player, None, &mut w));
 	}
 
 	/// Cards that multiply go behind those that add, unless Hanging Chad has the first one score again. Plays are rated in the
