@@ -94,6 +94,18 @@ def test_other_deals_change_what_chance_brought_and_nothing_else(weights):
     assert sum(a == b for a, b in zip(shops, shops[1:])) < 0.2 * len(shops)
 
 
+def test_a_run_that_ends_is_told_of_with_what_other_deals_would_have_led_to(weights):
+    """Without them its loss would count in full, while the luck of those that go on is taken out."""
+    table, again, lost = J.Table(64, weights, 5000, DECKS, pause=True), np.repeat([[3], [0]], 64, axis=1), 0
+    for _ in range(60):
+        ends = table.step(table.observe()["offered"].argmax(1), again)
+        others = table.others()
+        times, over = np.bincount(others["seat"], minlength=64), ends["over"] & ~ends["won"]
+        assert (times[over] == 3).all()
+        lost += over.sum()
+    assert lost > 50
+
+
 def test_chances_are_told_from_the_table_alone(weights):
     torch = pytest.importorskip("torch")
     from jimbomind.own.net import Batch, Net, Shape

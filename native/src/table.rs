@@ -305,9 +305,10 @@ impl Table {
 		let table = &*self;
 		py.detach(|| {
 			free.into_par_iter().for_each_init(Desk::default, |desk, (k, seat)| {
-				let rounds = std::mem::take(&mut seat.run.rounds);
+				let (rounds, others) = (std::mem::take(&mut seat.run.rounds), std::mem::take(&mut seat.run.others));
 				*seat = table.deal(k, desk);
 				seat.run.rounds.splice(0..0, rounds);
+				seat.run.others = others;
 			});
 		});
 		self.next += dealt;

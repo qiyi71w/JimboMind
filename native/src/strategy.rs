@@ -1290,6 +1290,7 @@ impl Run {
 	/// Takes the action `index`, one the view offers, and goes on to the next decision. What chance brings on the way is dealt
 	/// `again`.
 	pub fn act(&mut self, index: usize, again: Again, player: &Player, desk: &mut Desk) {
+		self.others.clear();
 		if self.over.is_some() {
 			// The run ended before its first decision.
 			return;
