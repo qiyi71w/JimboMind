@@ -1180,6 +1180,8 @@ pub struct Run {
 	pub close: bool,
 	/// On how many deals of what is hidden to follow up the moves of a round, but for those far behind (see [`Player::foresee`]).
 	pub deals: usize,
+	/// Whether only the round at play is played out. What comes after it is told plainly: nobody chooses there.
+	pub once: bool,
 	memo: Memo,
 	/// The round at play.
 	round: Option<InRound>,
@@ -1209,6 +1211,7 @@ impl Run {
 			plain: false,
 			close: false,
 			deals: 0,
+			once: false,
 			memo: Memo::default(),
 			round: None,
 			fought: false,
@@ -1236,6 +1239,23 @@ impl Run {
 		(run.came, run.fought) = (self.came, self.fought);
 		run.round = self.round.as_ref().map(InRound::without_rows);
 		run
+	}
+
+	/// A copy of the run after the action `index` of the round it is in, with all that is hidden dealt anew by `seed` before.
+	/// Only that round is to be played out.
+	pub fn branch(&self, index: usize, seed: u64, player: &Player, desk: &mut Desk) -> Run {
+		let mut run = self.dealt_anew(seed);
+		(run.pause, run.plain, run.once) = (true, false, true);
+		run.memo = self.memo.clone();
+		let (act, came) = self.chosen(index);
+		(run.came, run.fought) = (came, false);
+		run.apply(act, desk);
+		run.advance(player, desk);
+		run
+	}
+
+	pub fn in_round(&self) -> bool {
+		self.round.is_some()
 	}
 
 	/// How often to deal again what the `act` leads to, where chance decides that: the cards of a round, a new shop, a pack,
@@ -1332,6 +1352,7 @@ impl Run {
 			self.rounds.push((rows, cleared, self.game.round.hands_left as f32));
 		}
 		self.fought = true;
+		self.plain |= self.once;
 		if !cleared {
 			self.over = Some(false);
 		}
@@ -2091,6 +2112,32 @@ mod tests {
 			});
 		}
 		assert!(n > 1000 && deepest >= 4, "{n} decisions, ante {deepest}");
+	}
+
+	/// Nor do the copies that play a round out know more than the player: whatever is really hidden, they come to the same.
+	#[test]
+	fn a_branch_ignores_the_hidden_state() {
+		let (mut n, mut ended) = (0, 0);
+		for (seed, back) in Back::simulated().enumerate() {
+			wander(100 + seed as u64, back, |run, player, desk| {
+				if !run.in_round() {
+					return;
+				}
+				n += 1;
+				let mut other = twin(run);
+				other.game.resample_hidden(&format!("again{n}"));
+				other.look(player, desk);
+				let index = run.view.offered().nth(n % run.view.acts.len()).unwrap();
+				let a = run.branch(index, n as u64, player, desk);
+				let b = other.branch(index, n as u64, player, desk);
+				ended += usize::from(a.fought);
+				let state = |r: &Run| (r.over, r.fought, r.game.round.chips, r.game.run.dollars, r.view.global);
+				assert_eq!(state(&a), state(&b), "{back:?} decision {n}");
+				let tokens = |r: &Run| r.view.tokens.iter().map(|t| (t.id, t.area, t.x)).collect::<Vec<_>>();
+				assert_eq!(tokens(&a), tokens(&b), "{back:?} decision {n}");
+			});
+		}
+		assert!(n > 500 && ended > 50 && ended < n, "{ended} of {n}");
 	}
 
 	/// What Vampire on sale would score with stays the same whatever lies under the stones.

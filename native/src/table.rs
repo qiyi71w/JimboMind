@@ -33,6 +33,30 @@ struct Seat {
 	idle: bool,
 }
 
+impl Seat {
+	/// What the step just taken came to.
+	fn end(&self) -> End {
+		let run = &self.run;
+		let end = End {
+			fought: run.fought,
+			..End::default()
+		};
+		let Some(won) = run.over else { return end };
+		End {
+			over: true,
+			won,
+			place: if won { PLACES as i32 } else { place(&run.game) as i32 },
+			game: self.game,
+			..end
+		}
+	}
+
+	/// Whether nothing is left to play: a copy that was only to play out a round is done with it (see [`Table::branch`]).
+	fn done(&self) -> bool {
+		self.idle || self.run.once && self.run.fought
+	}
+}
+
 #[pyclass]
 pub struct Table {
 	seats: Vec<Seat>,
@@ -168,6 +192,16 @@ fn show<'py>(py: Python<'py>, all: &[Option<Sight>], width: usize) -> PyResult<B
 	Ok(d)
 }
 
+fn tell<'py>(py: Python<'py>, ends: &[End]) -> PyResult<Bound<'py, PyDict>> {
+	let d = PyDict::new(py);
+	d.set_item("over", ends.iter().map(|e| e.over).collect::<Vec<_>>().to_pyarray(py))?;
+	d.set_item("won", ends.iter().map(|e| e.won).collect::<Vec<_>>().to_pyarray(py))?;
+	d.set_item("fought", ends.iter().map(|e| e.fought).collect::<Vec<_>>().to_pyarray(py))?;
+	d.set_item("place", ends.iter().map(|e| e.place).collect::<Vec<_>>().to_pyarray(py))?;
+	d.set_item("game", ends.iter().map(|e| e.game).collect::<Vec<_>>().to_pyarray(py))?;
+	Ok(d)
+}
+
 #[pymethods]
 impl Table {
 	#[new]
@@ -266,7 +300,7 @@ impl Table {
 		}
 		let again = |i: usize| again.map_or_else(Again::default, |a| Again { cards: a[i] as usize, shops: a[n + i] as usize });
 		// A run that ended before its first decision has none to take.
-		let takes = |s: &Seat, a: i64| s.idle || s.run.over.is_some() || s.run.view.offered().any(|i| i as i64 == a);
+		let takes = |s: &Seat, a: i64| s.done() || s.run.over.is_some() || s.run.view.offered().any(|i| i as i64 == a);
 		if let Some(i) = (0..actions.len()).find(|&i| !takes(&self.seats[i], actions[i])) {
 			return Err(PyValueError::new_err(format!("seat {i}: action {} is not offered", actions[i])));
 		}
@@ -278,24 +312,13 @@ impl Table {
 				.zip(actions)
 				.enumerate()
 				.map_init(Desk::default, |desk, (i, (seat, &action))| {
-					if seat.idle {
+					if seat.done() {
+						seat.idle = true;
 						seat.run.others.clear();
 						return End::default();
 					}
-					let run = &mut seat.run;
-					run.act(action as usize, again(i), &table.player, desk);
-					let end = End {
-						fought: run.fought,
-						..End::default()
-					};
-					let Some(won) = run.over else { return end };
-					End {
-						over: true,
-						won,
-						place: if won { PLACES as i32 } else { place(&run.game) as i32 },
-						game: seat.game,
-						..end
-					}
+					seat.run.act(action as usize, again(i), &table.player, desk);
+					seat.end()
 				})
 				.collect()
 		});
@@ -306,6 +329,10 @@ impl Table {
 		let table = &*self;
 		py.detach(|| {
 			free.into_par_iter().for_each_init(Desk::default, |desk, (k, seat)| {
+				if table.games.is_some_and(|n| k >= n) {
+					seat.idle = true;
+					return;
+				}
 				let (rounds, others) = (std::mem::take(&mut seat.run.rounds), std::mem::take(&mut seat.run.others));
 				*seat = table.deal(k, desk);
 				seat.run.rounds.splice(0..0, rounds);
@@ -314,13 +341,56 @@ impl Table {
 		});
 		self.next += dealt;
 		self.seats = seats;
-		let d = PyDict::new(py);
-		d.set_item("over", ends.iter().map(|e| e.over).collect::<Vec<_>>().to_pyarray(py))?;
-		d.set_item("won", ends.iter().map(|e| e.won).collect::<Vec<_>>().to_pyarray(py))?;
-		d.set_item("fought", ends.iter().map(|e| e.fought).collect::<Vec<_>>().to_pyarray(py))?;
-		d.set_item("place", ends.iter().map(|e| e.place).collect::<Vec<_>>().to_pyarray(py))?;
-		d.set_item("game", ends.iter().map(|e| e.game).collect::<Vec<_>>().to_pyarray(py))?;
-		Ok(d)
+		tell(py, &ends)
+	}
+
+	/// Copies of the runs in `seats`, each after one of the `actions` of the round it is in, with all that is hidden dealt anew by
+	/// one of the `seeds` before: a table that only plays these rounds out, and what the first step came to, as told by `step`. A
+	/// copy whose round is over shows what the run faces then once more, and nothing after that.
+	fn branch<'py>(
+		&self,
+		py: Python<'py>,
+		seats: PyReadonlyArray1<'py, i64>,
+		actions: PyReadonlyArray1<'py, i64>,
+		seeds: PyReadonlyArray1<'py, u64>,
+	) -> PyResult<(Table, Bound<'py, PyDict>)> {
+		let (seats, actions, seeds) = (seats.as_slice()?, actions.as_slice()?, seeds.as_slice()?);
+		if actions.len() != seats.len() || seeds.len() != seats.len() {
+			return Err(PyValueError::new_err("one action and one seed per copy"));
+		}
+		let from = |i: i64| usize::try_from(i).ok().and_then(|i| self.seats.get(i));
+		let can = |i: i64, a: i64| {
+			from(i).is_some_and(|s| !s.idle && s.run.in_round() && s.run.view.offered().any(|k| k as i64 == a))
+		};
+		if let Some((i, a)) = seats.iter().zip(actions).find(|&(&i, &a)| !can(i, a)) {
+			return Err(PyValueError::new_err(format!("seat {i} is in no round that offers action {a}")));
+		}
+		let copies: Vec<Seat> = py.detach(|| {
+			(seats.par_iter().zip(actions).zip(seeds))
+				.map_init(Desk::default, |desk, ((&i, &action), &seed)| {
+					let seat = &self.seats[i as usize];
+					let run = seat.run.branch(action as usize, seed, &self.player, desk);
+					Seat {
+						idle: run.over.is_some(),
+						run,
+						game: seat.game,
+					}
+				})
+				.collect()
+		});
+		let ends: Vec<End> = copies.iter().map(Seat::end).collect();
+		let table = Table {
+			seats: copies,
+			player: self.player.clone(),
+			first: self.first,
+			decks: self.decks.clone(),
+			games: Some(0),
+			next: 0,
+			record: 0.0,
+			pause: true,
+			deals: 0,
+		};
+		Ok((table, tell(py, &ends)?))
 	}
 
 	/// Hands over the kept in-round estimates: their inputs `x`, whether each one's blind was `cleared`, and the

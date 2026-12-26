@@ -132,6 +132,39 @@ def test_dealing_again_leaves_the_real_games_as_they_are(weights):
     assert told > 5000 and table.dealt() == twin.dealt() > 100
 
 
+def test_rounds_are_played_out_on_copies(weights):
+    table, twin = (J.Table(64, weights, 7000, DECKS) for _ in range(2))
+    r, ended, unlike = np.random.default_rng(0), 0, 0
+    for _ in range(40):
+        view = table.observe()
+        actions = np.array([r.choice(np.flatnonzero(o)) for o in view["offered"]])
+        inside = view["global"][:, J.SPARE] > 0
+        at = np.repeat(np.flatnonzero(inside), 2)
+        if len(at):
+            seeds = r.integers(0, 2**63, len(at)).astype(np.uint64)
+            (copies, ends), (again, _) = (table.branch(at, actions[at], seeds) for _ in range(2))
+            shown = copies.observe()
+            assert same(shown, again.observe())
+            unlike += (shown["global"][::2] != shown["global"][1::2]).any(1).sum()
+            over, left = ends["over"].copy(), ends["fought"] & ~ends["over"]
+            while not over.all():
+                shown = copies.observe()
+                # What is over shows nothing any more; what has left the round shows the next blind, once.
+                assert ((shown["counts"] > 0) == ~over).all()
+                assert (shown["place"][left] == view["place"][at][left] + 1).all()
+                assert ((shown["global"][:, J.SPARE] > 0) == ~over & ~left).all()
+                ends = copies.step(np.where(over | left, 0, shown["offered"].argmax(1)))
+                ended += left.sum()
+                over |= left | ends["over"]
+                left = ends["fought"] & ~ends["over"]
+        if not inside.all():
+            with pytest.raises(ValueError, match="in no round"):
+                table.branch(np.flatnonzero(~inside)[:1], actions[~inside][:1], np.zeros(1, np.uint64))
+        # The runs themselves know nothing of it.
+        assert same(table.step(actions), twin.step(actions))
+    assert ended > 500 and unlike > 500 and same(table.observe(), twin.observe())
+
+
 def test_chances_are_told_from_the_table_alone(weights):
     torch = pytest.importorskip("torch")
     from jimbomind.own.net import Batch, Net, Shape
