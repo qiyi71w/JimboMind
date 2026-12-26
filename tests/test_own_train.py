@@ -69,6 +69,40 @@ def test_other_deals_stand_with_the_decision_that_led_to_them(played):
     # What really came has a part in every mean, too.
     parts = torch.zeros(len(after)).index_add(0, r.dealt["at"], r.dealt["share"])
     assert (parts < 1).all() and parts.max() > 0.5
+    # Where a deal loses the run, nothing is left to hope for.
+    lost = (r.dealt["chances"] == 0).all(1)
+    assert 0.01 < lost.float().mean() < 0.9
+
+
+def test_a_decision_brings_the_mean_of_all_its_deals():
+    """By their shares, whether the runs go on, are lost or are won."""
+    weights = np.zeros(sum((a + 1) * b for a, b in zip([J.FEATURES, *J.HIDDEN], [*J.HIDDEN, 2])), np.float32)
+    seen = Batch.of(J.Table(3, weights, 1000, train.DECKS, pause=True).observe())
+    nowhere, hope = torch.zeros(3, dtype=torch.long), lambda p: [p] + [1.0] * (J.PLACES - 1)
+    lost, won = [0.0] * J.PLACES, [1.0] * J.PLACES
+    dealt = {
+        "at": torch.tensor([0, 0, 1, 1, 2]), "place": torch.zeros(5, dtype=torch.long),
+        "share": torch.tensor([1 / 3, 1 / 3, 1 / 2, 1 / 4, 1 / 2]), "chances": torch.tensor([lost, won, hope(0.6), hope(0.2), lost]),
+    }
+    # One run is lost, one goes on, one is won.
+    ends = {"over": torch.tensor([[True, False, True]]), "won": torch.tensor([[False, False, True]])}
+    chances = torch.tensor([[hope(0.5)] * 3, [hope(0.9), hope(0.4), hope(0.9)]])
+    r = train.Rollout(seen, nowhere, torch.zeros(3), ends, nowhere, chances, dealt)
+    v = lesson(train.Plan(seats=3, keep=0.0), r)
+    brought = [1 / 3, 0.4 / 4 + 0.6 / 2 + 0.2 / 4, 1 / 2]
+    assert (v.advantage + 0.5).tolist() == pytest.approx(brought, abs=1e-5)
+    # So do the chances to get past the blind at hand.
+    assert (v.past[:, 0] / v.got[:, 0]).tolist() == pytest.approx(brought, abs=1e-5)
+
+
+def test_what_hangs_on_a_step_says_how_often_it_is_dealt_again():
+    sure = [1.0] * J.PLACES
+    even, later, late = [0.5, *sure[1:]], [1.0, 0.5, *sure[2:]], [0.5, 0.1, *sure[2:]]
+    passing = torch.tensor([sure, even, later, late]).logit().clamp(-30, 30).repeat(20_000, 1)
+    n = train.redeals(passing, torch.zeros(len(passing), dtype=torch.long), 16.0).view(2, -1, 4).float()
+    # The cards of a round decide on the blind at hand, a shop on all that are left.
+    assert n[:, :, :3].amin(1).tolist() == n[:, :, :3].amax(1).tolist() == [[0, 7, 0], [0, 7, 7]]
+    assert n[0, :, 3].max() == 0 and n[1, :, 3].mean().item() == pytest.approx(16 * (0.05 * 0.95) ** 0.5 - 1, abs=0.02)
 
 
 def test_an_update_is_one_step_however_it_is_cut_up(played):

@@ -3,8 +3,8 @@
 The network decides everything: blinds, shops, packs, consumables, and what to play and discard among the moves the engine
 finds worth a look. Each update plays `steps` decisions in every seat and moves the policy one step along their gradient
 towards what paid off. The same network learns the chances to get past every blind, and so what states are worth. That leaves
-out of what paid off what was luck: how a blind went, and which shop or pack came up. Every boss passed pays, later ones
-more: in the end hardly anything but the last."""
+out of what paid off most of what was luck: which cards, shops and packs came up, and how a blind went. Every boss passed
+pays, later ones more: in the end hardly anything but the last."""
 
 import argparse
 import atexit
@@ -48,7 +48,7 @@ class Plan:
     drift: float = 0.03  # how far an update takes the policy, as a KL divergence, at the start
     drift_end: float = 0.002  # the same later on: ever more games decide on ever smaller steps
     drift_fall: float = 1000.0  # updates in which it falls to a third
-    settle_from: float = 0.0  # from so many games on the steps shrink, evenly, to nothing at `settle_by`: small steps
+    settle_from: float = 0.0  # from so many games on the steps shrink, evenly, to a twentieth at `settle_by`: small steps
     settle_by: float = 0.0  # take away what the noise of the larger ones costs; 0 for no such end
     least: float = 1e-6  # the smallest step size
     sure: float = 0.95  # where the policy did what it was as sure of as this, there is little to learn: such decisions
@@ -57,7 +57,7 @@ class Plan:
     trace: float = 0.95  # the same for the chances; the rest is what the network says of the next state, every step
     cut: float = 0.5  # the share of how a round went that the decisions before it see; the rest is the word of the network
     fate: float = 0.5  # weight of learning the chances
-    again: float = 16.0  # how often what chance brings is dealt again (see `redeals`): the mean of all deals leaves out its luck
+    again: float = 16.0  # sets how often what chance brings is dealt again (see `redeals`): the mean of all leaves out its luck
     entropy: float = 0.01
     entropy_end: float = 0.004
     grad: float = 1.0
@@ -110,7 +110,7 @@ class Rollout:
         return replace(self, seen=self.seen.to(device), dealt={k: send(v, device) for k, v in self.dealt.items()}, **rest)
 
 
-MOST = 7  # other deals of one step
+MOST = 7  # other deals of a kind, cards or shops, in one step
 
 
 def redeals(passing: Tensor, place: Tensor, again: float) -> Tensor:

@@ -1138,7 +1138,7 @@ fn side(slot: usize) -> std::ops::Range<usize> {
 /// A decision as a network is shown it, without the game behind it.
 pub struct Glimpse {
 	pub view: View,
-	/// The blind the run faces.
+	/// The blind the run faces, the last one if it is won.
 	pub place: usize,
 	pub came: (usize, u16),
 	/// Whether the run is over, and won.
