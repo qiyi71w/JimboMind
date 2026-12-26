@@ -157,31 +157,21 @@ impl Typical {
 		known: Option<(&Typical, HandType)>,
 	) -> Typical {
 		let flags = g.areas.eval_flags();
-		let held: Vec<PlayingCard> = g
-			.areas
-			.hand
-			.cards
-			.iter()
-			.map(|c| PlayingCard {
-				forced: Forced::No,
-				..*c
-			})
-			.collect();
-		// By id, so that the draw order plays no part.
-		let mut pool: Vec<PlayingCard> = undrawn(g).chain(&held).copied().collect();
-		pool.sort_unstable_by_key(|c| c.core.id);
+		// By rank and id, so that the draw order plays no part; stones come first.
+		let mut pool: Vec<&PlayingCard> = undrawn(g).chain(&g.areas.hand.cards).collect();
+		pool.sort_unstable_by_key(|c| (c.effective_rank(), c.core.id));
 		let held_any = |jokers: &[Joker]| g.areas.jokers.iter().any(|c| jokers.iter().any(|&j| c.is_active_joker(j)));
 		let fill = g.blind.active(BlindKind::Psychic) || held_any(&[Joker::Splash]);
 		// What stays in hand is the same whichever cards score, so that ranks compare: none of them is a scored card.
-		let mut rest = held.clone();
+		let mut rest = g.areas.hand.cards.clone();
 		for c in &mut rest {
 			c.core.id += 1 << 20;
 		}
 		let table = Table::new(g, &[], luck, true);
 		let mut slate = Slate::default();
 		// The chips and the mult a play of `cards` comes to.
-		let mut play = |cards: &[PlayingCard], hands: f64, discards: f64| -> (f64, f64) {
-			let hand = cards.iter().chain(&rest[..rest.len().saturating_sub(cards.len())]);
+		let mut play = |cards: &[&PlayingCard], hands: f64, discards: f64| -> (f64, f64) {
+			let hand = cards.iter().copied().chain(&rest[..rest.len().saturating_sub(cards.len())]);
 			let n = if fill { LONGEST.min(cards.len().max(rest.len())) } else { cards.len() };
 			let told = table.play(hand.clone().take(n), hand.clone().skip(n), hands, discards, &mut slate);
 			told.map(|made| (made.chips, made.mult)).unwrap_or_else(|| {
@@ -189,7 +179,8 @@ impl Typical {
 				copy.round.hands_left = hands;
 				copy.round.discards_left = discards;
 				copy.areas.hand.cards.clear();
-				copy.areas.hand.cards.extend(hand);
+				let free = |c: &PlayingCard| PlayingCard { forced: Forced::No, ..*c };
+				copy.areas.hand.cards.extend(hand.map(free));
 				match copy.preview_play(CardMask::first(n)) {
 					Ok(_) => (copy.run.last_hand_chips, copy.run.last_hand_mult),
 					Err(_) => (0.0, 0.0),
@@ -202,12 +193,15 @@ impl Typical {
 		// cards that fill up the play, a set can turn out another hand than it stands for.
 		let known = known.filter(|_| !fill && !flags.four_fingers);
 		let stays = |hands: &[HandType]| known.filter(|(_, hand)| !hands.contains(hand)).map(|(t, _)| t);
-		let mut by_rank: [Vec<PlayingCard>; 15] = std::array::from_fn(|_| Vec::with_capacity(8));
-		for c in &pool {
-			if let Some(r) = c.effective_rank() {
-				by_rank[usize::from(r.id())].push(*c);
-			}
+		let mut start = [0usize; 16];
+		for r in pool.iter().filter_map(|c| c.effective_rank()) {
+			start[usize::from(r.id()) + 1] += 1;
 		}
+		start[0] = pool.len() - start.iter().sum::<usize>();
+		for r in 1..start.len() {
+			start[r] += start[r - 1];
+		}
+		let by_rank = |r: usize| &pool[start[r]..start[r + 1]];
 		// Plain cards score along a line in their chips, on the Plasma Deck along a parabola: a few ranks tell what the
 		// others marked alike score. One does where every card counts once: the chips of its rank go times the mult.
 		let few = if g.setup.back == Back::Plasma { 3 } else { 2 };
@@ -241,11 +235,11 @@ impl Typical {
 				*scores = t.of_kind[n - 1];
 				continue;
 			}
-			let mut left: u32 = (2..15).filter(|&r| by_rank[r].len() >= n).fold(0, |m, r| m | 1 << r);
+			let mut left: u32 = (2..15).filter(|&r| by_rank(r).len() >= n).fold(0, |m, r| m | 1 << r);
 			while left != 0 {
 				// The cards that fill up a hand can make it a better one with some ranks.
 				let like = |r: usize| {
-					let kinds = by_rank[r][..n].iter().try_fold(0, |m, c| plain(c).map(|k| m << 3 | k));
+					let kinds = by_rank(r)[..n].iter().try_fold(0, |m, c| plain(c).map(|k| m << 3 | k));
 					kinds.filter(|_| !fill).map(|k| (marks[r], k))
 				};
 				let first = left.trailing_zeros() as usize;
@@ -257,7 +251,7 @@ impl Typical {
 				let ranks = || (first..15).filter(|r| group >> r & 1 == 1);
 				let (count, last) = (group.count_ones() as usize, 31 - group.leading_zeros() as usize);
 				if once {
-					let cards = &by_rank[first][..n];
+					let cards = &by_rank(first)[..n];
 					let (chips, mult) = play(cards, hands, discards);
 					let count = cards.iter().filter(|c| !c.core.debuff).count() as f32;
 					for r in ranks() {
@@ -265,13 +259,13 @@ impl Typical {
 					}
 					continue;
 				}
-				let mut score = |cards: &[PlayingCard]| value(play(cards, hands, discards));
+				let mut score = |cards: &[&PlayingCard]| value(play(cards, hands, discards));
 				if count <= few || chips_of(first) == chips_of(last) {
 					let mut known: Option<f32> = None;
 					for r in ranks() {
 						scores[r] = match known {
 							Some(score) if count > few => score,
-							_ => *known.insert(score(&by_rank[r][..n])),
+							_ => *known.insert(score(&by_rank(r)[..n])),
 						};
 					}
 					continue;
@@ -279,7 +273,7 @@ impl Typical {
 				let middle = ranks().nth(count / 2).expect("more than two ranks");
 				let mut points = [(0.0, 0.0); 3];
 				for (point, r) in points.iter_mut().zip([first, last, middle]).take(few) {
-					*point = (chips_of(r), score(&by_rank[r][..n]));
+					*point = (chips_of(r), score(&by_rank(r)[..n]));
 				}
 				// Face cards and tens add as many chips: a parabola needs three points apart.
 				let apart = few == 3 && points[2].0 != points[0].0 && points[2].0 != points[1].0;
@@ -289,28 +283,19 @@ impl Typical {
 				}
 			}
 		}
-		let mut score = |cards: &[PlayingCard]| value(play(cards, hands, discards));
+		let mut score = |cards: &[&PlayingCard]| value(play(cards, hands, discards));
 		let need = if flags.four_fingers { 4 } else { 5 };
-		let mut seen: Vec<(Vec<(Option<Rank>, u32)>, f32)> = Vec::with_capacity(4);
 		let mut flush_of = |s: Suit| {
-			let mut suited: Vec<&PlayingCard> = pool
-				.iter()
-				.filter(|c| c.is_suit(s, SuitTest::Flush, flags.smeared))
-				.collect();
+			let of_suit = |c: &&PlayingCard| c.is_suit(s, SuitTest::Flush, flags.smeared);
+			let mut suited: Vec<&PlayingCard> = pool.iter().copied().filter(of_suit).collect();
 			if suited.len() < need {
 				return 0.0;
 			}
 			suited.sort_by_key(|c| std::cmp::Reverse(c.effective_rank()));
 			let k = suited.len().min(LONGEST);
-			let spread: Vec<PlayingCard> = (0..k).map(|i| *suited[(2 * i + 1) * suited.len() / (2 * k)]).collect();
-			// Plain cards of the same ranks score the same in every suit.
-			let kinds: Option<Vec<_>> = spread.iter().map(|c| plain(c).map(|k| (c.effective_rank(), k))).collect();
-			if let Some((_, known)) = seen.iter().find(|(k, _)| !fill && Some(k) == kinds.as_ref()) {
-				return *known;
-			}
-			let value = score(&spread);
-			seen.extend(kinds.map(|k| (k, value)));
-			value
+			let spread: [&PlayingCard; LONGEST] =
+				std::array::from_fn(|i| suited[(2 * i.min(k - 1) + 1) * suited.len() / (2 * k)]);
+			score(&spread[..k])
 		};
 		let flush = match stays(&[H::Flush, H::StraightFlush, H::FlushHouse, H::FlushFive]) {
 			Some(t) => t.flush,
@@ -318,19 +303,19 @@ impl Typical {
 		};
 		let window = |low: usize| (0..LONGEST).map(move |i| if low + i == 1 { 14 } else { low + i });
 		let straight = (1..=10)
-			.max_by_key(|&low| window(low).map(|r| by_rank[r].len()).product::<usize>())
+			.max_by_key(|&low| window(low).map(|r| by_rank(r).len()).product::<usize>())
 			.map(|low| {
 				// Cards of different suits, or it would score as a straight flush.
-				let card = |(i, r): (usize, usize)| by_rank[r].get(i % by_rank[r].len().max(1)).copied();
+				let card = |(i, r): (usize, usize)| by_rank(r).get(i % by_rank(r).len().max(1)).copied();
 				window(low).enumerate().filter_map(card).collect::<Vec<_>>()
 			})
 			.filter(|run| run.len() == LONGEST)
 			.map_or(0.0, |run| stays(&[H::Straight, H::StraightFlush]).map_or_else(|| score(&run), |t| t.straight));
-		let mut common: Vec<usize> = (2..15).filter(|&r| by_rank[r].len() >= 2).collect();
-		common.sort_by_key(|&r| std::cmp::Reverse((by_rank[r].len(), r)));
+		let mut common: Vec<usize> = (2..15).filter(|&r| by_rank(r).len() >= 2).collect();
+		common.sort_by_key(|&r| std::cmp::Reverse((by_rank(r).len(), r)));
 		let (mut two_pair, mut full_house) = (0.0, 0.0);
 		if let [a, b, ..] = common[..] {
-			let (a, b) = (&by_rank[a], &by_rank[b]);
+			let (a, b) = (by_rank(a), by_rank(b));
 			two_pair = stays(&[H::TwoPair]).map_or_else(|| score(&[a[0], a[1], b[0], b[1]]), |t| t.two_pair);
 			if a.len() >= 3 {
 				let same = stays(&[H::FullHouse, H::FlushHouse]);
@@ -341,7 +326,7 @@ impl Typical {
 		if let Some(t) = stays(&[H::Pair]) {
 			(last, dry) = (t.last, t.dry);
 		} else if let Some(&r) = common.first() {
-			let pair = &by_rank[r][..2];
+			let pair = &by_rank(r)[..2];
 			let now = of_kind[1][r].max(1.0);
 			if held_any(&[Joker::Dusk, Joker::Acrobat]) {
 				last = (value(play(pair, 1.0, discards)).max(1.0) / now).log2();
