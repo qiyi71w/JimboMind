@@ -1249,8 +1249,8 @@ impl Run {
 				let pack = matches!(tag, Some(TagKind::Charm | TagKind::Buffoon | TagKind::TopUp));
 				if pack { self.again.shops } else { 0 }
 			}
-			// Nothing is drawn after a play that clears the blind, nor after the last one if it cannot.
-			Act::Move(m) if m.play && (m.clear >= 1.0 || m.clear <= 0.0 && self.game.round.hands_left <= 1.0) => 0,
+			// Nothing is drawn after a play that clears the blind.
+			Act::Move(m) if m.play && m.clear >= 1.0 => 0,
 			Act::Move(_) | Act::Game(Action::SelectBlind) => self.again.cards,
 			_ => 0,
 		}
@@ -2401,6 +2401,35 @@ mod tests {
 		run.act(0, again, &player, &mut desk);
 		assert_eq!((run.game.flow.phase, run.others.len()), (Phase::Round, 2));
 		assert!(run.others.iter().all(|g| g.share == 1.0 / 3.0 && g.over.is_none()));
+	}
+
+	/// Mr. Bones saves a run at a quarter of what the blind asks for. With Misprint luck decides whether a last hand that cannot
+	/// clear the blind gets there: such a loss is told of with the deals that would have kept the run going.
+	#[test]
+	fn a_last_hand_that_can_only_save_the_run_is_dealt_again() {
+		use sim::Rank::{Ace, Eight, Four, Queen, Six, Ten, Three, Two};
+		let (player, mut desk) = (player(), Desk::default());
+		let mut g = Game::new_run("BONES", Back::Red, Stake::Gold);
+		for joker in [Joker::Misprint, Joker::MrBones] {
+			g.inject(Inject::joker(joker));
+		}
+		g.step(Action::SelectBlind).unwrap();
+		let ranks = [Ace, Queen, Ten, Eight, Six, Four, Three, Two];
+		for (k, (c, rank)) in g.areas.hand.cards.iter_mut().zip(ranks).enumerate() {
+			(c.rank, c.suit) = (rank, Suit::ALL[k % 4]);
+		}
+		// The ace scores 16 x 24 at most, and is enough for Mr. Bones from 16 x 8 on.
+		(g.round.hands_left, g.round.discards_left, g.blind.chips) = (1.0, 0.0, 500.0);
+		let mut run = Run::new(g, 1);
+		run.pause = true;
+		run.advance(&player, &mut desk);
+		let ace = run.view.acts.iter().find(|(_, a)| matches!(a, Act::Move(m) if m.play && m.mask & 1 != 0));
+		let (index, act) = ace.expect("offered");
+		assert!(matches!(act, Act::Move(m) if m.clear == 0.0));
+		run.act(usize::from(*index), Again { cards: 7, shops: 0 }, &player, &mut desk);
+		assert_eq!(run.others.len(), 7);
+		let lost = run.others.iter().filter(|g| g.over == Some(false)).count();
+		assert!(0 < lost && lost < 7, "{lost}");
 	}
 
 	/// A build is rated as if it were the first one, whatever others are known that differ from it in some cards.
