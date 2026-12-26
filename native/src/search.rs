@@ -63,7 +63,7 @@ impl Player {
 		effort: Effort,
 		w: &mut Work,
 	) -> Move {
-		if let Some(m) = self.rate(view, t, luck, w) {
+		if let Some(m) = self.rate(view, t, luck, w, false) {
 			return m;
 		}
 		w.moves.sort_unstable_by(|a, b| b.worth.total_cmp(&a.worth));
@@ -140,7 +140,7 @@ impl Player {
 		} else {
 			t
 		};
-		match self.rate(view, t, luck, w) {
+		match self.rate(view, t, luck, w, false) {
 			Some(m) => m.worth,
 			None => w.moves.iter().map(|m| m.worth).fold(0.0, f32::max),
 		}

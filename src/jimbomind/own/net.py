@@ -37,7 +37,6 @@ class Batch:
     offered: Tensor
     place: Tensor
     came: Tensor
-    hint: Tensor | None = None  # by action, what the network said of where it leads, if it was asked (see `train.hint`)
 
     def __len__(self) -> int:
         return len(self.counts)
@@ -50,13 +49,11 @@ class Batch:
         at = send(i, self.ids.device)
         return Batch(
             self.world[at], self.items[rows], self.ids[rows], self.areas[rows], n, self.offered[at], self.place[at], self.came[at],
-            None if self.hint is None else self.hint[at],
         )
 
     @staticmethod
     def cat(parts: list["Batch"]) -> "Batch":
-        columns = ([getattr(p, k) for p in parts] for k in Batch.__dataclass_fields__)
-        return Batch(*(None if c[0] is None else torch.cat(c) for c in columns))
+        return Batch(*(torch.cat([getattr(p, k) for p in parts]) for k in Batch.__dataclass_fields__))
 
     @staticmethod
     def of(view: dict, device: torch.device) -> "Batch":
@@ -70,6 +67,7 @@ class Batch:
 
 
 STATE = 2  # tokens a network has for the state as a whole
+MOST = 16384  # decisions read at once: more would only take memory
 
 
 class Block(nn.Module):
@@ -85,10 +83,15 @@ class Block(nn.Module):
         for x in (self.out.weight, self.down.weight, self.down.bias):
             nn.init.zeros_(x)
 
-    def forward(self, x: Tensor, mask: Tensor) -> Tensor:
-        n, t, d = x.shape
-        q, k, v = self.qkv(self.pre(x)).view(n, t, 3, self.heads, d // self.heads).permute(2, 0, 3, 1, 4)
-        x = x + self.out(F.scaled_dot_product_attention(q, k, v, attn_mask=mask).transpose(1, 2).reshape(n, t, d))
+    def forward(self, x: Tensor, at: Tensor, mask: Tensor) -> Tensor:
+        """`x` are the tokens of many decisions, one after another. Only to look at each other they stand in rows, one for every
+        decision: `at` tells where, and `mask` which places of the rows are taken."""
+        n, t, d = len(mask), mask.shape[-1], x.shape[-1]
+        rows = self.qkv(self.pre(x))
+        rows = rows.new_zeros(n * t, 3 * d).index_copy(0, at, rows)
+        q, k, v = rows.view(n, t, 3, self.heads, d // self.heads).permute(2, 0, 3, 1, 4)
+        seen = F.scaled_dot_product_attention(q, k, v, attn_mask=mask).transpose(1, 2).reshape(n * t, d)
+        x = x + self.out(seen.index_select(0, at))
         a, b = self.up(self.mid(x)).chunk(2, dim=-1)
         return x + self.down(a * F.silu(b))
 
@@ -116,76 +119,76 @@ class Net(nn.Module):
         # The chances, and how far each follows the one worked out for that blind: by its distance, and by the state.
         self.passing, self.trust = nn.Linear(w, J.PLACES), nn.Linear(w, J.PLACES, bias=False)
         self.follow = nn.Parameter(torch.zeros(J.AHEAD))
-        self.strength = nn.Linear(w, J.PLACES)
         # The actions: by the state or their token, and by what they change, which counts for more or less in this state.
         self.verbs, self.acts = nn.Linear(w, J.VERBS), nn.Linear(w, 2)
         self.weigh = nn.Linear(w, J.EFFECT, bias=False)
         self.scene, self.thing = nn.Linear(w, w), nn.Linear(w, w, bias=False)
         self.change, self.rate = nn.Linear(J.EFFECT + 1, w, bias=False), nn.Linear(w, 2)
-        # How far to go by its own word on where the actions lead.
-        self.heed = nn.Linear(w, 1)
+        # How far to follow the in-round player where a round is played.
+        self.agree = nn.Linear(w, 1)
         for table in (self.id, self.area, self.came):
             nn.init.normal_(table.weight, std=0.05)
         for m in (self.verbs, self.acts, self.rate):
             nn.init.normal_(m.weight, std=0.01)
             nn.init.zeros_(m.bias)
-        for m in (self.weigh, self.passing, self.trust, self.strength, self.heed):
+        for m in (self.weigh, self.passing, self.trust, self.agree):
             nn.init.zeros_(m.weight)
-        nn.init.zeros_(self.heed.bias)
+        nn.init.zeros_(self.agree.bias)
         nn.init.constant_(self.passing.bias, 1.5)
         self.register_buffer("seen", (torch.arange(J.TOLD) != J.WEAKEST).float(), persistent=False)
+        # By the place a run faces: how many blinds ahead of it each blind is.
+        places = torch.arange(J.PLACES)
+        self.register_buffer("ahead", (places - places[:, None]).clamp(0, J.AHEAD - 1), persistent=False)
 
     def forward(self, b: Batch) -> tuple[Tensor, Tensor]:
-        return self._by_length(b, self._both)
+        return self._in_parts(b, self._both)
 
     def foretell(self, b: Batch) -> Tensor:
-        return self._by_length(b, lambda part: (self._chances(part, self._read(part)[0]),))[0]
+        return self._in_parts(b, lambda part: (self._chances(part, self._read(part)[0]),))[0]
 
-    def _by_length(self, b: Batch, run) -> tuple[Tensor, ...]:
-        """In parts of like length, so that little of the work on each is padding."""
-        order = b.counts.argsort()
-        parts = [run(b.take(part)) for part in order.chunk(max(1, min(6, len(b) // 1024), len(b) // 16384))]
-        back = send(order.argsort(), b.ids.device)
-        return tuple(torch.cat(x)[back] for x in zip(*parts))
+    def _in_parts(self, b: Batch, run) -> tuple[Tensor, ...]:
+        if len(b) <= MOST:
+            return run(b)
+        return tuple(torch.cat(x) for x in zip(*(run(b.take(i)) for i in torch.arange(len(b)).split(MOST))))
 
-    def _read(self, b: Batch) -> tuple[Tensor, Tensor]:
-        """What the layers make of the state and of every token, one row per decision, and where in the rows, put one after
-        another without the state, the tokens are."""
-        n, longest = len(b), int(b.counts.max())
-        gaps = torch.arange(n) * longest - (b.counts.cumsum(0) - b.counts)
-        at = send(torch.repeat_interleave(gaps, b.counts) + torch.arange(int(b.counts.sum())), b.ids.device)
-        there = torch.arange(STATE + longest, device=b.ids.device) < STATE + send(b.counts, b.ids.device)[:, None]
+    def _read(self, b: Batch) -> tuple[Tensor, Tensor, Tensor]:
+        """What the layers make of everything: first the one, then the other token of the state of all decisions, then what is on
+        their tables. And of every thing there whose it is, and which of theirs."""
+        n, size, row, device = len(b), len(b.ids), STATE + int(b.counts.max()), b.ids.device
+        counts, places = send(b.counts, device), torch.arange(n, device=device)
+        whose = torch.repeat_interleave(places, counts, output_size=size)
+        which = torch.arange(size, device=device) - (counts.cumsum(0) - counts).index_select(0, whose)
+        at = torch.cat([places * row, places * row + 1, whose * row + STATE + which])
+        there = torch.arange(row, device=device) < STATE + counts[:, None]
         tokens = self.id(b.ids) + self.area(b.areas) + self.item(b.items[:, : J.TOLD] * self.seen)
-        width = tokens.shape[-1]
-        body = tokens.new_zeros(n * longest, width).index_copy(0, at, tokens).view(n, longest, width)
-        world = self.world(b.world).view(n, STATE, -1).to(tokens.dtype)
-        last = (self.came(b.came[:, 0]) + self.id(b.came[:, 1])).to(tokens.dtype)
-        x = torch.cat([world[:, :1], world[:, 1:] + last[:, None], body], 1)
+        one, two = self.world(b.world).to(tokens.dtype).chunk(STATE, -1)
+        x = torch.cat([one, two + (self.came(b.came[:, 0]) + self.id(b.came[:, 1])).to(tokens.dtype), tokens])
         for block in self.blocks:
-            x = block(x, there[:, None, None])
-        return self.norm(x), at
+            x = block(x, at, there[:, None, None])
+        return self.norm(x), whose, which
 
     def _chances(self, b: Batch, x: Tensor) -> Tensor:
-        away = (torch.arange(J.PLACES, device=b.place.device) - b.place[:, None]).clamp(0, J.AHEAD - 1)
-        known = b.world[:, J.LIKELY : J.LIKELY + J.AHEAD].gather(1, away)
-        return self.passing(x[:, 1]).float() + (self.follow[away] + self.trust(x[:, 1]).float()) * known
+        state = x[len(b) : 2 * len(b)]
+        known = b.world[:, J.LIKELY : J.LIKELY + J.AHEAD].gather(1, self.ahead[b.place])
+        # By place first: the way back from a pick for every blind of every decision takes the GPU longer than all layers.
+        follow = self.follow[self.ahead].index_select(0, b.place)
+        return self.passing(state).float() + (follow + self.trust(state).float()) * known
 
     def _both(self, b: Batch) -> tuple[Tensor, Tensor]:
-        x, at = self._read(b)
-        n, longest = len(b), x.shape[1] - STATE
-        state, things = x[:, 0], x[:, STATE:].flatten(0, 1)[at]
-        changes = b.items[:, J.TOLD :].view(-1, 2, J.EFFECT)
-        whose = torch.repeat_interleave(torch.arange(n, device=at.device), send(b.counts, at.device), output_size=len(at))
-        flag = b.items[:, J.WEAKEST, None, None].expand(-1, 2, 1)
-        inner = F.silu((self.scene(state)[whose] + self.thing(things))[:, None] + self.change(torch.cat([changes, flag], -1)))
+        x, whose, which = self._read(b)
+        n, most = len(b), (J.ACTIONS - J.VERBS) // 2
+        state, things = x[:n], x[STATE * n :]
+        # What this input says of a move of a round is how far the in-round player prefers another one.
+        changes, weakest, moves = b.items[:, J.TOLD :].view(-1, 2, J.EFFECT), b.items[:, J.WEAKEST], (b.areas >= J.MOVE).float()
+        flag = (weakest * (1 - moves))[:, None, None].expand(-1, 2, 1)
+        scene = self.scene(state).index_select(0, whose)
+        inner = F.silu((scene + self.thing(things))[:, None] + self.change(torch.cat([changes, flag], -1)))
         acts = self.acts(things).float() + self.rate(inner).float().diagonal(dim1=1, dim2=2)
-        acts = acts + (changes * self.weigh(state).float()[whose][:, None]).sum(-1)
-        logits = x.new_zeros((n, J.ACTIONS), dtype=torch.float32)
-        logits[:, : J.VERBS] = self.verbs(state).float()
-        logits[:, J.VERBS : J.VERBS + 2 * longest] = acts.new_zeros(n * longest, 2).index_copy(0, at, acts).view(n, -1)
-        if b.hint is not None:
-            logits = logits + self.heed(state).float().exp() * b.hint
-        return logits.masked_fill(~b.offered, -torch.inf), self._chances(b, x), self.strength(x[:, 1]).float()
+        acts = acts + (changes * self.weigh(state).float().index_select(0, whose)[:, None]).sum(-1)
+        prefer = 10 * weakest * moves * self.agree(state).float().exp()[:, 0].index_select(0, whose)
+        acts = acts + torch.stack([prefer, torch.zeros_like(prefer)], -1)
+        acts = acts.new_zeros(n * most, 2).index_copy(0, whose * most + which, acts).view(n, -1)
+        return torch.cat([self.verbs(state).float(), acts], -1).masked_fill(~b.offered, -torch.inf), self._chances(b, x)
 
 
 def save(path: Path, shape: Shape, state: dict) -> None:

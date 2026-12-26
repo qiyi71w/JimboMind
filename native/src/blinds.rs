@@ -27,8 +27,8 @@ fn normal(r: &mut Xorshift) -> f64 {
 
 /// What a made-up build is about: a poker hand, a suit or two ranks, and how many of its changed cards are for them.
 #[derive(Clone, Copy)]
-pub struct Theme {
-	pub hand: HandType,
+struct Theme {
+	hand: HandType,
 	suit: Suit,
 	ranks: [Rank; 2],
 	favoured: f64,
@@ -47,7 +47,7 @@ impl Theme {
 	}
 
 	/// Changes one card of the deck, or takes it out.
-	pub fn change_card(&self, deck: &mut Vec<PlayingCard>, r: &mut Xorshift) {
+	fn change_card(&self, deck: &mut Vec<PlayingCard>, r: &mut Xorshift) {
 		let i = r.below(deck.len());
 		if r.chance(self.favoured) {
 			if self.hand == HandType::Flush {
@@ -67,7 +67,7 @@ impl Theme {
 
 /// Moves a new run on to the blind `slot` of `ante` with a made-up build: some jokers, levels that go mostly into the hand
 /// the build is about, a changed deck and some money.
-pub fn make_up(g: &mut Game, r: &mut Xorshift, ante: usize, slot: BlindSlot) -> Theme {
+fn make_up(g: &mut Game, r: &mut Xorshift, ante: usize, slot: BlindSlot) {
 	g.run.ante = ante as i32;
 	g.run.round = (3 * (ante - 1) + slot.index()) as i32;
 	let bosses: Vec<BlindKind> = ALL_BLINDS
@@ -125,11 +125,10 @@ pub fn make_up(g: &mut Game, r: &mut Xorshift, ante: usize, slot: BlindSlot) -> 
 		theme.change_card(&mut g.areas.deck, r);
 	}
 	g.run.dollars = r.below(40) as f64;
-	theme
 }
 
 /// A made-up build at the start of a blind, whose chips are drawn around what its first hand could score.
-pub fn synthetic(seed: u64) -> Option<Game> {
+fn synthetic(seed: u64) -> Option<Game> {
 	let mut r = Xorshift::new(splitmix64(seed));
 	let decks: Vec<Back> = Back::simulated().collect();
 	let back = decks[r.below(decks.len())];

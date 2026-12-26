@@ -263,5 +263,7 @@ fn jimbomind_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
 	m.add("WEAKEST", strategy::WEAKEST)?;
 	m.add("AHEAD", strategy::AHEAD)?;
 	m.add("EFFECT", strategy::EFFECT)?;
+	m.add("MOVE", strategy::MOVE)?;
+	m.add("SPARE", strategy::SPARE)?;
 	Ok(())
 }
