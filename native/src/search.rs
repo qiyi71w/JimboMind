@@ -7,7 +7,8 @@ use sim::game::Phase;
 use sim::{Action, CardMask, Game};
 
 use crate::odds::{
-	Luck, Move, Player, Typical, Work, assumed, conceal, copying, lay_out, line_up, put_cards_in_order, put_in_order, standing,
+	Luck, Move, Player, Typical, Work, assumed, conceal, copying, lay_out, line_up, put_cards_in_order, put_in_order, redeal,
+	standing,
 };
 use crate::spoils::Spoils;
 
@@ -113,7 +114,7 @@ impl Player {
 		] {
 			for k in deals.len()..to {
 				let mut deal = g.clone();
-				deal.resample_hidden(&format!("s{seed:x}.{k}"));
+				redeal(&mut deal, &format!("s{seed:x}.{k}"));
 				conceal(&mut deal);
 				deals.push(deal);
 			}
@@ -179,7 +180,7 @@ impl Player {
 				least = open.iter().map(Open::worth).fold(least, f32::max) - BEHIND;
 			}
 			deal.clone_from(view);
-			deal.resample_hidden(&format!("s{seed:x}.{k}"));
+			redeal(&mut deal, &format!("s{seed:x}.{k}"));
 			conceal(&mut deal);
 			for o in &mut open {
 				if o.worth() < least {

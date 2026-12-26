@@ -279,6 +279,7 @@ impl Table {
 				.enumerate()
 				.map_init(Desk::default, |desk, (i, (seat, &action))| {
 					if seat.idle {
+						seat.run.others.clear();
 						return End::default();
 					}
 					let run = &mut seat.run;

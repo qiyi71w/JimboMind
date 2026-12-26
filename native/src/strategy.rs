@@ -15,7 +15,7 @@ use sim::rng::{PseudoRandom, splitmix64};
 use sim::{Action, ActionError, CardMask, Game, PlayingCard};
 
 use crate::odds::{
-	Ahead, Choice, InRound, LEVELS, Move, Player, Row, Typical, Work, assumed, copies, lay_out, put_in_order, undrawn,
+	Ahead, Choice, InRound, LEVELS, Move, Player, Row, Typical, Work, assumed, copies, lay_out, put_in_order, redeal, undrawn,
 };
 
 /// Tokens of one observation at most.
@@ -1227,59 +1227,52 @@ impl Run {
 		}
 	}
 
-	/// The run at the next decision after the action `index`, one the view offers, with all that is hidden dealt anew by
-	/// `seed` before. Its views are plain ones.
-	fn after(&self, index: usize, seed: u64, player: &Player, desk: &mut Desk) -> Run {
+	/// The run with all that is hidden dealt anew by `seed`. Its views are plain ones.
+	fn dealt_anew(&self, seed: u64) -> Run {
 		let mut game = self.game.clone();
-		game.resample_hidden(&format!("branch{seed:x}"));
+		redeal(&mut game, &format!("branch{seed:x}"));
 		let mut run = Run::new(game, seed);
 		(run.pause, run.plain) = (self.pause, true);
-		(run.memo, run.round) = (self.memo.clone(), self.round.clone());
-		let (act, came) = self.chosen(index);
-		run.go(act, came, player, desk);
+		(run.came, run.fought) = (self.came, self.fought);
+		run.round = self.round.as_ref().map(InRound::without_rows);
 		run
 	}
 
-	/// How often to deal again what the decision after the action `index` is about, where chance decides that: the cards of a
-	/// round, a new shop, a pack, a boss.
-	fn deals(&self, index: usize) -> usize {
-		match self.chosen(index).0 {
-			Act::Game(Action::Reroll | Action::OpenBooster(_) | Action::RerollBoss) => self.again.shops,
+	/// How often to deal again what the `act` leads to, where chance decides that: the cards of a round, a new shop, a pack,
+	/// a boss.
+	fn deals(&self, act: Act) -> usize {
+		match act {
+			Act::Game(Action::CashOut | Action::Reroll | Action::OpenBooster(_) | Action::RerollBoss) => self.again.shops,
 			Act::Game(Action::SkipBlind) => {
 				let b = &self.game.blind_select;
 				let tag = b.on_deck.and_then(|slot| b.skip_tags.of(slot));
 				let pack = matches!(tag, Some(TagKind::Charm | TagKind::Buffoon | TagKind::TopUp));
 				if pack { self.again.shops } else { 0 }
 			}
-			// Nothing is drawn after a play that clears the blind.
-			Act::Move(m) if m.play && m.clear >= 1.0 => 0,
+			// Nothing is drawn after a play that clears the blind, nor after the last one if it cannot.
+			Act::Move(m) if m.play && (m.clear >= 1.0 || m.clear <= 0.0 && self.game.round.hands_left <= 1.0) => 0,
 			Act::Move(_) | Act::Game(Action::SelectBlind) => self.again.cards,
 			_ => 0,
 		}
 	}
 
-	/// The seeds of `n` other deals of this decision: the run's own choices stay what they are without them.
-	fn other_seeds(&self, n: usize) -> impl Iterator<Item = u64> + use<> {
+	/// Takes the `act`, the one chosen or the only one there is, and adds the decisions it would have led to on other deals.
+	/// These share the part that is left to what really comes evenly with it.
+	fn take(&mut self, act: Act, player: &Player, desk: &mut Desk) {
+		let (n, first) = (self.deals(act), self.others.len() as u64);
+		let share = (1.0 - self.others.iter().map(|g| g.share).sum::<f32>()) / (n + 1) as f32;
+		// The run's own choices stay what they are without other deals.
 		let seed = splitmix64(self.seed ^ splitmix64(!u64::from(self.decisions)));
-		(0..n as u64).map(move |k| splitmix64(seed ^ splitmix64(k)))
-	}
-
-	/// The first decision after the blind just cleared, on other deals of the shop. They share the part that is left to what
-	/// really came evenly with it.
-	fn other_shops(&mut self, player: &Player, desk: &mut Desk) {
-		let share = (1.0 - self.others.iter().map(|g| g.share).sum::<f32>()) / (self.again.shops + 1) as f32;
-		for seed in self.other_seeds(self.again.shops) {
-			let mut game = self.game.clone();
-			game.resample_hidden(&format!("shop{seed:x}"));
-			let mut run = Run::new(game, seed);
-			(run.pause, run.plain) = (self.pause, true);
-			(run.came, run.fought) = (self.came, self.fought);
-			// The build is the same in all of them.
+		for k in first..first + n as u64 {
+			let mut run = self.dealt_anew(splitmix64(seed ^ splitmix64(k)));
+			// Their builds are the same but for what the act changes.
 			run.memo = std::mem::take(&mut self.memo);
+			run.apply(act, desk);
 			run.advance(player, desk);
 			self.memo = std::mem::take(&mut run.memo);
 			self.others.push(run.glimpse(share));
 		}
+		self.apply(act, desk);
 	}
 
 	fn next_seed(&mut self) -> u64 {
@@ -1296,11 +1289,12 @@ impl Run {
 			return;
 		}
 		self.again = again;
-		let n = self.deals(index);
-		let other = |seed| self.after(index, seed, player, desk).glimpse(1.0 / (n + 1) as f32);
-		self.others = self.other_seeds(n).map(other).collect();
 		let (act, came) = self.chosen(index);
-		self.go(act, came, player, desk);
+		self.decisions += 1;
+		self.fought = false;
+		self.came = came;
+		self.take(act, player, desk);
+		self.advance(player, desk);
 	}
 
 	/// The act offered as `index`, and the way that leads to the decision after it (see [`Run::came`]).
@@ -1315,14 +1309,6 @@ impl Run {
 			}
 		};
 		(act, came)
-	}
-
-	fn go(&mut self, act: Act, came: (usize, u16), player: &Player, desk: &mut Desk) {
-		self.decisions += 1;
-		self.fought = false;
-		self.came = came;
-		self.apply(act, desk);
-		self.advance(player, desk);
 	}
 
 	/// Makes the move `m` of the round in play.
@@ -1392,10 +1378,7 @@ impl Run {
 				return;
 			}
 			match self.game.flow.phase {
-				Phase::RoundEval => {
-					self.other_shops(player, desk);
-					let _ = self.game.step(Action::CashOut);
-				}
+				Phase::RoundEval => self.take(Act::Game(Action::CashOut), player, desk),
 				Phase::Round if self.round.is_none() => {
 					self.shed(player, desk);
 					arrange(&mut self.game, &[], desk);
@@ -1408,7 +1391,7 @@ impl Run {
 					self.look(player, desk);
 					match self.view.acts[..] {
 						[] => self.over = Some(false),
-						[(_, only)] if !(self.pause && self.fought) => self.apply(only, desk),
+						[(_, only)] if !(self.pause && self.fought) => self.take(only, player, desk),
 						_ => return,
 					}
 				}
@@ -2413,6 +2396,11 @@ mod tests {
 			run.act(index, again, &player, &mut desk);
 			assert_eq!(run.others.iter().filter(|g| g.over.is_none()).count(), n);
 		}
+		// Where the blind offers no choice, leaving the shop leads right to its first cards.
+		run.game.blind_select.skip_tags.big = Some(TagKind::Voucher);
+		run.act(0, again, &player, &mut desk);
+		assert_eq!((run.game.flow.phase, run.others.len()), (Phase::Round, 2));
+		assert!(run.others.iter().all(|g| g.share == 1.0 / 3.0 && g.over.is_none()));
 	}
 
 	/// A build is rated as if it were the first one, whatever others are known that differ from it in some cards.

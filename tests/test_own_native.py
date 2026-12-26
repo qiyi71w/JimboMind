@@ -96,14 +96,42 @@ def test_other_deals_change_what_chance_brought_and_nothing_else(weights):
 
 def test_a_run_that_ends_is_told_of_with_what_other_deals_would_have_led_to(weights):
     """Without them its loss would count in full, while the luck of those that go on is taken out."""
-    table, again, lost = J.Table(64, weights, 5000, DECKS, pause=True), np.repeat([[3], [0]], 64, axis=1), 0
+    table, again = J.Table(64, weights, 5000, DECKS, pause=True), np.repeat([[3], [0]], 64, axis=1)
+    told, lived = [], 0
     for _ in range(60):
         ends = table.step(table.observe()["offered"].argmax(1), again)
-        others = table.others()
-        times, over = np.bincount(others["seat"], minlength=64), ends["over"] & ~ends["won"]
-        assert (times[over] == 3).all()
-        lost += over.sum()
-    assert lost > 50
+        others, over = table.others(), ends["over"] & ~ends["won"]
+        told += np.bincount(others["seat"], minlength=64)[over].tolist()
+        lived += (~others["over"][over[others["seat"]]]).sum()
+    # None where all was lost whatever came.
+    assert len(told) > 50 and set(told) == {0, 3}
+    assert told.count(3) > 0.3 * len(told) and lived > 0
+
+
+def test_an_empty_seat_has_nothing_more_to_tell(weights):
+    """Other deals belong to the step they were dealt in."""
+    table, again = J.Table(16, weights, 5000, DECKS, games=16, pause=True), np.repeat([[3], [0]], 16, axis=1)
+    idle, told = np.zeros(16, bool), 0
+    while not idle.all():
+        view = table.observe()
+        over = table.step(view["offered"].argmax(1), again)["over"]
+        times = np.bincount(table.others()["seat"], minlength=16)
+        assert not times[idle].any()
+        told += times[over].sum()
+        idle |= over
+    assert told > 0
+
+
+def test_dealing_again_leaves_the_real_games_as_they_are(weights):
+    table, twin = (J.Table(64, weights, 6000, DECKS, pause=True) for _ in range(2))
+    r, told = np.random.default_rng(0), 0
+    for _ in range(200):
+        view = table.observe()
+        assert same(view, twin.observe())
+        actions = np.array([r.choice(np.flatnonzero(o)) for o in view["offered"]])
+        assert same(table.step(actions, r.integers(0, 4, (2, 64))), twin.step(actions))
+        told += len(table.others()["seat"])
+    assert told > 5000 and table.dealt() == twin.dealt() > 100
 
 
 def test_chances_are_told_from_the_table_alone(weights):

@@ -1210,6 +1210,28 @@ pub fn undrawn(g: &Game) -> impl Iterator<Item = &PlayingCard> {
 	g.areas.deck.iter().chain(g.areas.discard.iter().filter(|c| c.wheel_flipped))
 }
 
+/// Deals all anew that the player cannot see in `g`. What The Mark has lie face down is known to be a face card.
+pub fn redeal(g: &mut Game, seed: &str) {
+	g.resample_hidden(seed);
+	// With Pareidolia every card is one.
+	let all = g.areas.jokers.iter().any(|c| c.is_active_joker(Joker::Pareidolia));
+	if all || !g.blind.active(BlindKind::Mark) {
+		return;
+	}
+	let face = |c: &PlayingCard| c.is_face_from_boss(false);
+	let mut r = Xorshift::new(seed.bytes().fold(0, |h, b| splitmix64(h ^ u64::from(b))));
+	let a = &mut g.areas;
+	let hand = a.hand.cards.iter_mut().filter(|c| c.core.face_down);
+	for slot in hand.chain(a.discard.iter_mut().filter(|c| c.wheel_flipped)).filter(|c| !face(c)) {
+		// Any of those in the deck, and there the card takes its place: what is left lies in any order as before.
+		let faces = a.deck.iter().filter(|c| face(c)).count();
+		let Some(card) = a.deck.iter_mut().filter(|c| face(c)).nth(r.below(faces.max(1))) else { return };
+		std::mem::swap(slot, card);
+		std::mem::swap(&mut slot.core.face_down, &mut card.core.face_down);
+		std::mem::swap(&mut slot.wheel_flipped, &mut card.wheel_flipped);
+	}
+}
+
 /// `g` as the player may assume it: itself while everything on the table is face up, else a copy with a random deal
 /// of what is hidden.
 pub fn assumed<'a>(g: &'a Game, copy: &'a mut Option<Game>, seed: &str) -> &'a Game {
@@ -1221,7 +1243,7 @@ pub fn assumed<'a>(g: &'a Game, copy: &'a mut Option<Game>, seed: &str) -> &'a G
 	let copy = copy.get_or_insert_with(|| g.clone());
 	copy.clone_from(g);
 	if hidden {
-		copy.resample_hidden(seed);
+		redeal(copy, seed);
 	}
 	conceal(copy);
 	copy
@@ -2020,6 +2042,15 @@ impl InRound {
 		}
 	}
 
+	/// The same round, without the inputs kept.
+	pub fn without_rows(&self) -> InRound {
+		InRound {
+			typical: self.typical.clone(),
+			rows: None,
+			..*self
+		}
+	}
+
 	/// Has the scores worked out anew: something other than a move changed the hand or the jokers.
 	pub fn forget(&mut self) {
 		self.typical = None;
@@ -2399,6 +2430,47 @@ mod tests {
 		}
 	}
 
+	/// What The Mark has lie face down are face cards, and so they are however the hidden cards are dealt. All else is drawn from
+	/// as it was.
+	#[test]
+	fn the_mark_hides_face_cards_only() {
+		let mut g = against(BlindKind::Mark, &[]);
+		let down = (0..8).find(|&i| g.areas.hand.cards[i].core.face_down).expect("a face card");
+		g.step(Action::Discard(CardMask::from_bits(1 << down))).unwrap();
+		let unseen = |g: &Game| {
+			let hand = g.areas.hand.cards.iter().filter(|c| c.core.face_down).copied().collect::<Vec<_>>();
+			let gone = g.areas.discard.iter().filter(|c| c.wheel_flipped).copied().collect::<Vec<_>>();
+			(hand, gone)
+		};
+		let all = |g: &Game| {
+			let mut ids: Vec<u32> = g.areas.deck.iter().map(|c| c.core.id).collect();
+			let (hand, gone) = unseen(g);
+			ids.extend(hand.iter().chain(&gone).map(|c| c.core.id));
+			ids.sort_unstable();
+			ids
+		};
+		let face = |c: &PlayingCard| c.is_face_from_boss(false);
+		let marks = |c: &PlayingCard| (c.core.face_down, c.wheel_flipped);
+		let (hand, gone) = unseen(&g);
+		assert!(!hand.is_empty() && gone.len() == 1);
+		let left = g.areas.deck.iter().filter(|c| face(c)).count() as f64 / g.areas.deck.len() as f64;
+		let (mut first, mut last, n) = (0, 0, 4000);
+		for k in 0..n {
+			let mut other = g.clone();
+			redeal(&mut other, &format!("other{k}"));
+			let (now, then) = unseen(&other);
+			assert_eq!((now.len(), then.len()), (hand.len(), gone.len()));
+			assert!(now.iter().chain(&then).all(face), "{now:?} {then:?}");
+			assert!(other.areas.deck.iter().all(|c| marks(c) == marks(&g.areas.deck[0])));
+			assert_eq!(all(&other), all(&g));
+			first += usize::from(face(&other.areas.deck[0]));
+			last += usize::from(face(other.areas.deck.last().unwrap()));
+		}
+		for seen in [first, last] {
+			assert!((seen as f64 / n as f64 - left).abs() < 0.03, "{seen} of {n}, {left}");
+		}
+	}
+
 	/// Vampire turns a stone into the card under it, which the player has never seen.
 	#[test]
 	fn a_stone_hides_its_card() {
@@ -2492,6 +2564,28 @@ mod tests {
 		g.blind.chips = 150.0;
 		let seen: Vec<f32> = (0..200).map(|seed| player.decide(&g, seed, 0, &mut w).clear).collect();
 		assert!(seen.iter().all(|c| *c < 0.95) && seen.iter().any(|c| *c > 0.0), "{seen:?}");
+	}
+
+	/// Beside a play that clears the blind for certain no other is offered as certain that takes luck to do so.
+	#[test]
+	fn no_play_is_offered_as_certain_by_luck() {
+		use Rank::{Ace, Eight, Four, Six, Ten, Two};
+		let (player, mut w) = (player(), Work::default());
+		let mut g = against(BlindKind::Wall, &[Joker::Misprint]);
+		hold(&mut g, [Ace, Ace, Ace, Two, Four, Six, Eight, Ten], &[]);
+		// Three aces score (30 + 33) x 3 = 189 without the joker, two of them (10 + 22) x 2 = 64.
+		(g.round.hands_left, g.round.discards_left, g.blind.chips) = (1.0, 0.0, 70.0);
+		let mut certain = 0;
+		for seed in 0..200 {
+			let (offered, _) = InRound::new(seed, false).options(&g, &player, &mut w, 24, 16, 0);
+			for c in offered.iter().filter(|c| c.m.play && c.m.clear >= 1.0) {
+				let mut copy = g.clone();
+				copy.areas.jokers.clear();
+				assert!(copy.preview_play(CardMask::from_bits(c.m.mask)).unwrap() >= 70.0, "{:?}", c.m);
+				certain += 1;
+			}
+		}
+		assert!(certain >= 200, "{certain}");
 	}
 
 	/// Jokers face down may lie in any order, and a play that clears the blind in only one is not certain.

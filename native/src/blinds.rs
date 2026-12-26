@@ -14,7 +14,7 @@ use sim::inject::Inject;
 use sim::rng::{PseudoRandom, Xorshift, splitmix64};
 use sim::{Action, CardMask, Game, PlayingCard, Stake};
 
-use crate::odds::{Estimate, FEATURES, Player, Row, Work};
+use crate::odds::{Estimate, FEATURES, Player, Row, Work, redeal};
 use crate::search::Effort;
 
 fn uniform(r: &mut Xorshift) -> f64 {
@@ -237,7 +237,7 @@ impl Blinds {
 						let g = copy.get_or_insert_with(|| start.clone());
 						g.clone_from(start);
 						let deal = splitmix64(seed ^ splitmix64(k as u64));
-						g.resample_hidden(&format!("d{deal:x}"));
+						redeal(g, &format!("d{deal:x}"));
 						let before = g.run.dollars;
 						let mut log = Vec::new();
 						let cleared = player.play(g, deal, explore, w, |row| {
