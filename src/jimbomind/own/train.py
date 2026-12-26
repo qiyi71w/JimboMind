@@ -41,7 +41,8 @@ SEED_SPAN = 10_000_000_000  # what a run may use of them, by its own seed
 @dataclass
 class Plan:
     seats: int = 4096
-    players: int = 4  # processes that share the seats: a single one cannot keep all cores and the GPU busy
+    players: int = 2  # processes that share the seats: a single one cannot keep all cores and the GPU busy
+    sides: int = 4  # groups of a player's seats that take turns: the network looks at one while the games of others play on
     steps: int = 16
     minibatch: int = 8192
     lr: float = 6e-4  # at the start; then what moves the policy as far as `drift` says
@@ -53,6 +54,8 @@ class Plan:
     least: float = 1e-6  # the smallest step size
     clip: float = 0.2  # share by which an update makes what paid off likelier at most
     passes: float = 1.0  # how often it learns from every decision between the rounds; from the moves of a round once
+    sure: float = 0.95  # where the policy did what it was as sure of as this, there is little to learn: such decisions
+    few: float = 0.125  # are learned from only this often, each for all of its kind that are not
     keep: float = 0.8  # trace of the advantages: the share of what follows a decision that is taken from the run
     trace: float = 0.95  # the same for the chances; the rest is what the network says of the next state, every step
     cut: float = 0.5  # the share of how a round went that the decisions before it see; the rest is the word of the network
@@ -106,7 +109,7 @@ class Rollout:
 
 
 class Side:
-    """Half of a player's seats: while its games play on, the network looks at the other half."""
+    """A group of a player's seats: while its games play on, the network looks at the next one."""
 
     def __init__(self, table: "J.Table", net: Net) -> None:
         self.table, self.net, self.pool, self.coming = table, net, ThreadPoolExecutor(1), None
@@ -177,15 +180,15 @@ def collect(sides: list[Side], steps: int) -> list[Rollout]:
 
 
 def tables(plan: Plan, estimate: np.ndarray, first: int, record: float) -> list["J.Table"]:
-    """The seats of one player, half on each side."""
-    seats, apart = plan.seats // plan.players // 2, SEED_SPAN // plan.players // 2
+    """The seats of one player, as many on each side."""
+    seats, apart = plan.seats // plan.players // plan.sides, SEED_SPAN // plan.players // plan.sides
     deal = lambda k: J.Table(seats, estimate, first + k * apart, plan.decks(), record=record, pause=True, redeals=plan.redeals)
-    return [deal(0), deal(1)]
+    return [deal(k) for k in range(plan.sides)]
 
 
 def player(which: int, orders, rounds, plan: Plan, shape: Shape, estimate: np.ndarray, first: int, record: float) -> None:
     """The process of a player: plays a round with every order it gets, which holds the weights to play with, and hands it over
-    with the in-round estimates it kept and the number of games begun on either side."""
+    with the in-round estimates it kept and the number of games begun on any side."""
     first += which * (SEED_SPAN // plan.players)
     os.nice(10)  # its threads take every core; the learner's single one should not have to queue
     signal.signal(signal.SIGTERM, signal.SIG_IGN)  # the learner is asked to stop, and still needs the round at hand
@@ -280,6 +283,14 @@ def step(net: nn.Module, opt: Optimizer, loss: Tensor, limit: float) -> Tensor:
     return norm
 
 
+def sample(logp: Tensor, plan: Plan) -> tuple[Tensor, Tensor]:
+    """Which of the decisions made with the log-probabilities `logp` to learn from, in any order, on the CPU, and for how many
+    of its kind each one stands."""
+    stands = torch.where(logp > math.log(plan.sure), 1 / plan.few, 1.0)
+    kept = torch.nonzero(torch.rand_like(stands) * stands < 1).flatten().cpu()
+    return kept[torch.randperm(len(kept))], stands
+
+
 def improve(net: Net, opt: Optimizer, d: dict, plan: Plan, entropy: float) -> dict:
     """Learns from the newest decisions."""
     free = (d["batch"].offered.sum(-1) > 1).float()  # not where a run only stops
@@ -292,7 +303,8 @@ def improve(net: Net, opt: Optimizer, d: dict, plan: Plan, entropy: float) -> di
         for some in rows[d["hope"][rows].argsort()].chunk(plan.scales):
             x = d["advantage"][some]
             adv[some] = (x - x.mean()) / (x.std(correction=0) + 1e-8)
-    kept = torch.randperm(len(free))
+    kept, stands = sample(d["logp"], plan)
+    count = free * stands
 
     @torch.no_grad()
     def policy_now(some: Tensor, exact: bool = False) -> Tensor:
@@ -315,7 +327,7 @@ def improve(net: Net, opt: Optimizer, d: dict, plan: Plan, entropy: float) -> di
             logits, passing = net(d["batch"].take(some))
         logp_all = logits.log_softmax(-1)
         logp, was = (x.gather(1, d["action"][i, None])[:, 0] for x in (logp_all, before[send(turn, adv.device)]))
-        w = free[i] / free[i].sum().clamp_min(1e-6)
+        w = count[i] / count[i].sum().clamp_min(1e-6)
         # The policy that played this is an update behind. Steps are measured from the policy at hand, or every update would
         # take back some of the last one; what was done counts by how much more or less likely it has become since.
         since = was - d["logp"][i]
@@ -325,11 +337,12 @@ def improve(net: Net, opt: Optimizer, d: dict, plan: Plan, entropy: float) -> di
         moved = (logp - was).exp()
         policy = -torch.minimum(moved * a, moved.clamp(1 - plan.clip, 1 + plan.clip) * a).sum()
         spread = -((logp_all.exp() * logp_all.clamp_min(-1e4)).sum(-1) * w).sum()
-        fate = value.passing_loss(passing, d["got"][i], d["past"][i])
+        # Weighing the few for many would make the chances noisier by a third: they are learned alike everywhere.
+        fate = value.passing_loss(passing, d["got"][i], d["past"][i]).mean()
         norm = step(net, opt, policy - entropy * spread + plan.fate * fate, plan.grad)
         sums += torch.stack([policy, spread, ((since.exp() - 1 - since) * w).sum(), norm, fate]).detach()
         steps += 1
-    there = free[send(probe, adv.device)]
+    there = count[send(probe, adv.device)]
     kl = (begun.exp() * (begun - policy_now(probe, exact=True)).nan_to_num(0.0)).sum(-1)
     kl = (kl * there).sum() / there.sum().clamp_min(1)
     return dict(zip(("policy", "entropy", "behind", "grad", "fate"), (sums / steps).tolist())) | {"kl": float(kl)}
@@ -376,14 +389,16 @@ def main() -> None:
         p.error("--odds or --start is needed")
     if not 0 <= plan.seed < 1000:
         p.error("--seed goes from 0 to 999")
-    if plan.players < 1 or plan.seats % (2 * plan.players):
-        p.error("--seats takes a multiple of twice the --players")
+    if min(plan.players, plan.sides) < 1 or plan.seats % (plan.players * plan.sides):
+        p.error("--seats takes a multiple of --players times --sides")
     if unknown := set(plan.decks()) - set(DECKS):
         p.error(f"--extra names no decks: {', '.join(sorted(unknown))}")
     if plan.check_games <= 0 or plan.check_games % len(DECKS):
         p.error(f"--check-games takes a multiple of {len(DECKS)}: as many games on every deck")
     if plan.passes < 1:
         p.error("--passes goes from 1: every decision is learned from once")
+    if not (0 < plan.sure <= 1 and 0 < plan.few <= 1):
+        p.error("--sure and --few are shares above 0")
     args.out.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda")
     torch.manual_seed(plan.seed)
@@ -403,7 +418,7 @@ def main() -> None:
     for k, v in parts.items():
         if k in kept:
             v.load_state_dict(kept[k])
-    learner = odds.Learner(estimate, device, keep=2 * plan.players * plan.odds_every) if plan.odds_every else None
+    learner = odds.Learner(estimate, device, keep=plan.sides * plan.players * plan.odds_every) if plan.odds_every else None
     made = J.Blinds()
     log = (args.out / "log.jsonl").open("a")
 
@@ -413,8 +428,8 @@ def main() -> None:
 
     note("plan", plan=asdict(plan), shape=asdict(shape), parameters=sum(p.numel() for p in net.parameters()), done=done)
     # While the network learns from one round of play, processes of their own play the next with a copy of the weights.
-    # A resumed run plays games no earlier part has seen: `dealt` of them have begun on either side of every player.
-    dealt, side = done["dealt"], plan.seats // plan.players // 2
+    # A resumed run plays games no earlier part has seen: `dealt` of them have begun on any side of every player.
+    dealt, side = done["dealt"], plan.seats // plan.players // plan.sides
     first = TRAIN_SEEDS + plan.seed * SEED_SPAN + dealt
     mp = torch.multiprocessing.get_context("spawn")
     orders, rounds = [mp.Queue() for _ in range(plan.players)], mp.Queue()
@@ -442,7 +457,7 @@ def main() -> None:
     # Asked to stop, it finishes the update at hand and keeps what it has.
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
-    best = [torch.zeros(side, dtype=torch.long, device=device) for _ in range(2 * plan.players)]
+    best = [torch.zeros(side, dtype=torch.long, device=device) for _ in range(plan.sides * plan.players)]
     quicken(net, average)
     # They have the next order before they are done with the last, so they never stand still: they play with weights an update old.
     play_on(done["update"])

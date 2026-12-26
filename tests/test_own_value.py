@@ -109,7 +109,7 @@ def test_the_luck_of_a_deal_is_kept_from_the_decision_that_brought_it():
 def test_the_loss_draws_the_chances_to_the_share_that_passed():
     logits = torch.tensor([[0.3, -1.0, 2.0], [0.0, 0.0, 0.0]], requires_grad=True)
     got, past = torch.tensor([[1.0, 0.5, 0.0], [1.0, 1.1, 0.4]]), torch.tensor([[0.5, 0.4, 0.0], [1.1, 0.4, -0.1]])
-    value.passing_loss(logits, got, past).backward()
+    value.passing_loss(logits, got, past).mean().backward()
     assert torch.allclose(logits.grad, (got * logits.detach().sigmoid() - past) / 2)
 
 

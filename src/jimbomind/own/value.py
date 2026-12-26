@@ -79,6 +79,6 @@ def advantages(lost: Tensor, over: Tensor, had: Tensor, v: Tensor, then: Tensor,
 
 
 def passing_loss(logits: Tensor, got: Tensor, past: Tensor) -> Tensor:
-    """The cross-entropy of the passing chances, of the part of every run that got to the blind, summed over the blinds and
-    averaged over the decisions. Being linear in both, it does not mind parts that only on average lie between 0 and 1."""
-    return (got * F.softplus(logits) - past * logits).sum(-1).mean()
+    """The cross-entropy of the passing chances, of the part of every run that got to the blind, summed over the blinds, for
+    every decision. Being linear in both, it does not mind parts that only on average lie between 0 and 1."""
+    return (got * F.softplus(logits) - past * logits).sum(-1)

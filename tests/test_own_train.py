@@ -19,7 +19,7 @@ def test_the_learner_works_with_the_policy_that_played():
     torch.manual_seed(0)
     layers = [J.FEATURES, *J.HIDDEN, 2]
     weights = np.random.default_rng(0).normal(0, 0.03, sum((a + 1) * b for a, b in zip(layers, layers[1:]))).astype(np.float32)
-    plan = train.Plan(seats=64, players=1, steps=6)
+    plan = train.Plan(seats=64, players=1, sides=2, steps=6)
     net = Net(Shape(width=32, layers=1, heads=2)).to(GPU).requires_grad_(False)
     torch.nn.init.normal_(net.passing.weight, std=0.3)
     sides = [train.Side(t, net) for t in train.tables(plan, weights, 1000, 0.0)]
@@ -35,3 +35,12 @@ def test_the_learner_works_with_the_policy_that_played():
     # Both kinds of decisions are among them: moves of a round, and the others.
     playing = lesson.batch.world[:, J.SPARE] > 0
     assert playing.any() and not playing.all()
+
+
+def test_a_few_of_the_sure_decisions_stand_for_all_of_them():
+    torch.manual_seed(0)
+    logp = torch.cat([torch.full((40_000,), 0.95), torch.full((10_000,), 0.5)]).log().to(GPU)
+    kept, stands = train.sample(logp, train.Plan(sure=0.9, few=0.25))
+    assert len(kept.unique()) == len(kept) == pytest.approx(20_000, rel=0.02)
+    assert (kept >= 40_000).sum() == 10_000
+    assert stands[kept.to(GPU)].sum().item() == pytest.approx(50_000, rel=0.02)

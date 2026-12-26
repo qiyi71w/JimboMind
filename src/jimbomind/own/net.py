@@ -83,15 +83,18 @@ class Block(nn.Module):
         for x in (self.out.weight, self.down.weight, self.down.bias):
             nn.init.zeros_(x)
 
-    def forward(self, x: Tensor, at: Tensor, mask: Tensor) -> Tensor:
+    def forward(self, x: Tensor, at: Tensor, masks: list[Tensor]) -> Tensor:
         """`x` are the tokens of many decisions, one after another. Only to look at each other they stand in rows, one for every
-        decision: `at` tells where, and `mask` which places of the rows are taken."""
-        n, t, d = len(mask), mask.shape[-1], x.shape[-1]
-        rows = self.qkv(self.pre(x))
-        rows = rows.new_zeros(n * t, 3 * d).index_copy(0, at, rows)
-        q, k, v = rows.view(n, t, 3, self.heads, d // self.heads).permute(2, 0, 3, 1, 4)
-        seen = F.scaled_dot_product_attention(q, k, v, attn_mask=mask).transpose(1, 2).reshape(n * t, d)
-        x = x + self.out(seen.index_select(0, at))
+        decision, as long as the longest of its group: `at` tells where, and the mask of each group which places are taken."""
+        d, rows = x.shape[-1], self.qkv(self.pre(x))
+        rows = rows.new_zeros(sum(m.numel() for m in masks), 3 * d).index_copy(0, at, rows)
+        seen, first = [], 0
+        for mask in masks:
+            n, t = len(mask), mask.shape[-1]
+            q, k, v = rows[first : first + n * t].view(n, t, 3, self.heads, d // self.heads).permute(2, 0, 3, 1, 4)
+            seen.append(F.scaled_dot_product_attention(q, k, v, attn_mask=mask).transpose(1, 2).reshape(n * t, d))
+            first += n * t
+        x = x + self.out(torch.cat(seen).index_select(0, at))
         a, b = self.up(self.mid(x)).chunk(2, dim=-1)
         return x + self.down(a * F.silu(b))
 
@@ -156,17 +159,23 @@ class Net(nn.Module):
     def _read(self, b: Batch) -> tuple[Tensor, Tensor, Tensor]:
         """What the layers make of everything: first the one, then the other token of the state of all decisions, then what is on
         their tables. And of every thing there whose it is, and which of theirs."""
-        n, size, row, device = len(b), len(b.ids), STATE + int(b.counts.max()), b.ids.device
-        counts, places = send(b.counts, device), torch.arange(n, device=device)
-        whose = torch.repeat_interleave(places, counts, output_size=size)
+        n, size, device = len(b), len(b.ids), b.ids.device
+        # Most decisions have much less on the table than the longest: they get shorter rows.
+        order, start, masks, first = b.counts.argsort(), torch.empty(n, dtype=torch.long), [], 0
+        for some in order.tensor_split((n // 2, 4 * n // 5)) if n >= 64 else (order,):
+            row = STATE + int(b.counts[some].max())
+            start[some] = first + torch.arange(len(some)) * row
+            masks.append(send((torch.arange(row) < STATE + b.counts[some, None])[:, None, None], device))
+            first += len(some) * row
+        counts, start = send(b.counts, device), send(start, device)
+        whose = torch.repeat_interleave(torch.arange(n, device=device), counts, output_size=size)
         which = torch.arange(size, device=device) - (counts.cumsum(0) - counts).index_select(0, whose)
-        at = torch.cat([places * row, places * row + 1, whose * row + STATE + which])
-        there = torch.arange(row, device=device) < STATE + counts[:, None]
+        at = torch.cat([start, start + 1, start.index_select(0, whose) + STATE + which])
         tokens = self.id(b.ids) + self.area(b.areas) + self.item(b.items[:, : J.TOLD] * self.seen)
         one, two = self.world(b.world).to(tokens.dtype).chunk(STATE, -1)
         x = torch.cat([one, two + (self.came(b.came[:, 0]) + self.id(b.came[:, 1])).to(tokens.dtype), tokens])
         for block in self.blocks:
-            x = block(x, at, there[:, None, None])
+            x = block(x, at, masks)
         return self.norm(x), whose, which
 
     def _chances(self, b: Batch, x: Tensor) -> Tensor:
