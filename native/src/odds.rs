@@ -162,9 +162,9 @@ impl Typical {
 		known: Option<(&Typical, HandType)>,
 	) -> Typical {
 		let flags = g.areas.eval_flags();
-		// By rank and id, so that the draw order plays no part; stones come first.
+		// By rank and looks, so that the draw order plays no part; stones come first.
 		let mut pool: Vec<&PlayingCard> = undrawn(g).chain(&g.areas.hand.cards).collect();
-		pool.sort_unstable_by_key(|c| (c.effective_rank(), c.core.id));
+		pool.sort_unstable_by_key(|c| (c.effective_rank(), looks(c)));
 		let held_any = |jokers: &[Joker]| g.areas.jokers.iter().any(|c| jokers.iter().any(|&j| c.is_active_joker(j)));
 		let fill = g.blind.active(BlindKind::Psychic) || held_any(&[Joker::Splash]);
 		// What stays in hand is the same whichever cards score, so that ranks compare: none of them is a scored card.
@@ -1307,11 +1307,31 @@ fn lay(c: &mut PlayingCard, rank: Rank, suit: Suit) {
 	(c.rank, c.suit, c.orig_suit) = (rank, suit, suit);
 }
 
+/// Puts the same card under the stone `c` as under every other.
+pub(crate) fn hide(c: &mut PlayingCard) {
+	lay(c, Rank::Eight, Suit::Spades);
+}
+
 /// Puts the same card under every stone.
 pub fn conceal(g: &mut Game) {
-	for c in stones(g) {
-		lay(c, Rank::Eight, Suit::Spades);
-	}
+	stones(g).for_each(hide);
+}
+
+/// All that the player can tell cards by, in the order of a fresh deck. Only between cards that look the same, which it is
+/// makes no difference, does the number decide that the game knows a card by.
+pub(crate) fn looks(c: &PlayingCard) -> u64 {
+	let (rank, suit) = if c.is_stone() { (0, 0) } else { (c.rank.id() - 1, 1 + c.suit as u8) };
+	let fields = [
+		(u64::from(b" SHCD"[usize::from(suit)]), 7),
+		(u64::from(b" 23456789TJQKA"[usize::from(rank)]), 7),
+		(c.enhancement as u64, 4),
+		(c.seal.map_or(0, |s| 1 + s as u64), 3),
+		(c.core.edition.map_or(0, |e| e as u64), 3),
+		(u64::from(c.played_this_ante), 1),
+		(c.perma_bonus.clamp(0.0, 32767.0) as u64, 15),
+		(u64::from(c.core.id) & 0xff_ffff, 24),
+	];
+	fields.into_iter().fold(0, |key, (field, bits)| key << bits | field)
 }
 
 /// Whether the card `c` held in `g` multiplies when it scores.
@@ -2383,7 +2403,7 @@ mod tests {
 			let once = back != Back::Plasma && !any(&again);
 			let held = g.areas.hand.cards.clone();
 			let mut pool: Vec<PlayingCard> = g.areas.deck.iter().chain(&held).copied().collect();
-			pool.sort_by_key(|c| c.core.id);
+			pool.sort_by_key(looks);
 			for n in 1..=4 {
 				for rank in 2..15 {
 					let same = |c: &&PlayingCard| c.effective_rank().is_some_and(|r| usize::from(r.id()) == rank);

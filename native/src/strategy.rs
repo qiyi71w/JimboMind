@@ -15,7 +15,7 @@ use sim::rng::{PseudoRandom, splitmix64};
 use sim::{Action, ActionError, CardMask, Game, PlayingCard};
 
 use crate::odds::{
-	Ahead, Choice, InRound, LEVELS, Move, Player, Row, Typical, Work, assumed, copies, lay_out, put_in_order, redeal, undrawn,
+	Ahead, Choice, InRound, LEVELS, Move, Player, Row, Typical, Work, assumed, copies, hide, lay_out, looks, put_in_order, redeal, undrawn,
 };
 
 /// Tokens of one observation at most.
@@ -387,7 +387,7 @@ fn upcoming(g: &Game) -> [Ahead; AHEAD] {
 }
 
 /// `g` as a round would find it, the whole deck together and a mixed hand held: what scores are asked about. What none of the
-/// jokers held counts is the same on every stage, so that builds that score alike are alike.
+/// jokers held counts is the same on every stage, so that builds that score alike are alike; so is what lies under stones.
 fn set_stage<'a>(g: &Game, stage: &'a mut Option<Game>) -> &'a mut Game {
 	let s = stage.get_or_insert_with(|| g.clone());
 	s.clone_from(g);
@@ -395,7 +395,8 @@ fn set_stage<'a>(g: &Game, stage: &'a mut Option<Game>) -> &'a mut Game {
 	a.deck.append(&mut a.hand.cards);
 	a.deck.append(&mut a.discard);
 	a.deck.append(&mut a.play);
-	a.deck.sort_unstable_by_key(|c| c.core.id);
+	a.deck.iter_mut().filter(|c| c.is_stone()).for_each(hide);
+	a.deck.sort_unstable_by_key(looks);
 	let pillar = s.blind_select.kind(BlindSlot::Boss) == BlindKind::Pillar;
 	for c in &mut a.deck {
 		c.forced = Forced::No;
@@ -1047,10 +1048,11 @@ impl Scene<'_> {
 	}
 
 	/// What `act` leads to with `lent` dollars more to pay it: the money and the build's power. Nothing if the game
-	/// refuses it even so.
+	/// refuses it even so. Where chance has a say it is not the chance the run will meet.
 	fn outcome(&self, act: Act, lent: f64, desk: &mut Desk, x: &mut [f32]) -> Option<Power> {
 		let mut trial = desk.trial.take().unwrap_or_else(|| self.g.clone());
 		trial.clone_from(self.g);
+		trial.rng.clone_from(self.luck);
 		trial.run.dollars += lent;
 		let then = act.take(&mut trial).is_ok().then(|| {
 			let ids = |g: &Game| g.areas.jokers.iter().map(|c| c.core.id).collect::<Vec<_>>();
@@ -2127,6 +2129,106 @@ mod tests {
 			});
 		}
 		assert!(n > 1000 && deepest >= 4, "{n} decisions, ante {deepest}");
+	}
+
+	/// Nor does it matter which of the cards the game knows by which number: no player sees that.
+	#[test]
+	fn a_view_ignores_the_numbers_of_cards() {
+		let mut n = 0;
+		for (seed, back) in Back::simulated().enumerate() {
+			wander(300 + seed as u64, back, |run, player, desk| {
+				n += 1;
+				let mut looked = |stride: usize| {
+					let mut other = twin(run);
+					other.round.iter_mut().for_each(InRound::forget);
+					// Which deals a second look at the moves would draw does hang on them: any are as good.
+					other.deals = 0;
+					let a = &mut other.game.areas;
+					let mut cards: Vec<_> = a.deck.iter_mut().chain(&mut a.hand.cards).chain(&mut a.discard).collect();
+					let ids: Vec<u32> = cards.iter().map(|c| c.core.id).collect();
+					for (i, c) in cards.iter_mut().enumerate() {
+						c.core.id = ids[(i * stride + stride / 2) % ids.len()];
+					}
+					other.look(player, desk);
+					(shown(&other), other.view.offered().collect::<Vec<_>>())
+				};
+				// Steps of a prime that divides no deck reach every card once.
+				let first = looked(1);
+				for stride in [97, 101] {
+					let next = looked(stride);
+					for (k, (a, b)) in first.0.0.iter().zip(&next.0.0).enumerate() {
+						assert!(a == b, "{back:?} decision {n}: input {k} of the state, {a} and {b}");
+					}
+					for (a, b) in first.0.1.iter().zip(&next.0.1) {
+						let k = (0..ITEM).find(|&k| a[k] != b[k]);
+						assert!(k.is_none(), "{back:?} decision {n}: input {k:?} of a token, {a:?} and {b:?}");
+					}
+					assert_eq!(first.1, next.1, "{back:?} decision {n}");
+				}
+			});
+		}
+		assert!(n > 1000, "{n} decisions");
+	}
+
+	/// With the draw pile empty, a tarot that destroys the last cards held ends the round, and that is when Gros Michel may go
+	/// extinct: what the tarot is said to lead to leaves open whether it will.
+	#[test]
+	fn a_tarot_that_ends_the_round_tells_nothing_of_what_chance_brings() {
+		let (player, mut desk) = (player(), Desk::default());
+		let mut g = Game::new_run("BANANA", Back::Red, Stake::Gold);
+		g.inject(Inject::joker(Joker::GrosMichel));
+		g.inject(Inject::joker(Joker::MrBones));
+		g.inject(Inject::Consumable {
+			card: Consumable::Tarot(Tarot::HangedMan),
+			edition: None,
+		});
+		let mut run = Run::new(g, 1);
+		run.advance(&player, &mut desk);
+		while run.game.flow.phase != Phase::Round {
+			run.act(0, Again::default(), &player, &mut desk);
+		}
+		// Mr. Bones saves the run.
+		run.game.round.chips = run.game.blind.chips / 2.0;
+		let a = &mut run.game.areas;
+		a.discard.append(&mut a.deck);
+		a.discard.extend(a.hand.cards.drain(2..));
+		let mut extinct = 0;
+		let mut view = |k: usize| {
+			let mut other = twin(&run);
+			other.game.rng = PseudoRandom::new(&format!("CHANCE{k}"));
+			other.look(&player, &mut desk);
+			let ends = |a: &Act| matches!(a, Act::Game(Action::UseConsumable { targets, .. }) if targets.len() == 2);
+			let &(_, act) = other.view.acts.iter().find(|(_, a)| ends(a)).expect("the tarot is offered on both cards");
+			let mut after = other.game.clone();
+			act.take(&mut after).unwrap();
+			extinct += usize::from(!after.areas.jokers.iter().any(|c| c.is_joker(Joker::GrosMichel)));
+			shown(&other)
+		};
+		let first = view(0);
+		assert!((1..60).all(|k| view(k) == first));
+		assert!((1..59).contains(&extinct), "extinct {extinct} times");
+	}
+
+	/// A joker that copies takes its place by what the build scores, and that counts nothing of what lies under stones.
+	#[test]
+	fn the_order_of_jokers_tells_nothing_of_the_cards_under_stones() {
+		let mut desk = Desk::default();
+		let mut order = |k: usize| {
+			let mut g = Game::new_run("STONES", Back::Red, Stake::Gold);
+			for joker in [Joker::Blueprint, Joker::GreedyJoker, Joker::LustyJoker, Joker::WrathfulJoker, Joker::Splash, Joker::Vampire] {
+				g.inject(Inject::joker(joker));
+			}
+			// A few clubs, which no joker here counts, some of them pairs, and stones, all of one suit underneath: another for
+			// every `k`.
+			for (i, c) in g.areas.deck.iter_mut().enumerate() {
+				let (suit, made) = if i % 8 == 0 { (Suit::Clubs, Enhancement::Base) } else { (Suit::ALL[k % 4], Enhancement::Stone) };
+				(c.rank, c.suit, c.orig_suit, c.enhancement) = (Rank::ALL[i / 8 % 3], suit, suit, made);
+			}
+			arrange(&mut g, &[], &mut desk);
+			g.areas.jokers.iter().map(Card::joker).collect::<Vec<_>>()
+		};
+		let first = order(0);
+		assert!((1..4).all(|k| order(k) == first));
 	}
 
 	/// Nor do the copies that are played on know more than the player: whatever is really hidden, they come to the same.
