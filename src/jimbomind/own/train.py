@@ -30,7 +30,7 @@ from torch import Tensor, nn
 import jimbomind_native as J
 from jimbomind.own import odds, thought, value
 from jimbomind.own.muon import Optimizer
-from jimbomind.own.net import Batch, Block, Net, Shape, save, send
+from jimbomind.own.net import Batch, Block, Net, Shape, mixed, save, send
 
 DECKS = ["b_red", "b_blue", "b_yellow", "b_green", "b_black", "b_magic", "b_nebula", "b_ghost", "b_abandoned",
          "b_checkered", "b_zodiac", "b_painted", "b_anaglyph", "b_plasma", "b_erratic"]
@@ -139,7 +139,7 @@ class Side:
     def play(self) -> tuple[Tensor, Tensor, Tensor]:
         """Draws an action for every decision at hand and has the games play on. Returns the actions, their log-probabilities,
         and the chances to pass the blinds."""
-        with torch.autocast("cuda", torch.bfloat16):
+        with mixed(self.net):
             logits, passing = self.net(self.batch)
         a = (logits - torch.empty_like(logits).exponential_().log()).argmax(-1)
         # It is the games that wait for the actions: meanwhile the next side can have its turn.
@@ -227,7 +227,8 @@ def player(which: int, orders, rounds, plan: Plan, shape: Shape, estimate: np.nd
     device = torch.device("cuda")
     torch.manual_seed(plan.seed + 1000 + first % 997)
     torch.backends.cuda.matmul.allow_tf32 = True
-    net, steady = (Net(shape).to(device).requires_grad_(False) for _ in range(2))
+    # Held in half precision they take half the time, and are no further from what the learner has than a hundredth of a step.
+    net, steady = (Net(shape).to(device).half().requires_grad_(False) for _ in range(2))
     quicken(net, steady)
     sides = [Side(t, net, plan.again) for t in tables(plan, estimate, first, record)]
     teller, stream = ThreadPoolExecutor(1), torch.cuda.Stream()
@@ -280,7 +281,7 @@ def next_round(early: list[queue.Queue], alive) -> tuple:
 @torch.no_grad()
 def judge(net: Net, b: Batch) -> Tensor:
     """The chances to pass each blind from every decision of `b`."""
-    with torch.autocast("cuda", torch.bfloat16):
+    with mixed(net):
         return net.foretell(b).sigmoid()
 
 
@@ -296,10 +297,11 @@ class Lesson:
         places = torch.cat([self.batch.place, r.last]).view(t + 1, n)
         place, chances = places[:-1], r.chances.float()
         # A round takes some moves more, which are not to shorten what a decision sees of the run after it. How the round went
-        # is mostly luck to those before its first move.
+        # is mostly luck to those before its first move. What the chances are to learn is near, in a round as well.
         playing, first = (self.batch.world[:, J.SPARE + k].view(t, n) > 0 for k in (0, 6))
         first = first & ~torch.cat([torch.zeros_like(playing[:1]), playing[:-1]])
-        keep, trace = (torch.where(first, plan.cut * x, torch.where(playing, x**0.25, x)) for x in (plan.keep, plan.trace))
+        keep = torch.where(first, plan.cut * plan.keep, torch.where(playing, plan.keep**0.25, plan.keep))
+        trace = torch.where(first, plan.cut * plan.trace, plan.trace)
         faced = value.furthest(place, over, places[-1], best)
         self.best = faced[-1]
         had, v = value.paid(faced, prizes), value.worth(chances, places, faced, prizes)

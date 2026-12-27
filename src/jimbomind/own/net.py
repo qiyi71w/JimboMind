@@ -24,6 +24,12 @@ def send(x: Tensor, device: torch.device) -> Tensor:
     return x.pin_memory().to(device, non_blocking=True)
 
 
+def mixed(net: "Net") -> torch.autocast:
+    """What to run a network in: one held in half precision as it is, else only its products in half precision, of the kind with
+    the wider range, which learning needs."""
+    return torch.autocast("cuda", torch.float16 if next(net.parameters()).dtype == torch.float16 else torch.bfloat16)
+
+
 @dataclass
 class Batch:
     """Decisions, their tokens one after another: `counts[i]` rows of `items`, `ids` and `areas` belong to decision i.

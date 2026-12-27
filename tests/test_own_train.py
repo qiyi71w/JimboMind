@@ -14,7 +14,7 @@ if not torch.cuda.is_available():
 
 from jimbomind.own import train  # noqa: E402
 from jimbomind.own.muon import Optimizer  # noqa: E402
-from jimbomind.own.net import Batch, Net, Shape  # noqa: E402
+from jimbomind.own.net import Batch, Net, Shape, mixed  # noqa: E402
 
 GPU = torch.device("cuda")
 
@@ -127,16 +127,29 @@ def test_a_player_tells_every_round_by_the_weights_that_came_with_it(playing):
     plan, nets, run = playing
     rounds = run()
     assert len(rounds) == 5
-    net = networks(1)[0]
+    net = networks(1)[0].half()
     torch.manual_seed(plan.seed + 1000 + 1000 % 997)
     sides = begin(plan, net)
     for now, steady, (which, told, kept, *_) in zip(nets[::2], nets[1::2], rounds):
         net.load_state_dict(now.state_dict())
-        r = train.collect(sides, plan.steps)(steady)
+        r = train.collect(sides, plan.steps)(copy.deepcopy(steady).half())
         assert which == 0 and not kept and all(torch.equal(getattr(told, k), getattr(r, k)) for k in ("action", "last"))
         assert torch.equal(told.dealt["at"], r.dealt["at"])
         for a, b in ((told.chances, r.chances), (told.latest, r.latest), (told.dealt["chances"], r.dealt["chances"])):
             assert torch.allclose(a.float(), b.float(), atol=2e-3)
+
+
+def test_a_network_in_half_precision_says_the_same(played):
+    _, net, *_, r = played
+    half, seen = copy.deepcopy(net).half(), r.seen.to(GPU)
+    with torch.no_grad():
+        (logits, passing), full = net(seen), torch.float32
+        with mixed(half):
+            scores, chances = half(seen)
+    assert logits.dtype == scores.dtype == full and torch.equal(logits.isinf(), scores.isinf())
+    sure = logits.log_softmax(-1)
+    off = (sure.exp() * (sure - scores.log_softmax(-1)).nan_to_num(0.0)).sum(-1)
+    assert off.max() < 1e-3 and torch.allclose(passing.sigmoid(), chances.sigmoid(), atol=5e-3)
 
 
 def test_a_player_stops_when_a_round_cannot_be_told(playing, monkeypatch):
