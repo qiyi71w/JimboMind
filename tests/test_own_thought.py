@@ -37,8 +37,8 @@ def test_moves_race_against_the_policys_own(monkeypatch):
     # that the policy is sure of its move.
     logits = torch.full((5, J.ACTIONS), -torch.inf)
     logits[:, [3, 5, 7, 9]] = torch.tensor([0.5, 0.3, 0.1, 0.0999]).log()
-    logits[3, 3] = 5.0
-    win, live = torch.tensor([0.5, 0.9, 0.0, 0.5, 0.96]), np.array([0, 2, 4, 6, 8])
+    logits[3, 3] = 8.0
+    win, live = torch.tensor([0.5, 0.9, 0.0, 0.5, 0.99]), np.array([0, 2, 4, 6, 8])
     # What a move is worth by seat and action, on the first two deals and on the later ones.
     worth = {
         0: {3: (0.5, 0.5), 5: (0.4, 0.9), 7: (0.6, 0.7), 9: (0.95, 0.6)},  # one falls behind, two stay ahead
@@ -54,7 +54,7 @@ def test_moves_race_against_the_policys_own(monkeypatch):
 
     monkeypatch.setattr(thought, "outcomes", outcomes)
     chosen = thought.think(None, None, live, logits, win, [2, 4, 1])
-    none = [-1, -1]
+    none = [-1] * (thought.MOVES - 4)
     first, second, third = asked
     assert first == ([0, 2, 4], [[3, 5, 7, 9, *none]] * 3, [0, 1])
     # Then on other deals, for its own move and those ahead of it. Where none is, there is no more to think about.
@@ -76,11 +76,11 @@ def test_what_the_policy_would_do_stands_where_nothing_speaks_for_another_move(m
 
 def test_moves_the_policy_hardly_likes_are_not_tried(monkeypatch):
     logits = torch.full((1, J.ACTIONS), -torch.inf)
-    logits[0, [3, 5, 7]] = torch.tensor([0.6, 0.399, 0.001]).log()
+    logits[0, [3, 5, 7]] = torch.tensor([0.6, 0.3999, 0.0001]).log()
     asked = []
     monkeypatch.setattr(thought, "outcomes", lambda n, t, s, moves, deals: asked.append(moves.tolist()) or np.zeros((*moves.shape, len(deals))))
     assert thought.think(None, None, np.arange(1), logits, torch.zeros(1), [2]).tolist() == [3]
-    assert asked == [[[3, 5, -1, -1, -1, -1]]]
+    assert asked == [[[3, 5, *[-1] * (thought.MOVES - 2)]]]
 
 
 @gpu
