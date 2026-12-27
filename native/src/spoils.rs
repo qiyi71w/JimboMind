@@ -32,8 +32,6 @@ pub struct Spoils {
 	pub draw: f32,
 	/// What a hand left over pays.
 	pub hand: f32,
-	/// How often more cards held for the end of the round do what they do.
-	pub mimes: f32,
 }
 
 fn bits(mask: u32) -> impl Iterator<Item = usize> {
@@ -106,7 +104,6 @@ impl Spoils {
 				},
 			draw: 0.0,
 			hand: g.setup.modifiers.money_per_hand.unwrap_or(1.0) as f32,
-			mimes,
 		};
 		let mut unseen = (0.0, 0.0);
 		for (i, c) in g.areas.hand.cards.iter().enumerate() {

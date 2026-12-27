@@ -8,23 +8,19 @@ use std::sync::Arc;
 use sim::actions::forced_mask;
 use sim::card::{AnyCard, Card, CardLike, Forced, Kind, Sticker, SuitTest};
 use sim::data::{
-	BlindKind, Booster, Edition, Enhancement, HandType, Joker, PackKind, Rank, Seal, Spectral, Suit, TagKind, Tarot, Voucher,
+	BlindKind, Booster, Edition, Enhancement, HandType, Joker, PackKind, Rank, Spectral, Suit, TagKind, Tarot, Voucher,
 };
 use sim::game::{Blind, BlindSlot, HandLevels, Phase, Round, Scratch, State};
-use sim::hand_eval::evaluate;
 use sim::rng::{PseudoRandom, splitmix64};
 use sim::{Action, ActionError, CardMask, Game, PlayingCard};
 
 use crate::odds::{
 	Ahead, Choice, InRound, LEVELS, Move, Player, Row, Typical, Work, assumed, copies, hide, lay_out, looks, put_in_order, redeal, undrawn,
 };
-use crate::spoils::Spoils;
 
 /// Tokens of one observation at most.
 pub const TOKENS: usize = 48;
-/// The global inputs from here on say what cards are held, and after `FACE` of them what cards may still be drawn.
-const CARDS: usize = 256;
-pub const GLOBAL: usize = CARDS + 2 * FACE + 6;
+pub const GLOBAL: usize = 256;
 /// Blinds ahead whose clear chance is stated.
 pub const AHEAD: usize = 6;
 /// What an action would change: whether it is offered, whether its effect is known, the typical scores, the chances
@@ -32,13 +28,9 @@ pub const AHEAD: usize = 6;
 pub const EFFECT: usize = 2 + LEVELS + AHEAD + 3;
 const PLAIN: usize = 23;
 const FACE: usize = 29;
-/// The inputs of a token from here on say what cards a move leaves in hand.
-const KEPT: usize = PLAIN + FACE;
-/// And from here on what else comes of it, or of a consumable used in a round.
-const TURN: usize = KEPT + FACE;
+pub const ITEM: usize = PLAIN + FACE + 2 * EFFECT;
 /// The inputs of a token that say what it is; the others say what acting on it would change.
-pub const TOLD: usize = TURN + 18;
-pub const ITEM: usize = TOLD + 2 * EFFECT;
+pub const TOLD: usize = PLAIN + FACE;
 /// The one of them that takes such changes to know: the joker whose sale costs the build the least.
 pub const WEAKEST: usize = 22;
 /// Actions on no token: go on, and reroll the shop.
@@ -980,85 +972,6 @@ fn tell_move(g: &Game, c: &Choice, best: &Choice) -> [f32; ITEM] {
 	x
 }
 
-/// What the move `m` of the round `g` does besides scoring: the cards it leaves in hand, what they pay in the end, and what
-/// seals and jokers make of those it takes.
-fn tell_rest(g: &Game, spoils: &Spoils, m: &Move, x: &mut [f32; ITEM]) {
-	let hand = &g.areas.hand.cards;
-	let within = |mask: u32, i: usize| i < 32 && mask >> i & 1 == 1;
-	for (_, c) in hand.iter().enumerate().filter(|&(i, c)| !within(m.mask, i) && !c.core.face_down) {
-		draw_face(c, 0.25, &mut x[KEPT..KEPT + FACE]);
-	}
-	let count = |of: &dyn Fn(usize, &PlayingCard) -> bool| hand.iter().enumerate().filter(|&(i, c)| of(i, c)).count() as f32;
-	let live = |c: &PlayingCard| !c.core.face_down && !c.core.debuff;
-	let any = |j: Joker| g.areas.jokers.iter().any(|c| c.is_active_joker(j));
-	let slots = g.areas.limits.consumables.limit - g.areas.consumables.len() as f64;
-	let (room, n) = (slots.max(0.0) as f32, m.mask.count_ones() as usize);
-	let (r, held) = (&g.round, spoils.held(m.mask));
-	let e = &mut x[TURN..TOLD];
-	e[0] = (held / 10.0).clamp(0.0, 3.0);
-	// With Mime every seal works once more, as long as there is room.
-	let sealed = count(&|i, c| !within(m.mask, i) && live(c) && c.seal == Some(Seal::Blue));
-	e[1] = (sealed * (1.0 + spoils.mimes)).min(room) / 2.0;
-	e[2] = count(&|i, c| within(m.mask, i) && c.core.face_down) / 5.0;
-	e[3] = count(&|i, c| within(m.mask, i) && !c.core.face_down && c.core.debuff) / 5.0;
-	e[4] = count(&|i, c| !within(m.mask, i) && !c.core.face_down && c.core.debuff) / 5.0;
-	let gap = (g.areas.hand.limit.limit.max(0.0) as usize).saturating_sub(hand.len() - n);
-	let drawn = if g.blind.active(BlindKind::Serpent) { 3 } else { gap };
-	e[5] = drawn.min(g.areas.deck.len()) as f32 / 8.0;
-	if !m.play {
-		e[6] = count(&|i, c| within(m.mask, i) && live(c) && c.seal == Some(Seal::Purple)).min(room) / 2.0;
-		if r.discards_used <= 0.0 {
-			e[7] = f32::from(u8::from(n == 1 && any(Joker::Trading)));
-			if any(Joker::Burnt) {
-				// The first poker hand discarded gains a level.
-				let cards: Vec<&PlayingCard> = (0..hand.len()).filter(|&i| within(m.mask, i)).map(|i| &hand[i]).collect();
-				let known = cards.iter().all(|c| !c.core.face_down);
-				if let Some(top) = evaluate(&cards, g.areas.eval_flags()).top.filter(|_| known) {
-					let (hand, played) = (&g.hands[top.hand], g.hands.iter().map(|h| h.played).sum::<f64>());
-					(e[8], e[9]) = ((hand.level / 10.0) as f32, (hand.played / played.max(1.0)) as f32);
-				}
-			}
-		}
-		return;
-	}
-	if m.clear >= 1.0 {
-		e[10] = ((held + spoils.hand * (r.hands_left as f32 - 1.0)) / 10.0).clamp(0.0, 3.0);
-	}
-	e[11] = f32::from(u8::from(HandType::ALL.get(m.hand) == Some(&r.most_played_hand)));
-	let scores = |of: &dyn Fn(&PlayingCard) -> bool| count(&|i, c| within(m.core, i) && live(c) && of(c)) / 5.0;
-	// Midas Mask gilds before the cards score and stands before Vampire, which takes that, too: neither leaves glass to break.
-	let (midas, all) = (any(Joker::MidasMask), any(Joker::Pareidolia));
-	let gilded = |c: &PlayingCard| midas && c.is_face(all);
-	if any(Joker::Vampire) {
-		e[14] = scores(&|c| c.enhancement != Enhancement::Base || gilded(c));
-	} else {
-		e[12] = scores(&|c| c.enhancement == Enhancement::Glass && !gilded(c));
-		e[13] = scores(&|c| c.enhancement != Enhancement::Gold && gilded(c));
-	}
-	if n == 1 && r.hands_played <= 0.0 {
-		let six = count(&|i, c| within(m.mask, i) && !c.core.face_down && c.effective_rank() == Some(Rank::Six)) > 0.0;
-		e[15] = f32::from(u8::from(any(Joker::Dna) || any(Joker::SixthSense) && six));
-	}
-}
-
-/// The cards held in `g`, and in a round, for which there are `spoils`, those that may still be drawn.
-fn tell_cards(g: &Game, spoils: Option<&Spoils>, x: &mut [f32]) {
-	let (held, x) = x.split_at_mut(FACE);
-	let (unseen, more) = x.split_at_mut(FACE);
-	let hand = &g.areas.hand.cards;
-	hand.iter().filter(|c| !c.core.face_down).for_each(|c| draw_face(c, 0.25, held));
-	let Some(spoils) = spoils else { return };
-	undrawn(g).chain(hand.iter().filter(|c| c.core.face_down)).for_each(|c| draw_face(c, 0.125, unseen));
-	let count = |of: &dyn Fn(&PlayingCard) -> bool| hand.iter().filter(|c| of(c)).count() as f32;
-	more[0] = count(&|c| c.core.face_down) / 4.0;
-	more[1] = count(&|c| !c.core.face_down && c.core.debuff) / 4.0;
-	more[2] = f32::from(u8::from(g.round.hands_played <= 0.0));
-	more[3] = f32::from(u8::from(g.round.discards_used <= 0.0));
-	let slots = g.areas.limits.consumables.limit - g.areas.consumables.len() as f64;
-	more[4] = (slots / 2.0).clamp(0.0, 1.0) as f32;
-	more[5] = (spoils.held(0) / 10.0).clamp(0.0, 3.0);
-}
-
 /// Where the round `g` stands before its move `turn`.
 fn tell_round(g: &Game, turn: u32, x: &mut [f32]) {
 	let need = (g.blind.chips - g.round.chips).max(1.0);
@@ -1096,8 +1009,6 @@ struct Scene<'a> {
 	t: Typical,
 	/// The round at play, whose blind counts as it stands, and the chance to clear it as rated at once.
 	round: Option<(&'a InRound, f32)>,
-	/// The hand positions that score in the best-rated play, and whether it clears the blind.
-	lead: Option<(u32, bool)>,
 	close: bool,
 }
 
@@ -1222,7 +1133,7 @@ impl Scene<'_> {
 }
 
 fn side(slot: usize) -> std::ops::Range<usize> {
-	let at = TOLD + slot * EFFECT;
+	let at = PLAIN + FACE + slot * EFFECT;
 	at..at + EFFECT
 }
 
@@ -1540,7 +1451,6 @@ impl Run {
 			now,
 			t,
 			round: self.round.as_ref().map(|round| (round, rated)),
-			lead: moves.iter().find(|c| c.m.play).map(|c| (c.m.core, c.m.clear >= 1.0)),
 			close: self.close,
 		};
 		let view = &mut self.view;
@@ -1794,12 +1704,9 @@ impl Run {
 				}
 			}
 		}
-		let spoils = (phase == Phase::Round && self.round.is_some()).then(|| Spoils::new(g));
-		for (c, spoils) in moves.iter().zip(spoils.iter().cycle()) {
+		for c in &moves {
 			let area = if c.m.play { Place::Play } else { Place::Discard };
-			let mut x = tell_move(g, c, &moves[0]);
-			tell_rest(g, spoils, &c.m, &mut x);
-			if let Some(k) = add(view, MOVES + c.m.hand as u16, area, x) {
+			if let Some(k) = add(view, MOVES + c.m.hand as u16, area, tell_move(g, c, &moves[0])) {
 				offer(view, k, 0, Act::Move(c.m));
 			}
 		}
@@ -1849,9 +1756,8 @@ impl Run {
 			}
 		}
 		survey(&scene, &mut view.global);
-		tell_cards(g, spoils.as_ref(), &mut view.global[CARDS..]);
 		if let Some(round) = self.round.as_ref().filter(|_| phase == Phase::Round) {
-			tell_round(g, round.turn, &mut view.global[SPARE..CARDS]);
+			tell_round(g, round.turn, &mut view.global[SPARE..]);
 		}
 		self.memo = std::mem::take(&mut desk.memo);
 	}
@@ -1916,13 +1822,6 @@ fn aim(scene: &Scene<'_>, kind: Kind, pack: bool, index: u8, view: &mut View, de
 	if let Some(forced) = forced_mask(hand) {
 		all = with_forced(all, forced);
 	}
-	// How many of the cards it changes score in the play to come, and whether that ends the round.
-	let mark = |cards: u32, x: &mut [f32; ITEM]| {
-		if let Some((core, clears)) = scene.lead {
-			x[TURN + 16] = (core & cards).count_ones() as f32 / cards.count_ones().max(1) as f32;
-			x[TURN + 17] = f32::from(u8::from(clears));
-		}
-	};
 	for target in all {
 		let mut x = [0.0; ITEM];
 		let face = PLAIN..PLAIN + FACE;
@@ -1933,7 +1832,6 @@ fn aim(scene: &Scene<'_>, kind: Kind, pack: bool, index: u8, view: &mut View, de
 					draw_face(&hand[i], 1.0 / n as f32, &mut x[face.clone()]);
 				}
 				x[21] = n as f32 / 3.0;
-				mark(targets.bits(), &mut x);
 				let a = if pack {
 					Action::PickPackCard { index, targets }
 				} else {
@@ -1959,7 +1857,6 @@ fn aim(scene: &Scene<'_>, kind: Kind, pack: bool, index: u8, view: &mut View, de
 				draw_face(&hand[to], 1.0, &mut x[face.clone()]);
 				draw_face(&hand[from], -0.5, &mut x[face]);
 				x[21] = 1.0;
-				mark(1 << from, &mut x);
 				Act::Copy {
 					pack,
 					index,
@@ -2332,33 +2229,6 @@ mod tests {
 		};
 		let first = order(0);
 		assert!((1..4).all(|k| order(k) == first));
-	}
-
-	/// The cards a move takes and those it leaves are all that are held, and what stays in hand pays at the end of the round.
-	#[test]
-	fn a_move_is_told_with_the_cards_it_leaves() {
-		let (mut n, mut paid) = (0, 0);
-		for (seed, back) in Back::simulated().enumerate() {
-			wander(400 + seed as u64, back, |run, _, _| {
-				let g = &run.game;
-				if g.flow.phase != Phase::Round || g.areas.hand.cards.iter().any(|c| c.core.face_down || c.is_stone()) {
-					return;
-				}
-				for &(i, act) in &run.view.acts {
-					let Act::Move(m) = act else { continue };
-					let x = &run.view.tokens[(usize::from(i) - VERBS) / 2].x;
-					for k in 0..FACE {
-						let all = x[KEPT + k] * 4.0 + x[PLAIN + k] * m.mask.count_ones() as f32;
-						assert!((all - 4.0 * run.view.global[CARDS + k]).abs() < 1e-3, "{back:?} {k}");
-					}
-					let pays = |c: &PlayingCard| c.enhancement == Enhancement::Gold && !c.core.debuff && c.seal.is_none();
-					let left = g.areas.hand.cards.iter().enumerate().filter(|&(i, c)| m.mask >> i & 1 == 0 && pays(c)).count();
-					assert!(x[TURN] >= (0.3 * left as f32).min(3.0) - 1e-4);
-					(n, paid) = (n + 1, paid + usize::from(left > 0));
-				}
-			});
-		}
-		assert!(n > 1000 && paid > 20, "{paid} of {n}");
 	}
 
 	/// Nor do the copies that are played on know more than the player: whatever is really hidden, they come to the same.
