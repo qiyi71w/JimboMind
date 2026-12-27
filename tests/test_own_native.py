@@ -33,14 +33,14 @@ def test_a_batch_with_an_action_nobody_offers_changes_nothing(weights):
     assert same(table.observe(), twin.observe())
 
 
-def test_numbers_of_deals_are_read_row_by_row_or_not_at_all(weights):
+def test_a_step_takes_arrays_that_lie_row_by_row_only(weights):
     table = J.Table(4, weights, 1000, DECKS)
     before = table.observe()
     good = before["offered"].argmax(1)
     deals = np.array([[0] * 4, [3] * 4])
-    for wrong in (np.asfortranarray(deals), deals.T.copy(), deals.ravel()[None]):
+    for wrong in ((np.repeat(good, 2)[::2], deals), *((good, a) for a in (np.asfortranarray(deals), deals.T.copy(), deals.ravel()[None]))):
         with pytest.raises(ValueError, match="rows"):
-            table.step(good, wrong)
+            table.step(*wrong)
         assert same(table.observe(), before)
     table.step(good, deals)
 
@@ -248,14 +248,23 @@ def test_a_blind_is_skipped_as_often_as_the_gate_says_and_the_rest_is_shared_as_
     assert max(v for k, v in moved.items() if k.startswith(("verbs.", "acts.", "rate.", "weigh."))) < 1e-3
 
 
-def test_arena_takes_arrays_of_the_right_shape_only():
+def test_arena_takes_arrays_of_the_right_shape_and_layout_only():
     arena = J.Arena(2)
     for i in range(2):
         arena.start(i, "b_red", 8_000_000_000_000 + i)
     before = arena.status().tolist()
-    actions = np.zeros(2, np.int32)
-    for wrong in (np.full((5, 2), -1, np.int32), np.full((2, 5), -1, np.int32, order="F")):
+    actions, picks = np.zeros(2, np.int32), np.full((2, 5), -1, np.int32)
+    for wrong in ((actions, np.full((5, 2), -1, np.int32)), (actions, np.asfortranarray(picks)), (np.zeros(4, np.int32)[::2], picks)):
         with pytest.raises(ValueError):
-            arena.step(actions, wrong)
+            arena.step(*wrong)
         assert arena.status().tolist() == before
-    assert len(arena.step(actions, np.full((2, 5), -1, np.int32))["over"]) == 2
+    sizes = [((2, J.OBS_SIZE), "f4"), ((2, J.SEL_F), "f4"), ((2, J.N_ACTIONS), "u1"), ((2, 32, 3), "i4"), ((2, 32), "i4")]
+    seen = [np.zeros(*s) for s in sizes]
+    for i, a in enumerate(seen):
+        wrong = [*seen[:i], np.asfortranarray(a), *seen[i + 1 :]]
+        with pytest.raises(ValueError, match="row by row"):
+            arena.observe(*wrong)
+        assert not any(w.any() for w in wrong)
+    arena.observe(*seen)
+    assert seen[0].any(1).all() and seen[2].any(1).all()
+    assert len(arena.step(actions, picks)["over"]) == 2

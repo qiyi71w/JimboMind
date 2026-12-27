@@ -294,12 +294,13 @@ impl Table {
 		actions: PyReadonlyArray1<'py, i64>,
 		again: Option<PyReadonlyArray2<'py, i64>>,
 	) -> PyResult<Bound<'py, PyDict>> {
-		let (actions, n) = (actions.as_slice()?, self.seats.len());
-		// Its rows are read as they lie in memory.
-		let fits = |a: &PyReadonlyArray2<'_, i64>| a.shape() == [2, n] && a.is_c_contiguous();
-		if actions.len() != n || again.as_ref().is_some_and(|a| !fits(a)) {
+		let n = self.seats.len();
+		// They are read as they lie in memory.
+		let fits = again.as_ref().is_none_or(|a| a.shape() == [2, n] && a.is_c_contiguous());
+		if actions.shape() != [n] || !actions.is_c_contiguous() || !fits {
 			return Err(PyValueError::new_err("one action per seat, and two rows of numbers of deals"));
 		}
+		let actions = actions.as_slice()?;
 		let again = again.as_ref().map(|a| a.as_slice()).transpose()?;
 		let again = |i: usize| again.map_or_else(Again::default, |a| Again { cards: a[i] as usize, shops: a[n + i] as usize });
 		// A run that ended before its first decision has none to take.

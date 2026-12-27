@@ -121,7 +121,8 @@ impl Arena {
 		picks: PyReadonlyArray2<'py, i32>,
 	) -> PyResult<Bound<'py, PyDict>> {
 		let n = self.envs.len();
-		if actions.shape() != [n] || picks.shape() != [n, MAX_PICKS] || !picks.is_c_contiguous() {
+		let flat = actions.is_c_contiguous() && picks.is_c_contiguous();
+		if actions.shape() != [n] || picks.shape() != [n, MAX_PICKS] || !flat {
 			return Err(bad("one action and one row of picks per env, row by row"));
 		}
 		let actions = actions.as_slice()?;
