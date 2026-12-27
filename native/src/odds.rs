@@ -1401,8 +1401,14 @@ fn weighs(g: &Game) -> bool {
 	!hand.iter().any(|c| c.core.face_down) && (hand.iter().any(steel) || g.areas.jokers.iter().any(holding))
 }
 
+/// The positions in hand that lie face down.
+fn face_down(g: &Game) -> u32 {
+	let hand = g.areas.hand.cards.iter().take(POSITIONS).enumerate();
+	hand.filter(|(_, c)| c.core.face_down).fold(0, |m, (i, _)| m | 1 << i)
+}
+
 /// `g` where what is held face down is as little use to a play as it can be, if it could be of any: what clears the blind there
-/// clears it whatever lies there. What it is made of stays: that counts among all cards, wherever they are.
+/// clears it whatever lies there. What all cards are made of stays, as that counts wherever they are.
 fn at_worst(g: &Game) -> Option<Game> {
 	let down = |c: &&PlayingCard| c.core.face_down;
 	let mut held = g.areas.hand.cards.iter().filter(down).peekable();
@@ -1413,11 +1419,14 @@ fn at_worst(g: &Game) -> Option<Game> {
 		return None;
 	}
 	let mut g = g.clone();
-	for c in g.areas.hand.cards.iter_mut().filter(|c| c.core.face_down) {
-		// Raised Fist gets nothing from a debuffed two, and Blackboard wants no heart. With a stone another card would be the lowest.
+	let a = &mut g.areas;
+	for c in a.hand.cards.iter_mut().filter(|c| c.core.face_down) {
+		// Raised Fist gets nothing from a debuffed two, and Blackboard wants no heart. With a stone another card would be the
+		// lowest: it goes to the deck.
 		(c.rank, c.suit, c.core.debuff) = (Rank::Two, Suit::Hearts, true);
 		if c.is_stone() {
-			c.enhancement = Enhancement::Base;
+			let other = a.deck.iter_mut().find(|c| !c.is_stone());
+			c.enhancement = other.map_or(Enhancement::Base, |o| std::mem::replace(&mut o.enhancement, Enhancement::Stone));
 		}
 	}
 	Some(g)
@@ -1565,7 +1574,7 @@ impl Player {
 		// Whether it does even if every chance effect fails, Misprint draws nothing, face-down jokers stand in the worst order
 		// and, against The Hook, nothing held counts for it. A card played face down could make any hand of it.
 		let certain = |scratch: &mut Scratch, mask: u32, cards: &[u32], order: u8| -> bool {
-			if g.areas.hand.cards.iter().take(POSITIONS).enumerate().any(|(i, c)| c.core.face_down && mask >> i & 1 == 1) {
+			if mask & face_down(g) > 0 {
 				return false;
 			}
 			let copy = scratch.copy(low, luck.first());
@@ -1868,7 +1877,8 @@ impl Player {
 		let gain = |mask: u32| {
 			spoils.discard(mask) + spoils.held(mask) - spoils.held(0) + spoils.draw * p.after(mask, false).1 as f32
 		};
-		let idle = picks.iter().filter(|m| m.0 & core.play == 0);
+		// What lies face down could do anything in the discard.
+		let idle = picks.iter().filter(|m| m.0 & (core.play | face_down(g)) == 0);
 		let mut worthwhile: Vec<(f32, u32)> = idle.map(|m| (gain(m.0), m.0)).filter(|m| m.0 >= LEAST_GAIN).collect();
 		worthwhile.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
 		let old: Vec<_> = g.areas.hand.cards.iter().map(|c| c.core.id).collect();
@@ -2197,15 +2207,14 @@ impl InRound {
 	/// Whether a play clears the blind for certain in `view`, the round after something other than a move has changed it. With
 	/// `part` only plays with one of these hand positions are looked at, as the others clear it no more than before.
 	pub fn clears(&self, view: &Game, part: Option<u32>, w: &mut Work) -> bool {
+		let worst = at_worst(view);
+		let view = worst.as_ref().unwrap_or(view);
 		let (jokers, hand) = (&view.areas.jokers, &view.areas.hand.cards);
 		let any = |j: Joker| jokers.iter().any(|c| c.is_active_joker(j));
 		let (board, fist, chad) = (any(Joker::Blackboard), any(Joker::RaisedFist), any(Joker::HangingChad));
-		let guess = any(Joker::Misprint) || jokers.iter().any(|c| c.core.face_down);
-		if view.blind.active(BlindKind::Hook) || guess || (board || fist) && hand.iter().any(|c| c.core.face_down) {
+		if view.blind.active(BlindKind::Hook) || any(Joker::Misprint) || jokers.iter().any(|c| c.core.face_down) {
 			return false;
 		}
-		let worst = at_worst(view);
-		let view = worst.as_ref().unwrap_or(view);
 		let luck = Luck::new(self.seed);
 		let Work { scratch, picks, cores, .. } = w;
 		selections(view, picks, cores);
@@ -2217,7 +2226,8 @@ impl InRound {
 		let black = |c: &PlayingCard| [Suit::Spades, Suit::Clubs].iter().any(|&s| c.is_suit(s, SuitTest::Flush, smeared));
 		let rank = |c: &PlayingCard| c.effective_rank().map_or(u8::MAX, |r| r.id());
 		let idle = |board: bool| {
-			let all = hand.iter().take(WIDTH).enumerate().map(|(i, c)| (!board || black(c), rank(c), 1u32 << i));
+			let known = hand.iter().take(WIDTH).enumerate().filter(|(_, c)| !c.core.face_down);
+			let all = known.map(|(i, c)| (!board || black(c), rank(c), 1u32 << i));
 			let mut cards: Vec<_> = all.filter(|x| fill || !x.0).collect();
 			cards.sort_unstable();
 			cards
@@ -2655,7 +2665,58 @@ mod tests {
 		assert!(clear.iter().all(|&c| c < 1.0));
 	}
 
-	/// Nor is a card beyond the reach of a move: the last cards of a very large hand are only ever held.
+	/// What it does in the discard is not either: which hand Burnt Joker raises hangs on it.
+	#[test]
+	fn a_card_discarded_face_down_is_not_counted_on() {
+		use Rank::{Eight, Five, Nine, Queen, Six, Three, Two};
+		let (player, mut w) = (player(), Work::default());
+		let mut g = against(BlindKind::Wheel, &[Joker::Baron, Joker::Banner, Joker::Burnt, Joker::Mail]);
+		g.run.ante = 7;
+		hold(&mut g, [Eight, Eight, Two, Queen, Nine, Six, Five, Three], &[3]);
+		let a = &mut g.areas;
+		a.deck.extend(a.hand.cards.drain(4..));
+		a.hand.cards[3].core.face_down = true;
+		// Five dollars for the two in sight. (10 + 16 + 30) x 2 as it is, 52 without a discard left, and (25 + 16) x 3 if what is
+		// discarded with the two is another one.
+		(g.round.mail_rank.rank, g.round.mail_rank.id) = (Two, Some(Two));
+		(g.round.hands_left, g.round.discards_left, g.blind.chips) = (1.0, 1.0, 100.0);
+		for seed in 0..20 {
+			let m = player.decide(&g, seed, 0, &mut w);
+			assert!(m.play && m.clear == 1.0, "{m:?}");
+		}
+	}
+
+	/// It takes nothing from a play that does without it either: what all cards are made of is known, wherever they are.
+	#[test]
+	fn a_play_that_does_without_a_card_face_down_is_certain() {
+		use Rank::{Ace, Eight, Five, King, Nine, Six, Three, Two};
+		let (player, mut w) = (player(), Work::default());
+		let mut certain = |g: &Game| {
+			let round = InRound::new(1, false);
+			let told = [round.clears(g, None, &mut w), round.chance(g, &player, &mut w) == 1.0];
+			assert_eq!(told[0], told[1]);
+			told[0]
+		};
+		// (60 + 44) x 7 for four aces, with 25 chips more for the one stone there is.
+		let mut g = against(BlindKind::Wheel, &[Joker::Baron, Joker::Stone]);
+		hold(&mut g, [Ace, Ace, Ace, Ace, Nine, Six, Three, King], &[]);
+		let last = &mut g.areas.hand.cards[7];
+		(last.enhancement, last.core.face_down) = (Enhancement::Stone, true);
+		for (need, enough) in [(903.0, true), (904.0, false)] {
+			g.blind.chips = need;
+			assert_eq!(certain(&g), enough, "{need}");
+		}
+		// (10 + 16) x 2 for two eights, that count three times only where no red card is held.
+		let mut g = against(BlindKind::Wheel, &[Joker::Blackboard]);
+		hold(&mut g, [Eight, Eight, King, Nine, Six, Five, Three, Two], &[]);
+		g.areas.hand.cards[7].core.face_down = true;
+		for (need, enough) in [(52.0, true), (53.0, false)] {
+			g.blind.chips = need;
+			assert_eq!(certain(&g), enough, "{need}");
+		}
+	}
+
+	/// A card beyond the reach of a move is not thrown along: the last cards of a very large hand are only ever held.
 	#[test]
 	fn a_card_out_of_reach_is_not_thrown_along() {
 		use Rank::{Ace, Eight, Four, King, Queen, Six, Ten, Two};
