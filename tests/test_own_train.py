@@ -146,7 +146,7 @@ def test_a_network_in_half_precision_says_the_same(played):
         (logits, passing), full = net(seen), torch.float32
         with mixed(half):
             scores, chances = half(seen)
-    assert logits.dtype == scores.dtype == full and torch.equal(logits.isinf(), scores.isinf())
+    assert logits.dtype == scores.dtype == full and torch.equal(logits.isinf(), scores.isinf()) and not scores.isnan().any()
     sure = logits.log_softmax(-1)
     off = (sure.exp() * (sure - scores.log_softmax(-1)).nan_to_num(0.0)).sum(-1)
     assert off.max() < 1e-3 and torch.allclose(passing.sigmoid(), chances.sigmoid(), atol=5e-3)

@@ -996,44 +996,48 @@ fn tell_rest(g: &Game, spoils: &Spoils, m: &Move, x: &mut [f32; ITEM]) {
 	let (r, held) = (&g.round, spoils.held(m.mask));
 	let e = &mut x[TURN..TOLD];
 	e[0] = (held / 10.0).clamp(0.0, 3.0);
-	e[1] = count(&|i, c| !within(m.mask, i) && live(c) && c.seal == Some(Seal::Blue)).min(room) / 2.0;
+	// With Mime every seal works once more, as long as there is room.
+	let sealed = count(&|i, c| !within(m.mask, i) && live(c) && c.seal == Some(Seal::Blue));
+	e[1] = (sealed * (1.0 + spoils.mimes)).min(room) / 2.0;
 	e[2] = count(&|i, c| within(m.mask, i) && c.core.face_down) / 5.0;
 	e[3] = count(&|i, c| within(m.mask, i) && !c.core.face_down && c.core.debuff) / 5.0;
 	e[4] = count(&|i, c| !within(m.mask, i) && !c.core.face_down && c.core.debuff) / 5.0;
-	let drawn = (g.areas.hand.limit.limit - (hand.len() - n) as f64).max(0.0) as f32;
-	e[5] = drawn.min(undrawn(g).count() as f32) / 8.0;
+	let gap = (g.areas.hand.limit.limit.max(0.0) as usize).saturating_sub(hand.len() - n);
+	let drawn = if g.blind.active(BlindKind::Serpent) { 3 } else { gap };
+	e[5] = drawn.min(g.areas.deck.len()) as f32 / 8.0;
 	if !m.play {
 		e[6] = count(&|i, c| within(m.mask, i) && live(c) && c.seal == Some(Seal::Purple)).min(room) / 2.0;
 		if r.discards_used <= 0.0 {
 			e[7] = f32::from(u8::from(n == 1 && any(Joker::Trading)));
-			let cards: Vec<&PlayingCard> = (0..hand.len()).filter(|&i| within(m.mask, i)).map(|i| &hand[i]).collect();
-			if any(Joker::Burnt) && cards.iter().all(|c| !c.core.face_down) {
+			if any(Joker::Burnt) {
 				// The first poker hand discarded gains a level.
-				let played: f64 = g.hands.iter().map(|h| h.played).sum();
-				if let Some(top) = evaluate(&cards, g.areas.eval_flags()).top {
-					let hand = &g.hands[top.hand];
+				let cards: Vec<&PlayingCard> = (0..hand.len()).filter(|&i| within(m.mask, i)).map(|i| &hand[i]).collect();
+				let known = cards.iter().all(|c| !c.core.face_down);
+				if let Some(top) = evaluate(&cards, g.areas.eval_flags()).top.filter(|_| known) {
+					let (hand, played) = (&g.hands[top.hand], g.hands.iter().map(|h| h.played).sum::<f64>());
 					(e[8], e[9]) = ((hand.level / 10.0) as f32, (hand.played / played.max(1.0)) as f32);
 				}
 			}
 		}
 		return;
 	}
-	if m.score >= (g.blind.chips - r.chips) as f32 {
+	if m.clear >= 1.0 {
 		e[10] = ((held + spoils.hand * (r.hands_left as f32 - 1.0)) / 10.0).clamp(0.0, 3.0);
 	}
 	e[11] = f32::from(u8::from(HandType::ALL.get(m.hand) == Some(&r.most_played_hand)));
 	let scores = |of: &dyn Fn(&PlayingCard) -> bool| count(&|i, c| within(m.core, i) && live(c) && of(c)) / 5.0;
-	e[12] = scores(&|c| c.enhancement == Enhancement::Glass);
-	if any(Joker::MidasMask) {
-		let all = any(Joker::Pareidolia);
-		e[13] = scores(&|c| c.enhancement != Enhancement::Gold && c.is_face(all));
-	}
+	// Midas Mask gilds before the cards score and stands before Vampire, which takes that, too: neither leaves glass to break.
+	let (midas, all) = (any(Joker::MidasMask), any(Joker::Pareidolia));
+	let gilded = |c: &PlayingCard| midas && c.is_face(all);
 	if any(Joker::Vampire) {
-		e[14] = scores(&|c| c.enhancement != Enhancement::Base);
+		e[14] = scores(&|c| c.enhancement != Enhancement::Base || gilded(c));
+	} else {
+		e[12] = scores(&|c| c.enhancement == Enhancement::Glass && !gilded(c));
+		e[13] = scores(&|c| c.enhancement != Enhancement::Gold && gilded(c));
 	}
 	if n == 1 && r.hands_played <= 0.0 {
 		let six = count(&|i, c| within(m.mask, i) && !c.core.face_down && c.effective_rank() == Some(Rank::Six)) > 0.0;
-		e[15] = f32::from(u8::from(any(Joker::Dna) || any(Joker::SixthSense) && six && room > 0.0));
+		e[15] = f32::from(u8::from(any(Joker::Dna) || any(Joker::SixthSense) && six));
 	}
 }
 
@@ -1528,7 +1532,6 @@ impl Run {
 			now.ahead[0] = best.m.clear;
 		}
 		let plain = self.plain;
-		let need = (g.blind.chips - g.round.chips) as f32;
 		let scene = Scene {
 			plain,
 			g,
@@ -1537,7 +1540,7 @@ impl Run {
 			now,
 			t,
 			round: self.round.as_ref().map(|round| (round, rated)),
-			lead: moves.iter().find(|c| c.m.play).map(|c| (c.m.core, c.m.score >= need)),
+			lead: moves.iter().find(|c| c.m.play).map(|c| (c.m.core, c.m.clear >= 1.0)),
 			close: self.close,
 		};
 		let view = &mut self.view;
