@@ -186,6 +186,7 @@ impl Typical {
 				copy.areas.hand.cards.clear();
 				let free = |c: &PlayingCard| PlayingCard { forced: Forced::No, ..*c };
 				copy.areas.hand.cards.extend(hand.map(free));
+				by_place(copy);
 				match copy.preview_play(CardMask::first(n)) {
 					Ok(_) => (copy.run.last_hand_chips, copy.run.last_hand_mult),
 					Err(_) => (0.0, 0.0),
@@ -1400,6 +1401,17 @@ fn weighs(g: &Game) -> bool {
 	!hand.iter().any(|c| c.core.face_down) && (hand.iter().any(steel) || g.areas.jokers.iter().any(holding))
 }
 
+/// Numbers the cards held in the copy `g` by their places: which of them The Hook takes there is not to hang on the numbers
+/// the game knows them by, which nobody sees.
+fn by_place(g: &mut Game) {
+	if g.blind.active(BlindKind::Hook) {
+		let hand = &mut g.areas.hand.cards;
+		let mut numbers: Vec<u32> = hand.iter().map(|c| c.core.id).collect();
+		numbers.sort_unstable();
+		hand.iter_mut().zip(numbers).for_each(|(c, id)| c.core.id = id);
+	}
+}
+
 impl Player {
 	/// What a dollar made in the round of `g` is worth where clearing the blind is worth 1: less near the end of the
 	/// run, when little is left to buy.
@@ -1490,6 +1502,7 @@ impl Player {
 				let copy = scratch.copy(g, l);
 				set_out(copy, order, k);
 				let mask = seat(copy, mask, cards);
+				by_place(copy);
 				copy.run.probabilities = 0.0;
 				let score = copy.preview_hand(mask).unwrap_or(-1.0) as f32;
 				(score, (copy.run.dollars - g.run.dollars) as f32)
@@ -1506,6 +1519,7 @@ impl Player {
 				let copy = scratch.copy(g, l);
 				set_out(copy, order, k);
 				let mask = seat(copy, mask, cards);
+				by_place(copy);
 				copy.preview_play(mask).unwrap_or(-1.0) as f32 >= p.need
 			};
 			luck.0.iter().enumerate().filter(hit).count() as f32 / luck.0.len() as f32
@@ -2020,6 +2034,7 @@ pub(crate) fn line_up(view: &Game, mask: u32, jokers: &[u32], luck: &Luck, scrat
 		copy.run.probabilities = 0.0;
 		copy.areas.jokers.sort_by_key(|c| jokers.iter().position(|&id| id == c.core.id));
 		put_first(&mut copy.areas.hand.cards, cards.into_iter());
+		by_place(copy);
 		copy.preview_hand(CardMask::first(order.len())).unwrap_or(-1.0)
 	};
 	let mut later = at.clone();
@@ -2285,6 +2300,7 @@ impl InRound {
 			copy.run.probabilities = 0.0;
 			// What is drawn next is not the player's to know.
 			copy.areas.deck.clear();
+			by_place(copy);
 			let done = match m.action() {
 				Action::Play(mask) => copy.preview_hand(mask).is_ok(),
 				a => copy.step(a).is_ok(),
@@ -2640,6 +2656,28 @@ mod tests {
 		g.blind.chips = 150.0;
 		let seen: Vec<f32> = (0..200).map(|seed| player.decide(&g, seed, 0, &mut w).clear).collect();
 		assert!(seen.iter().all(|c| *c < 0.95) && seen.iter().any(|c| *c > 0.0), "{seen:?}");
+	}
+
+	/// Which cards The Hook takes in a sample does not hang on the numbers the game knows them by.
+	#[test]
+	fn samples_of_the_hook_ignore_the_numbers_of_cards() {
+		use Rank::{Eight, Five, King, Six, Ten, Three, Two};
+		let (player, mut w) = (player(), Work::default());
+		let mut g = against(BlindKind::Hook, &[]);
+		hold(&mut g, [Eight, Eight, Two, Three, Five, Six, Ten, King], &[]);
+		// A pair of eights scores enough only with the steel card held.
+		g.areas.hand.cards[2].enhancement = Enhancement::Steel;
+		(g.round.hands_left, g.blind.chips) = (1.0, 70.0);
+		let mut other = g.clone();
+		let ids: Vec<u32> = g.areas.hand.cards.iter().map(|c| c.core.id).collect();
+		other.areas.hand.cards.iter_mut().zip(ids.iter().rev()).for_each(|(c, id)| c.core.id = *id);
+		let mut seen = Vec::new();
+		for seed in 0..40 {
+			let m = player.decide(&g, seed, 0, &mut w);
+			assert_eq!(player.decide(&other, seed, 0, &mut w), m);
+			seen.push(m.clear);
+		}
+		assert!(seen.iter().any(|c| *c != seen[0]), "{seen:?}");
 	}
 
 	/// Beside a play that clears the blind for certain no other is offered as certain that takes luck to do so.

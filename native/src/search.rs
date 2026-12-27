@@ -209,7 +209,8 @@ impl Player {
 			}
 		}
 		for Open { m, sum: (n, clear, worth), .. } in open {
-			(m.clear, m.worth) = (clear / n, worth / n);
+			// Not certain however often it went well: rounding must not make it so.
+			(m.clear, m.worth) = ((clear / n).min(0.9999), worth / n);
 		}
 	}
 

@@ -1048,13 +1048,15 @@ impl Scene<'_> {
 	}
 
 	/// What `act` leads to with `lent` dollars more to pay it: the money and the build's power. Nothing if the game
-	/// refuses it even so. Where chance has a say it is not the chance the run will meet.
+	/// refuses it even so, or if it ends the round, which leaves more to chance. Where that has a say otherwise it is not
+	/// the chance the run will meet.
 	fn outcome(&self, act: Act, lent: f64, desk: &mut Desk, x: &mut [f32]) -> Option<Power> {
 		let mut trial = desk.trial.take().unwrap_or_else(|| self.g.clone());
 		trial.clone_from(self.g);
 		trial.rng.clone_from(self.luck);
 		trial.run.dollars += lent;
-		let then = act.take(&mut trial).is_ok().then(|| {
+		let goes_on = |g: &Game| self.round.is_none() || g.flow.phase == Phase::Round;
+		let then = (act.take(&mut trial).is_ok() && goes_on(&trial)).then(|| {
 			let ids = |g: &Game| g.areas.jokers.iter().map(|c| c.core.id).collect::<Vec<_>>();
 			let before = ids(self.g);
 			if ids(&trial) != before {
@@ -2198,7 +2200,9 @@ mod tests {
 			other.game.rng = PseudoRandom::new(&format!("CHANCE{k}"));
 			other.look(&player, &mut desk);
 			let ends = |a: &Act| matches!(a, Act::Game(Action::UseConsumable { targets, .. }) if targets.len() == 2);
-			let &(_, act) = other.view.acts.iter().find(|(_, a)| ends(a)).expect("the tarot is offered on both cards");
+			let &(i, act) = other.view.acts.iter().find(|(_, a)| ends(a)).expect("the tarot is offered on both cards");
+			// Its effect is not said to be known.
+			assert_eq!(other.view.tokens[(usize::from(i) - VERBS) / 2].x[side(0)][..2], [1.0, 0.0]);
 			let mut after = other.game.clone();
 			act.take(&mut after).unwrap();
 			extinct += usize::from(!after.areas.jokers.iter().any(|c| c.is_joker(Joker::GrosMichel)));
