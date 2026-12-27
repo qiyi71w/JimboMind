@@ -86,9 +86,9 @@ def test_moves_the_policy_hardly_likes_are_not_tried(monkeypatch):
 @gpu
 def test_a_move_is_worth_what_the_policy_makes_of_it():
     """All copies together come to what each of them comes to alone, whether a round is at play or the next one is played out."""
-    net, table = network(), J.Table(24, weights(), 9000, train.DECKS)
+    net, table = network(), J.Table(45, weights(), 9000, train.DECKS)
     for _ in range(12):
-        table.step(thought.ask(net, table.observe(), np.arange(24))[0].argmax(-1).cpu().numpy())
+        table.step(thought.ask(net, table.observe(), np.arange(45))[0].argmax(-1).cpu().numpy())
     view = table.observe()
     seats = np.flatnonzero(view["offered"].sum(1) > 2)
     playing = view["global"][seats, J.SPARE] > 0

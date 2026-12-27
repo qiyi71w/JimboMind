@@ -49,21 +49,6 @@ pub const SPARE: usize = 235;
 /// Plays and discards shown at each decision of a round at most.
 const PLAYS: usize = 8;
 const DISCARDS: usize = 16;
-/// The tags for which skipping a blind is offered, up to the ante `LURED`. For any other, or later on, the money, the shop
-/// and the cards that go with a blind win more games.
-const LURES: [TagKind; 10] = [
-	TagKind::Investment,
-	TagKind::Holo,
-	TagKind::Coupon,
-	TagKind::Charm,
-	TagKind::Buffoon,
-	TagKind::Foil,
-	TagKind::Polychrome,
-	TagKind::Skip,
-	TagKind::Economy,
-	TagKind::TopUp,
-];
-const LURED: i32 = 2;
 
 /// The money the `tag` of a skipped blind pays at once, and again for every Double Tag held.
 fn pays(g: &Game, tag: TagKind) -> f64 {
@@ -71,6 +56,8 @@ fn pays(g: &Game, tag: TagKind) -> f64 {
 	let after = (0..=held).fold(g.run.dollars, |dollars, _| match tag {
 		TagKind::Skip => dollars + 5.0 * (g.run.skips + 1.0),
 		TagKind::Economy => dollars + dollars.clamp(0.0, 40.0),
+		TagKind::Handy => dollars + g.run.hands_played,
+		TagKind::Garbage => dollars + g.run.unused_discards,
 		_ => dollars,
 	});
 	after - g.run.dollars
@@ -1274,8 +1261,18 @@ impl Run {
 			Act::Game(Action::SkipBlind) => {
 				let b = &self.game.blind_select;
 				let tag = b.on_deck.and_then(|slot| b.skip_tags.of(slot));
-				let pack = matches!(tag, Some(TagKind::Charm | TagKind::Buffoon | TagKind::TopUp));
-				if pack { self.again.shops } else { 0 }
+				let draws = matches!(
+					tag,
+					Some(
+						TagKind::Boss
+							| TagKind::Standard
+							| TagKind::Charm | TagKind::Meteor
+							| TagKind::Buffoon
+							| TagKind::Ethereal
+							| TagKind::TopUp
+					)
+				);
+				if draws { self.again.shops } else { 0 }
 			}
 			// Nothing is drawn after a play that clears the blind.
 			Act::Move(m) if m.play && m.clear >= 1.0 => 0,
@@ -1746,10 +1743,7 @@ impl Run {
 			}
 			let mut x = [0.0; ITEM];
 			x[21] = slot.index() as f32;
-			let can = phase == Phase::BlindSelect
-				&& g.blind_select.on_deck == Some(slot)
-				&& g.run.ante <= LURED
-				&& LURES.contains(&tag);
+			let can = phase == Phase::BlindSelect && g.blind_select.on_deck == Some(slot);
 			if can {
 				scene.effect(Act::Game(Action::SkipBlind), -pays(g, tag), false, desk, &mut x[side(0)]);
 			}
@@ -2037,7 +2031,7 @@ mod tests {
 	use super::*;
 	use crate::odds::Estimate;
 	use sim::Stake;
-	use sim::data::{ALL_BLINDS, ALL_JOKERS, Back, Planet, Seal};
+	use sim::data::{ALL_BLINDS, ALL_JOKERS, ALL_TAGS, Back, Planet, Seal};
 	use sim::inject::{Consumable, Inject};
 	use sim::rng::Xorshift;
 
@@ -2344,6 +2338,7 @@ mod tests {
 		});
 		let mut run = Run::new(g, 1);
 		run.advance(&player, &mut desk);
+		run.act(0, Again::default(), &player, &mut desk);
 		let a = &mut run.game.areas;
 		a.deck.iter_mut().chain(&mut a.hand.cards).enumerate().for_each(|(i, c)| under(c, i, k));
 		run.look(&player, &mut desk);
@@ -2668,7 +2663,7 @@ mod tests {
 			assert_eq!(run.others.iter().filter(|g| g.over.is_none()).count(), n);
 		}
 		// Where the blind offers no choice, leaving the shop leads right to its first cards.
-		run.game.blind_select.skip_tags.big = Some(TagKind::Voucher);
+		run.game.blind_select.skip_tags.big = None;
 		run.act(0, again, &player, &mut desk);
 		assert_eq!((run.game.flow.phase, run.others.len()), (Phase::Round, 2));
 		assert!(run.others.iter().all(|g| g.share == 1.0 / 3.0 && g.over.is_none()));
@@ -2778,19 +2773,41 @@ mod tests {
 		assert!(n > 400, "{n}");
 	}
 
-	/// A blind may be skipped for a few tags in the first two antes, and only while it is up.
+	/// A run before the small blind of an `ante`, with these tags for it and for the big one.
+	fn before_a_blind(tags: [TagKind; 2], ante: i32) -> Run {
+		let mut g = Game::new_run("SKIP", Back::Red, Stake::Gold);
+		g.run.ante = ante;
+		(g.blind_select.skip_tags.small, g.blind_select.skip_tags.big) = (Some(tags[0]), Some(tags[1]));
+		let mut run = Run::new(g, 1);
+		run.advance(&player(), &mut Desk::default());
+		run
+	}
+
+	fn skip(run: &Run) -> Option<usize> {
+		run.view.acts.iter().find(|(_, a)| matches!(a, Act::Game(Action::SkipBlind))).map(|a| usize::from(a.0))
+	}
+
+	/// What the tag of a skipped blind brings by chance is dealt again: where copies of the run come to see different things.
 	#[test]
-	fn some_tags_are_worth_a_blind_early_on() {
-		let first = |tags: [TagKind; 2], ante: i32| {
-			let mut g = Game::new_run("LURES", Back::Red, Stake::Gold);
-			g.run.ante = ante;
-			(g.blind_select.skip_tags.small, g.blind_select.skip_tags.big) = (Some(tags[0]), Some(tags[1]));
-			let mut run = Run::new(g, 1);
-			run.advance(&player(), &mut Desk::default());
-			run
-		};
-		let skip = |run: &Run| run.view.acts.iter().find(|(_, a)| matches!(a, Act::Game(Action::SkipBlind))).map(|a| usize::from(a.0));
-		let mut run = first([TagKind::Investment, TagKind::Skip], 1);
+	fn what_a_tag_draws_is_dealt_again() {
+		let (player, mut desk) = (player(), Desk::default());
+		let mut drawn = 0;
+		for tag in ALL_TAGS {
+			let mut run = before_a_blind([tag; 2], 2);
+			let index = skip(&run).expect("the small blind can be skipped");
+			let sights: Vec<_> = (0..4).map(|deal| shown(&run.branch(index, deal, &player, &mut desk))).collect();
+			let chance = sights.iter().any(|s| *s != sights[0]);
+			run.act(index, Again { cards: 2, shops: 3 }, &player, &mut desk);
+			assert_eq!(run.others.len(), if chance { 3 } else { 0 }, "{tag:?}");
+			drawn += usize::from(chance);
+		}
+		assert_eq!(drawn, 7);
+	}
+
+	/// A blind may be skipped for its tag in any ante, but only while it is up, and never the boss.
+	#[test]
+	fn a_blind_can_be_skipped_for_its_tag() {
+		let mut run = before_a_blind([TagKind::Investment, TagKind::Skip], 1);
 		assert_eq!(run.view.acts.len(), 2);
 		let index = skip(&run).expect("the small blind can be skipped");
 		run.act(index, Again::default(), &player(), &mut Desk::default());
@@ -2799,12 +2816,21 @@ mod tests {
 		run.act(index, Again::default(), &player(), &mut Desk::default());
 		assert_eq!((place(&run.game), run.game.run.dollars - money), (2, 10.0));
 		assert_eq!(run.game.flow.phase, Phase::Round);
-		for run in [first([TagKind::Voucher, TagKind::Investment], 1), first([TagKind::Investment; 2], 3)] {
-			assert_eq!((run.game.flow.phase, skip(&run)), (Phase::Round, None));
+		for run in [before_a_blind([TagKind::Voucher, TagKind::Investment], 1), before_a_blind([TagKind::Double; 2], 7)] {
+			assert_eq!((run.game.flow.phase, run.view.acts.len()), (Phase::BlindSelect, 2));
+			assert!(skip(&run).is_some());
 		}
 		// Every Double Tag held has it paid again.
-		for (tag, held, paid) in [(TagKind::Economy, 0, 10.0), (TagKind::Economy, 1, 30.0), (TagKind::Skip, 0, 5.0), (TagKind::Skip, 2, 15.0)] {
-			let mut run = first([tag; 2], 1);
+		for (tag, held, paid) in [
+			(TagKind::Economy, 0, 10.0),
+			(TagKind::Economy, 1, 30.0),
+			(TagKind::Skip, 0, 5.0),
+			(TagKind::Skip, 2, 15.0),
+			(TagKind::Handy, 0, 7.0),
+			(TagKind::Handy, 1, 14.0),
+			(TagKind::Garbage, 0, 4.0),
+		] {
+			let mut run = before_a_blind([tag; 2], 1);
 			for id in 0..held {
 				run.game.tags.held.push(sim::game::Tag {
 					kind: TagKind::Double,
@@ -2813,7 +2839,7 @@ mod tests {
 					id: 100 + id,
 				});
 			}
-			run.game.run.dollars = 10.0;
+			(run.game.run.dollars, run.game.run.hands_played, run.game.run.unused_discards) = (10.0, 7.0, 4.0);
 			run.look(&player(), &mut Desk::default());
 			let index = skip(&run).expect("the small blind can be skipped");
 			let stated = run.view.tokens[(index - VERBS) / 2].x[side(0)][2 + LEVELS + AHEAD + 1];

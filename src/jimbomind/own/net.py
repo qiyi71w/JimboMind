@@ -211,10 +211,9 @@ class Net(nn.Module):
         acts = acts + (changes * self.weigh(state).float().index_select(0, whose)[:, None]).sum(-1)
         prefer = 10 * weakest * moves * self.agree(state).float().exp()[:, 0].index_select(0, whose)
         acts = acts + torch.stack([prefer, torch.zeros_like(prefer)], -1)
-        # Whether to skip a blind for its tag is asked first, and all else there is to do shares what that leaves. It comes up
-        # too seldom to teach the layers anything.
+        # Whether to skip a blind for its tag is asked first, and all else there is to do shares what that leaves.
         tags, at = (b.areas == J.TAG)[:, None], whose * most + which
-        acts = torch.where(tags, self.skip(things.detach()).float(), acts)
+        acts = torch.where(tags, self.skip(things).float(), acts)
         acts = acts.new_zeros(n * most, 2).index_copy(0, at, acts).view(n, -1)
         tags = tags.new_zeros(n * most, 2).index_copy(0, at, tags.expand(-1, 2)).view(n, -1)
         scores = torch.cat([self.verbs(state).float(), acts], -1).masked_fill(~b.offered, -torch.inf)
