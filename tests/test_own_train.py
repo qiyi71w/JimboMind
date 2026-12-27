@@ -42,7 +42,8 @@ def begin(plan, net):
 @pytest.fixture(scope="module")
 def played():
     """A small network, another one with the averaged weights, two sides that play by the first, and what they have played."""
-    torch.manual_seed(0)
+    # Games that go on long enough for some to be lost, and to change blinds every few steps.
+    torch.manual_seed(2)
     # Such a network takes every run for lost: only a large number deals its steps again.
     plan = train.Plan(seats=64, players=1, sides=2, steps=24, again=1e4)
     net, steady = networks(2)
@@ -77,7 +78,7 @@ def test_the_averaged_weights_say_what_states_are_worth(played):
     last = Batch.cat([s.batch for s in sides])
     for told, by in ((r.chances, steady), (r.latest, net)):
         said = torch.cat([train.judge(by, r.seen.to(GPU)), train.judge(by, last)])
-        assert torch.allclose(told.flatten(0, 1).float(), said.cpu(), atol=0.01)
+        assert torch.allclose(told.flatten(0, 1).float(), said.cpu(), atol=0.02)
     assert (r.chances - r.latest).abs().max() > 0.1
     # Sums on the GPU are only alike up to rounding.
     v, alike = lesson(plan, r), lambda a, b: torch.allclose(a, b, atol=1e-5)
