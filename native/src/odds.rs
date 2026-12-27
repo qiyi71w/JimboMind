@@ -1401,6 +1401,28 @@ fn weighs(g: &Game) -> bool {
 	!hand.iter().any(|c| c.core.face_down) && (hand.iter().any(steel) || g.areas.jokers.iter().any(holding))
 }
 
+/// `g` where what is held face down is as little use to a play as it can be, if it could be of any: what clears the blind there
+/// clears it whatever lies there. What it is made of stays: that counts among all cards, wherever they are.
+fn at_worst(g: &Game) -> Option<Game> {
+	let down = |c: &&PlayingCard| c.core.face_down;
+	let mut held = g.areas.hand.cards.iter().filter(down).peekable();
+	held.peek()?;
+	let looks = [Joker::Baron, Joker::ShootTheMoon, Joker::RaisedFist, Joker::Blackboard];
+	let looked_at = g.areas.jokers.iter().any(|c| looks.iter().any(|&j| c.is_active_joker(j)));
+	if !looked_at && !held.any(|c| c.enhancement == Enhancement::Steel) {
+		return None;
+	}
+	let mut g = g.clone();
+	for c in g.areas.hand.cards.iter_mut().filter(|c| c.core.face_down) {
+		// Raised Fist gets nothing from a debuffed two, and Blackboard wants no heart. With a stone another card would be the lowest.
+		(c.rank, c.suit, c.core.debuff) = (Rank::Two, Suit::Hearts, true);
+		if c.is_stone() {
+			c.enhancement = Enhancement::Base;
+		}
+	}
+	Some(g)
+}
+
 /// Hands the numbers of the cards in the copy `g` out again, in the order of their looks: what chance picks there by the
 /// numbers the game knows them by hangs no more on which is which. Of cards that look the same, those held go by their places,
 /// and the suit they came with tells them apart, by which the game sorts a hand, too.
@@ -1461,7 +1483,11 @@ impl Player {
 		let hook = g.blind.active(BlindKind::Hook);
 		let guess = g.areas.jokers.iter().any(|c| c.core.face_down);
 		let unsure = misprint || hook || guess;
-		let chancy = unsure || any(Joker::Bloodstone) || any(Joker::Space) || g.areas.hand.cards.iter().any(lucky);
+		// Cards held face down can help a play along, but only what clears the blind without their help does so for certain.
+		let worst = at_worst(g);
+		let low = worst.as_ref().unwrap_or(g);
+		let chancy =
+			unsure || worst.is_some() || any(Joker::Bloodstone) || any(Joker::Space) || g.areas.hand.cards.iter().any(lucky);
 		let hidden = g.areas.hand.cards.iter().any(|c| c.core.face_down);
 		let five = g.blind.active(BlindKind::Psychic) && g.areas.hand.cards.len() >= LONGEST;
 		let spoils = Spoils::new(g);
@@ -1503,7 +1529,7 @@ impl Player {
 		let stand = |order: u8| standing(orders, order);
 		// What a play scores when every chance effect fails, and the money it makes then.
 		let streams = if unsure { 2 } else { 1 };
-		let table = |k: usize| Table::new(g, stand((k / streams) as u8), &luck.0[k % streams], false);
+		let table = |k: usize| Table::new(low, stand((k / streams) as u8), &luck.0[k % streams], false);
 		let tables: Vec<Table> = (0..(orders.len() + 1) * streams).map(table).collect();
 		let sure = |scratch: &mut Scratch, mask: u32, cards: &[u32], order: u8| -> (f32, f32) {
 			let score = |(k, l): (usize, &PseudoRandom)| {
@@ -1511,7 +1537,7 @@ impl Player {
 				if !guess && let Some(made) = told.positions(mask, cards, &mut Slate::default()) {
 					return (made.score() as f32, made.money as f32);
 				}
-				let copy = scratch.copy(g, l);
+				let copy = scratch.copy(low, l);
 				set_out(copy, order, k);
 				let mask = seat(copy, mask, cards);
 				by_place(copy);
@@ -1537,9 +1563,12 @@ impl Player {
 			luck.0.iter().enumerate().filter(hit).count() as f32 / luck.0.len() as f32
 		};
 		// Whether it does even if every chance effect fails, Misprint draws nothing, face-down jokers stand in the worst order
-		// and, against The Hook, nothing held counts for it.
+		// and, against The Hook, nothing held counts for it. A card played face down could make any hand of it.
 		let certain = |scratch: &mut Scratch, mask: u32, cards: &[u32], order: u8| -> bool {
-			let copy = scratch.copy(g, luck.first());
+			if g.areas.hand.cards.iter().take(POSITIONS).enumerate().any(|(i, c)| c.core.face_down && mask >> i & 1 == 1) {
+				return false;
+			}
+			let copy = scratch.copy(low, luck.first());
 			set_out(copy, order, 0);
 			copy.run.probabilities = 0.0;
 			if guess {
@@ -1607,7 +1636,7 @@ impl Player {
 				.filter(|c| c.score >= p.need)
 				.max_by(|a, b| brings(a).total_cmp(&brings(b)).then(a.score.total_cmp(&b.score)))?;
 			let worth = won + dollar * brings(core);
-			let first = self.milk(g, &p, &spoils, picks, core, luck, scratch);
+			let first = self.milk(low, &p, &spoils, picks, core, luck, scratch);
 			at_once = Some(first.map_or(done(core, 1.0, worth), |first| Move {
 				worth: worth + dollar * first.worth,
 				..first
@@ -1843,13 +1872,19 @@ impl Player {
 		let mut worthwhile: Vec<(f32, u32)> = idle.map(|m| (gain(m.0), m.0)).filter(|m| m.0 >= LEAST_GAIN).collect();
 		worthwhile.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
 		let old: Vec<_> = g.areas.hand.cards.iter().map(|c| c.core.id).collect();
+		let at = |c: &PlayingCard| old.iter().position(|&id| id == c.core.id).unwrap_or(old.len());
 		let mut still_clears = |mask: u32| {
 			let copy = scratch.copy(g, luck.first());
 			copy.run.probabilities = 0.0;
 			if copy.step(Action::Discard(CardMask::from_bits(mask))).is_err() {
 				return false;
 			}
-			copy.areas.hand.cards.retain(|c| old.contains(&c.core.id));
+			// Which cards are drawn must not tell, nor how the hand is laid out with them: what was held stays in order, and they are
+			// in nobody's hand, but count among all cards still.
+			let a = &mut copy.areas;
+			a.hand.cards.sort_by_key(at);
+			let kept = a.hand.cards.partition_point(|c| at(c) < old.len());
+			a.discard.extend(a.hand.cards.drain(kept..));
 			let mut again = CardMask::EMPTY;
 			for (i, c) in copy.areas.hand.cards.iter().enumerate() {
 				if (0..old.len()).any(|k| core.play >> k & 1 == 1 && old[k] == c.core.id) {
@@ -2169,6 +2204,8 @@ impl InRound {
 		if view.blind.active(BlindKind::Hook) || guess || (board || fist) && hand.iter().any(|c| c.core.face_down) {
 			return false;
 		}
+		let worst = at_worst(view);
+		let view = worst.as_ref().unwrap_or(view);
 		let luck = Luck::new(self.seed);
 		let Work { scratch, picks, cores, .. } = w;
 		selections(view, picks, cores);
@@ -2180,7 +2217,7 @@ impl InRound {
 		let black = |c: &PlayingCard| [Suit::Spades, Suit::Clubs].iter().any(|&s| c.is_suit(s, SuitTest::Flush, smeared));
 		let rank = |c: &PlayingCard| c.effective_rank().map_or(u8::MAX, |r| r.id());
 		let idle = |board: bool| {
-			let all = hand.iter().take(POSITIONS).enumerate().map(|(i, c)| (!board || black(c), rank(c), 1u32 << i));
+			let all = hand.iter().take(WIDTH).enumerate().map(|(i, c)| (!board || black(c), rank(c), 1u32 << i));
 			let mut cards: Vec<_> = all.filter(|x| fill || !x.0).collect();
 			cards.sort_unstable();
 			cards
@@ -2531,6 +2568,112 @@ mod tests {
 				other.resample_hidden(&format!("other{k}"));
 				assert_eq!(player.decide(&other, 7, 0, &mut w), own, "{effort:?}");
 			}
+		}
+	}
+
+	/// Nor what a discard draws that is made before a sure play because it pays: a card drawn counts among all cards as before.
+	#[test]
+	fn a_discard_that_pays_tells_nothing_of_what_it_draws() {
+		use Rank::{Ace, Eight, Five, Jack, King, Queen, Seven, Two};
+		let (player, mut w) = (player(), Work::default());
+		let mut g = against(BlindKind::Wall, &[Joker::SteelJoker, Joker::Faceless]);
+		// Before the last blind money is still of use.
+		g.run.ante = 7;
+		hold(&mut g, [Eight, Eight, Two, Five, Seven, Jack, Queen, King], &[]);
+		g.areas.deck.iter_mut().step_by(4).for_each(|c| c.enhancement = Enhancement::Steel);
+		let steel = g.areas.deck.iter().filter(|c| c.enhancement == Enhancement::Steel).count();
+		// (10 + 16) x 2, and a fifth more for every steel card there is.
+		g.blind.chips = (52.0 * (1.0 + 0.2 * steel as f64)).floor();
+		let own = player.decide(&g, 3, 0, &mut w);
+		assert!(!own.play && own.clear == 1.0, "{own:?}");
+		for k in 0..20 {
+			let mut other = g.clone();
+			other.resample_hidden(&format!("other{k}"));
+			assert_eq!(player.decide(&other, 3, 0, &mut w), own);
+		}
+		// The game lays like cards out by the numbers it knows them by: which of them comes first is up to the player.
+		let mut g = against(BlindKind::Wall, &[Joker::HangingChad, Joker::Faceless]);
+		g.run.ante = 7;
+		hold(&mut g, [Ace, Ace, Two, Five, Seven, Jack, Queen, King], &[2]);
+		for (c, enhancement) in g.areas.hand.cards.iter_mut().zip([Enhancement::Glass, Enhancement::Bonus]) {
+			*c = PlayingCard::new(c.core.id, Suit::Spades, Ace);
+			c.enhancement = enhancement;
+		}
+		// (10 + 3 x 11 + 41) x 2 x 8 with the glass first, (10 + 3 x 41 + 11) x 2 x 2 the other way round.
+		g.blind.chips = 1000.0;
+		let own = player.decide(&g, 3, 0, &mut w);
+		assert!(!own.play && own.clear == 1.0, "{own:?}");
+		let hand = &mut g.areas.hand.cards;
+		(hand[0].core.id, hand[1].core.id) = (hand[1].core.id, hand[0].core.id);
+		assert_eq!(player.decide(&g, 3, 0, &mut w), own);
+	}
+
+	/// What a play needs a card held face down for is not certain, nor is it that what it needs lies there; what it does without is.
+	#[test]
+	fn a_card_face_down_is_not_counted_on() {
+		use Rank::{Eight, Five, King, Six, Ten, Three, Two};
+		let (player, mut w) = (player(), Work::default());
+		// (25 + 16) x 3 for a pair of eights, and half as much again with a king held.
+		let mut g = against(BlindKind::Mark, &[Joker::Baron]);
+		hold(&mut g, [King, Ten, Eight, Eight, Six, Five, Three, Two], &[]);
+		g.areas.hand.cards[0].core.face_down = true;
+		g.hands.level_up(H::Pair, 1.0);
+		for (hands, discards) in [(1.0, 0.0), (3.0, 2.0)] {
+			(g.round.hands_left, g.round.discards_left) = (hands, discards);
+			for (need, enough) in [(123.0, true), (124.0, false)] {
+				g.blind.chips = need;
+				let mut likely = 0;
+				for seed in 0..60 {
+					let m = player.decide(&g, seed, 0, &mut w);
+					assert_eq!(m.clear == 1.0, enough, "{need} needed: {m:?}");
+					likely += usize::from(m.clear > 0.9);
+					let mut copy = None;
+					let view = assumed(&g, &mut copy, &format!("look{seed}"));
+					assert_eq!(InRound::new(seed, false).clears(view, None, &mut w), enough, "{need} needed");
+				}
+				// On the last hand, where a king is dealt it is as good as cleared.
+				assert!(hands > 1.0 || likely > 0 && (enough || likely < 60), "{likely}");
+			}
+		}
+	}
+
+	/// Nor is what is thrown along face down: it could make any hand of a play.
+	#[test]
+	fn a_card_thrown_along_face_down_is_not_counted_on() {
+		let (player, mut w) = (player(), Work::default());
+		let mut g = against(BlindKind::House, &[Joker::Baron]);
+		// So few cards that every play is looked at.
+		let a = &mut g.areas;
+		a.deck.extend(a.hand.cards.drain(2..));
+		let [hidden, shown] = &mut a.hand.cards[..] else { unreachable!() };
+		*shown = PlayingCard::new(shown.core.id, Suit::Clubs, Rank::Two);
+		(hidden.core.face_down, shown.core.face_down) = (true, false);
+		// (10 + 2) x 2 for a pair of twos of which one scores nothing, 5 + 2 for the one in sight.
+		(g.round.hands_left, g.round.discards_left, g.blind.chips) = (2.0, 0.0, 24.0);
+		let clear: Vec<f32> = (0..200).map(|seed| player.decide(&g, seed, 0, &mut w).clear).collect();
+		assert!(clear.iter().any(|&c| c > 0.9), "no two was dealt");
+		assert!(clear.iter().all(|&c| c < 1.0));
+	}
+
+	/// Nor is a card beyond the reach of a move: the last cards of a very large hand are only ever held.
+	#[test]
+	fn a_card_out_of_reach_is_not_thrown_along() {
+		use Rank::{Ace, Eight, Four, King, Queen, Six, Ten, Two};
+		let (player, mut w) = (player(), Work::default());
+		let mut g = against(BlindKind::Serpent, &[Joker::Blackboard]);
+		// (60 + 44) x 7 for four aces, and three times that with no red card held.
+		(g.round.hands_left, g.round.discards_left, g.blind.chips) = (1.0, 0.0, 2000.0);
+		let ranks = [Ace, Ace, Ace, Ace, King, King, Queen, Queen, Ten, Ten, Eight, Six, Four, Two];
+		for (red, enough) in [(WIDTH, false), (WIDTH - 1, true)] {
+			let a = &mut g.areas;
+			a.deck.append(&mut a.hand.cards);
+			a.hand.cards = a.deck.drain(..ranks.len()).collect();
+			for (i, (c, rank)) in a.hand.cards.iter_mut().zip(ranks).enumerate() {
+				let suit = if i == red { Suit::Hearts } else { [Suit::Spades, Suit::Clubs][i % 2] };
+				*c = PlayingCard::new(c.core.id, suit, rank);
+			}
+			assert_eq!(player.decide(&g, 3, 0, &mut w).clear == 1.0, enough);
+			assert_eq!(InRound::new(1, false).clears(&g, None, &mut w), enough);
 		}
 	}
 
