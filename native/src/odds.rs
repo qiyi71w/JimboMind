@@ -1402,13 +1402,15 @@ fn weighs(g: &Game) -> bool {
 }
 
 /// Hands the numbers of the cards in the copy `g` out again, in the order of their looks: what chance picks there by the
-/// numbers the game knows them by hangs no more on which is which.
+/// numbers the game knows them by hangs no more on which is which. Of cards that look the same, those held go by their places,
+/// and the suit they came with tells them apart, by which the game sorts a hand, too.
 pub(crate) fn renumber(g: &mut Game) {
 	let a = &mut g.areas;
-	let mut cards: Vec<&mut PlayingCard> = a.deck.iter_mut().chain(&mut a.hand.cards).chain(&mut a.discard).chain(&mut a.play).collect();
+	let mut cards: Vec<&mut PlayingCard> = a.hand.cards.iter_mut().chain(&mut a.deck).chain(&mut a.discard).chain(&mut a.play).collect();
 	let mut numbers: Vec<u32> = cards.iter().map(|c| c.core.id).collect();
 	numbers.sort_unstable();
-	cards.sort_unstable_by_key(|c| looks(c));
+	// The last bits of the looks are the number itself.
+	cards.sort_by_key(|c| (looks(c) >> 24, if c.is_stone() { 0 } else { 1 + c.orig_suit as u8 }));
 	cards.into_iter().zip(numbers).for_each(|(c, id)| c.core.id = id);
 }
 
@@ -2701,6 +2703,34 @@ mod tests {
 			moves[0]
 		};
 		assert!((0..40).all(|seed| told(&other, seed) == told(&g, seed)));
+	}
+
+	/// Numbers handed out anew do not hang on those before, not even between cards that look the same, nor on how the deck lies.
+	#[test]
+	fn new_numbers_ignore_those_before() {
+		use Rank::{Five, Four, Queen, Seven, Six, Three};
+		let mut g = against(BlindKind::Hook, &[]);
+		hold(&mut g, [Queen, Queen, Three, Queen, Four, Five, Six, Seven], &[]);
+		let a = &mut g.areas;
+		a.hand.cards.iter_mut().chain(&mut a.deck).for_each(|c| (c.suit, c.orig_suit) = (Suit::Spades, Suit::Spades));
+		// Two queens held with a plain one between them are steel; one in the deck was a club before.
+		(a.hand.cards[0].enhancement, a.hand.cards[3].enhancement) = (Enhancement::Steel, Enhancement::Steel);
+		a.deck.iter_mut().filter(|c| c.rank == Queen).nth(1).unwrap().orig_suit = Suit::Clubs;
+		let numbered = |stride: usize| {
+			let mut g = g.clone();
+			let a = &mut g.areas;
+			let mut cards: Vec<&mut PlayingCard> = a.hand.cards.iter_mut().chain(&mut a.deck).collect();
+			let ids: Vec<u32> = cards.iter().map(|c| c.core.id).collect();
+			// Steps of a prime that does not divide them reach every one once.
+			cards.iter_mut().enumerate().for_each(|(i, c)| c.core.id = ids[i * stride % ids.len()]);
+			a.deck.rotate_left(stride);
+			renumber(&mut g);
+			let mut deck: Vec<_> = g.areas.deck.iter().map(|c| (c.core.id, c.rank, c.orig_suit)).collect();
+			deck.sort_unstable_by_key(|c| c.0);
+			(g.areas.hand.cards.iter().map(|c| c.core.id).collect::<Vec<_>>(), deck)
+		};
+		let first = numbered(1);
+		assert!([3, 5, 7, 11].into_iter().all(|stride| numbered(stride) == first));
 	}
 
 	/// Beside a play that clears the blind for certain no other is offered as certain that takes luck to do so.
