@@ -56,6 +56,13 @@ def lesson(plan, r):
     return train.Lesson(r.to(GPU), torch.zeros(plan.seats, dtype=torch.long, device=GPU), train.prize(1.0, GPU), plan)
 
 
+@pytest.mark.parametrize("rise", [1.0, 40.0, 60.0])
+def test_a_prize_is_shared_out_however_steeply_it_rises(rise):
+    p = train.prize(rise, GPU)
+    assert p.isfinite().all() and p.sum().item() == pytest.approx(1)
+    assert (p[-4] / p[-1]).item() == pytest.approx((7 / 8) ** rise, rel=1e-4)
+
+
 def test_the_learner_works_with_the_policy_that_played(played):
     """Before anything is learned, what was done is as likely to the learner as it was to the player."""
     plan, net, _, sides, r = played
