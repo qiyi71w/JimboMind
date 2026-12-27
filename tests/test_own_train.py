@@ -193,6 +193,22 @@ def test_a_decision_brings_the_mean_of_all_its_deals():
     assert (v.past[:, 0] / v.got[:, 0]).tolist() == pytest.approx(brought, abs=1e-5)
 
 
+def test_a_move_sees_less_of_its_round_than_decisions_between_rounds_do(played):
+    """How the rest of a round goes is mostly luck to it."""
+    plan, *_, r = played
+    far, near, alone = (lesson(replace(plan, near=x), r).advantage.view(plan.steps, -1) for x in (plan.keep**0.25, 0.5, 0.0))
+    playing = (r.seen.world[:, J.SPARE] > 0).view(plan.steps, -1).to(GPU)
+    # Sums on the GPU are only alike up to rounding.
+    alike = lambda a, b: torch.allclose(a, b, atol=1e-5)
+    assert alike(far[~playing], near[~playing]) and alike(far[~playing], alone[~playing])
+    # Moves that others of the same round follow: they see so much of those.
+    go_on = playing[:-1] & playing[1:] & ~r.ends["over"].to(GPU)[:-1]
+    assert go_on.sum() > 100
+    for seen, share in ((far, plan.keep**0.25), (near, 0.5)):
+        assert alike(seen[:-1][go_on], alone[:-1][go_on] + share * seen[1:][go_on])
+    assert not torch.allclose(near[:-1][go_on], far[:-1][go_on], atol=1e-3)
+
+
 def test_what_hangs_on_a_step_says_how_often_it_is_dealt_again():
     sure = [1.0] * J.PLACES
     even, later, late = [0.5, *sure[1:]], [1.0, 0.5, *sure[2:]], [0.5, 0.1, *sure[2:]]

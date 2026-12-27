@@ -55,6 +55,7 @@ class Plan:
     sure: float = 0.95  # where the policy did what it was as sure of as this, there is little to learn: such decisions
     few: float = 0.125  # are learned from only this often, each for all of its kind that are not
     keep: float = 0.8  # trace of the advantages: the share of what follows a decision that is taken from the run
+    near: float = 0.64  # the same for a move and what follows it in its round; decisions between rounds see more of that
     trace: float = 0.95  # the same for the chances; the rest is what the network says of the next state, every step
     cut: float = 0.5  # the share of how a round went that the decisions before it see; the rest is the word of the network
     fate: float = 0.5  # weight of learning the chances
@@ -316,7 +317,10 @@ class Lesson:
             mean = (past.flatten(0, 1) * real[:, None]).index_add(0, at, value.reach(hopes, there) * share[:, None])
             luck = past - mean.view_as(past)
         self.forecast, self.hope = said[:-1, :, -1].mean(), v[:-1].flatten()
-        self.advantage = value.advantages(over, had[:-1], v[:-1], then, keep).flatten()
+        # To a move, how the rest of its round goes is mostly luck, too.
+        near = torch.where(playing & ~first, plan.near, keep)
+        moves, others = (value.advantages(over, had[:-1], v[:-1], then, k) for k in (near, keep))
+        self.advantage = torch.where(playing, moves, others).flatten()
         # What the decisions teach about the chances to pass, as far as the runs have gone by now. From there on it is the latest
         # weights that say how they go on: word of what is new would take the averaged ones too long to get back to the first antes.
         latest = value.reach(r.latest.float(), places)
