@@ -1745,7 +1745,8 @@ impl Run {
 			x[21] = slot.index() as f32;
 			let can = phase == Phase::BlindSelect && g.blind_select.on_deck == Some(slot);
 			if can {
-				scene.effect(Act::Game(Action::SkipBlind), -pays(g, tag), false, desk, &mut x[side(0)]);
+				// Here and not among what the action changes: the gate that decides on skips reads nothing else.
+				x[11] = (pays(g, tag) / 10.0).clamp(0.0, 3.0) as f32;
 			}
 			if let Some(k) = add(view, TAGS + tag.index() as u16, Place::Tag, x)
 				&& can
@@ -2795,8 +2796,12 @@ mod tests {
 		for tag in ALL_TAGS {
 			let mut run = before_a_blind([tag; 2], 2);
 			let index = skip(&run).expect("the small blind can be skipped");
-			let sights: Vec<_> = (0..4).map(|deal| shown(&run.branch(index, deal, &player, &mut desk))).collect();
-			let chance = sights.iter().any(|s| *s != sights[0]);
+			let mut sight = |deal| {
+				let copy = run.branch(index, deal, &player, &mut desk);
+				(shown(&copy), copy.view.tokens.iter().map(|t| t.id).collect::<Vec<_>>())
+			};
+			let first = sight(0);
+			let chance = (1..4).any(|deal| sight(deal) != first);
 			run.act(index, Again { cards: 2, shops: 3 }, &player, &mut desk);
 			assert_eq!(run.others.len(), if chance { 3 } else { 0 }, "{tag:?}");
 			drawn += usize::from(chance);
@@ -2828,7 +2833,7 @@ mod tests {
 			(TagKind::Skip, 2, 15.0),
 			(TagKind::Handy, 0, 7.0),
 			(TagKind::Handy, 1, 14.0),
-			(TagKind::Garbage, 0, 4.0),
+			(TagKind::Garbage, 1, 8.0),
 		] {
 			let mut run = before_a_blind([tag; 2], 1);
 			for id in 0..held {
@@ -2842,7 +2847,7 @@ mod tests {
 			(run.game.run.dollars, run.game.run.hands_played, run.game.run.unused_discards) = (10.0, 7.0, 4.0);
 			run.look(&player(), &mut Desk::default());
 			let index = skip(&run).expect("the small blind can be skipped");
-			let stated = run.view.tokens[(index - VERBS) / 2].x[side(0)][2 + LEVELS + AHEAD + 1];
+			let stated = run.view.tokens[(index - VERBS) / 2].x[11];
 			let mut after = run.game.clone();
 			after.step(Action::SkipBlind).unwrap();
 			assert_eq!((after.run.dollars - 10.0, stated), (paid, paid as f32 / 10.0), "{tag:?} with {held}");
