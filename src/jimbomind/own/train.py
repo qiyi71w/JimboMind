@@ -85,9 +85,9 @@ class Plan:
 
 def prize(rise: float, device: torch.device) -> Tensor:
     """What getting past each blind pays, 1 in all: the bosses, the later ones more."""
-    p, n = torch.zeros(J.PLACES, device=device), J.PLACES // 3
-    p[2::3] = (torch.arange(1, n + 1, device=device) / n) ** rise
-    return p / p.sum()
+    p = torch.zeros(J.PLACES, device=device)
+    p[2::3] = (rise * torch.arange(1, J.PLACES // 3 + 1, device=device).log()).softmax(0)
+    return p
 
 
 @dataclass
