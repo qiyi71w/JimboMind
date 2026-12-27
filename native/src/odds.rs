@@ -1401,9 +1401,19 @@ fn weighs(g: &Game) -> bool {
 	!hand.iter().any(|c| c.core.face_down) && (hand.iter().any(steel) || g.areas.jokers.iter().any(holding))
 }
 
-/// Numbers the cards held in the copy `g` by their places: which of them The Hook takes there is not to hang on the numbers
-/// the game knows them by, which nobody sees.
-fn by_place(g: &mut Game) {
+/// Hands the numbers of the cards in the copy `g` out again, in the order of their looks: what chance picks there by the
+/// numbers the game knows them by hangs no more on which is which.
+pub(crate) fn renumber(g: &mut Game) {
+	let a = &mut g.areas;
+	let mut cards: Vec<&mut PlayingCard> = a.deck.iter_mut().chain(&mut a.hand.cards).chain(&mut a.discard).chain(&mut a.play).collect();
+	let mut numbers: Vec<u32> = cards.iter().map(|c| c.core.id).collect();
+	numbers.sort_unstable();
+	cards.sort_unstable_by_key(|c| looks(c));
+	cards.into_iter().zip(numbers).for_each(|(c, id)| c.core.id = id);
+}
+
+/// The same for the cards held in `g`, by their places, where The Hook takes two of them: others may look them up by number.
+pub(crate) fn by_place(g: &mut Game) {
 	if g.blind.active(BlindKind::Hook) {
 		let hand = &mut g.areas.hand.cards;
 		let mut numbers: Vec<u32> = hand.iter().map(|c| c.core.id).collect();
@@ -2671,13 +2681,26 @@ mod tests {
 		let mut other = g.clone();
 		let ids: Vec<u32> = g.areas.hand.cards.iter().map(|c| c.core.id).collect();
 		other.areas.hand.cards.iter_mut().zip(ids.iter().rev()).for_each(|(c, id)| c.core.id = *id);
-		let mut seen = Vec::new();
-		for seed in 0..40 {
-			let m = player.decide(&g, seed, 0, &mut w);
-			assert_eq!(player.decide(&other, seed, 0, &mut w), m);
-			seen.push(m.clear);
+		for effort in [None, Some(Effort { moves: 4, deals: 8 })] {
+			let (player, mut seen) = (Player { effort, ..player.clone() }, Vec::new());
+			for seed in 0..40 {
+				let m = player.decide(&g, seed, 0, &mut w);
+				assert_eq!(player.decide(&other, seed, 0, &mut w), m, "{effort:?}");
+				seen.push(m.clear);
+			}
+			assert!(seen.iter().any(|c| *c != seen[0]), "{seen:?}");
 		}
-		assert!(seen.iter().any(|c| *c != seen[0]), "{seen:?}");
+		// Nor on what follows a move on other deals, where another hand is left.
+		(g.round.hands_left, other.round.hands_left, g.blind.chips, other.blind.chips) = (2.0, 2.0, 150.0, 150.0);
+		let luck = Luck::new(1);
+		let t = Typical::new(&g, luck.first(), &mut w.scratch);
+		let m = Move { play: true, mask: 3, core: 3, clear: 0.5, worth: 0.5, ..player.decide(&g, 1, 0, &mut w) };
+		let mut told = |g: &Game, seed: u64| {
+			let mut moves = [m];
+			player.foresee(g, &mut moves, &t, &luck, seed, 4, &mut w);
+			moves[0]
+		};
+		assert!((0..40).all(|seed| told(&other, seed) == told(&g, seed)));
 	}
 
 	/// Beside a play that clears the blind for certain no other is offered as certain that takes luck to do so.

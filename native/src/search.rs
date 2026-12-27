@@ -7,8 +7,8 @@ use sim::game::Phase;
 use sim::{Action, CardMask, Game};
 
 use crate::odds::{
-	Luck, Move, Player, Typical, Work, assumed, conceal, copying, lay_out, line_up, put_cards_in_order, put_in_order, redeal,
-	standing,
+	Luck, Move, Player, Typical, Work, assumed, by_place, conceal, copying, lay_out, line_up, put_cards_in_order, put_in_order,
+	redeal, standing,
 };
 use crate::spoils::Spoils;
 
@@ -124,6 +124,7 @@ impl Player {
 					after.clone_from(deal);
 					let m = trial.m;
 					let paid = dollar * m.paid;
+					by_place(after);
 					let worth = match after.step(m.action()).map(|()| after.flow.phase) {
 						Err(_) | Ok(Phase::GameOver) => 0.0,
 						Ok(Phase::Round) => (1.0 + paid) * self.stand(after, &[], t, m.play, &mut trial.typical, luck, w).worth,
@@ -196,6 +197,7 @@ impl Player {
 					action = Action::Play(CardMask::first(cards.len()));
 				}
 				let paid = 1.0 + dollar * o.m.paid;
+				by_place(&mut after);
 				let (clear, worth) = match after.step(action).map(|()| after.flow.phase) {
 					Err(_) | Ok(Phase::GameOver) => (0.0, 0.0),
 					Ok(Phase::Round) => {

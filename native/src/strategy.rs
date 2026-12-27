@@ -15,7 +15,8 @@ use sim::rng::{PseudoRandom, splitmix64};
 use sim::{Action, ActionError, CardMask, Game, PlayingCard};
 
 use crate::odds::{
-	Ahead, Choice, InRound, LEVELS, Move, Player, Row, Typical, Work, assumed, copies, hide, lay_out, looks, put_in_order, redeal, undrawn,
+	Ahead, Choice, InRound, LEVELS, Move, Player, Row, Typical, Work, assumed, copies, hide, lay_out, looks, put_in_order, redeal,
+	renumber, undrawn,
 };
 
 /// Tokens of one observation at most.
@@ -1237,6 +1238,7 @@ impl Run {
 	/// The run with all that is hidden dealt anew by `seed`. Its views are plain ones.
 	fn dealt_anew(&self, seed: u64) -> Run {
 		let mut game = self.game.clone();
+		renumber(&mut game);
 		redeal(&mut game, &format!("branch{seed:x}"));
 		let mut run = Run::new(game, seed);
 		(run.pause, run.plain) = (self.pause, true);
@@ -2140,6 +2142,7 @@ mod tests {
 		for (seed, back) in Back::simulated().enumerate() {
 			wander(300 + seed as u64, back, |run, player, desk| {
 				n += 1;
+				let mut copied = None;
 				let mut looked = |stride: usize| {
 					let mut other = twin(run);
 					other.round.iter_mut().for_each(InRound::forget);
@@ -2152,6 +2155,9 @@ mod tests {
 						c.core.id = ids[(i * stride + stride / 2) % ids.len()];
 					}
 					other.look(player, desk);
+					let index = other.view.offered().nth(n % other.view.acts.len()).unwrap();
+					let copy = other.branch(index, n as u64, player, desk);
+					assert_eq!(copied.get_or_insert(copy.view.global), &copy.view.global, "{back:?} decision {n}: a copy");
 					(shown(&other), other.view.offered().collect::<Vec<_>>())
 				};
 				// Steps of a prime that divides no deck reach every card once.
