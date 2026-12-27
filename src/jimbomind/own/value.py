@@ -3,7 +3,7 @@ Getting past a later blind takes getting past the earlier ones, so the chance to
 pass each blind once it is reached, whatever antes a run repeats.
 
 All arrays are [time, seat] with a last axis of blinds where one is named; `T` decisions per seat, then the state the
-rollout stops in. `lost` is where a step ended its run with a blind not cleared."""
+rollout stops in. Where a step has its run `over`, `end` is the blind that ended it, or beyond the last one if it has won."""
 
 import torch
 from torch import Tensor
@@ -15,7 +15,12 @@ def reach(q: Tensor, place: Tensor) -> Tensor:
     return torch.where(torch.arange(q.shape[-1], device=q.device) >= place[..., None], q, 1.0).cumprod(-1)
 
 
-def survival(place: Tensor, lost: Tensor, over: Tensor, said: Tensor, trace: float | Tensor, luck: Tensor | None = None) -> Tensor:
+def passed(end: Tensor, blinds: int) -> Tensor:
+    """Whether runs that are over got past each of the `blinds`. A step can pass one and end its run at the next."""
+    return torch.arange(blinds, device=end.device) < end[..., None]
+
+
+def survival(place: Tensor, over: Tensor, end: Tensor, said: Tensor, trace: float | Tensor, luck: Tensor | None = None) -> Tensor:
     """For every decision and blind j, whether its run gets past j. `said` are the chances to get past every blind the
     network gave each state and, one row more, the one the rollout stops in. What comes after a state counts by `trace` as it
     went and else as said of the state. `luck` is how far what a decision led to, the end of the run included, was better
@@ -24,8 +29,7 @@ def survival(place: Tensor, lost: Tensor, over: Tensor, said: Tensor, trace: flo
     trace = torch.as_tensor(trace, dtype=past.dtype, device=past.device).expand(place.shape)[..., None]
     j, out = torch.arange(past.shape[-1], device=place.device), past.new_empty(*place.shape, past.shape[-1])
     for t in reversed(range(len(place))):
-        # A run that is over here has won, or is lost.
-        past = torch.where(over[t][:, None], (~lost[t][:, None]).to(past.dtype), past)
+        past = torch.where(over[t][:, None], passed(end[t], len(j)).to(past.dtype), past)
         if luck is not None:
             past = past - luck[t]
         out[t] = past = torch.where(j >= place[t][:, None], past, 1.0)

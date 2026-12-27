@@ -291,8 +291,7 @@ class Lesson:
 
     def __init__(self, r: Rollout, best: Tensor, prizes: Tensor, plan: Plan) -> None:
         device = best.device
-        over, won = (send(r.ends[k], device) for k in ("over", "won"))
-        lost, (t, n) = over & ~won, over.shape
+        (over, end), (t, n) = (send(r.ends[k], device) for k in ("over", "place")), r.ends["over"].shape
         self.batch = r.seen
         places = torch.cat([self.batch.place, r.last]).view(t + 1, n)
         place, chances = places[:-1], r.chances.float()
@@ -306,8 +305,8 @@ class Lesson:
         self.best = faced[-1]
         had, v = value.paid(faced, prizes), value.worth(chances, places, faced, prizes)
         said, luck = value.reach(chances, places), None
-        # What came of every step: a run that is over has been paid all there is, or no more than it had.
-        then = torch.where(over, torch.where(won, prizes.sum(), had[:-1]), (had + v)[1:])
+        # What came of every step: a run that is over has been paid all it ever will be.
+        then = torch.where(over, value.paid(torch.maximum(faced[:-1], end), prizes), (had + v)[1:])
         if r.dealt:
             # Beyond the mean of all it might have brought, what a step brought was luck.
             at, there, share, hopes = (r.dealt[k] for k in ("at", "place", "share", "chances"))
@@ -315,7 +314,7 @@ class Lesson:
             real = torch.ones(t * n, device=device).index_add(0, at, -share)
             others = value.paid(reached, prizes) + value.worth(hopes, there, reached, prizes)
             then = (then.flatten() * real).index_add(0, at, others * share).view(t, n)
-            past = torch.where(over[..., None], won[..., None].to(said.dtype), said[1:])
+            past = torch.where(over[..., None], value.passed(end, J.PLACES).to(said.dtype), said[1:])
             mean = (past.flatten(0, 1) * real[:, None]).index_add(0, at, value.reach(hopes, there) * share[:, None])
             luck = past - mean.view_as(past)
         self.forecast, self.hope = said[:-1, :, -1].mean(), v[:-1].flatten()
@@ -326,7 +325,7 @@ class Lesson:
         # What the decisions teach about the chances to pass, as far as the runs have gone by now. From there on it is the latest
         # weights that say how they go on: word of what is new would take the averaged ones too long to get back to the first antes.
         latest = value.reach(r.latest.float(), places)
-        self.got, self.past = (x.flatten(0, 1) for x in value.labels(value.survival(place, lost, over, latest, trace, luck), place))
+        self.got, self.past = (x.flatten(0, 1) for x in value.labels(value.survival(place, over, end, latest, trace, luck), place))
         self.action, self.logp = r.action, r.logp
 
 

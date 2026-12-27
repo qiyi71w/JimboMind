@@ -11,9 +11,9 @@ BLINDS = 6
 
 def runs(chances, decisions, generator, seats, sure=0.15, back=0.1):
     """A toy game: each decision faces a blind and passes it with its chance, or now and then for sure; now and then a voucher
-    takes the run back three blinds first. Returns places, lost and over as [time, seat], and the places after."""
+    takes the run back three blinds first. Returns places, ends and over as [time, seat], and the places after."""
     place = torch.zeros(seats, dtype=torch.long)
-    out = {"place": [], "lost": [], "over": []}
+    out = {"place": [], "end": [], "over": []}
     chance = lambda p: torch.rand(seats, generator=generator) < p
     for _ in range(decisions):
         out["place"].append(place.clone())
@@ -21,16 +21,16 @@ def runs(chances, decisions, generator, seats, sure=0.15, back=0.1):
         lost = ~(fell | chance(sure) | chance(chances[place]))
         after = torch.where(fell, place - 3, place + 1)
         over = lost | ~fell & (after == BLINDS)
-        out["lost"].append(lost)
+        out["end"].append(torch.where(lost, place, BLINDS))
         out["over"].append(over)
         place = torch.where(over, 0, after)
     return {k: torch.stack(v) for k, v in out.items()}, place
 
 
 def taught(d, last, q_last, q=None, trace=1.0):
-    q = torch.full((*d["lost"].shape, BLINDS), 0.5) if q is None else q
+    q = torch.full((*d["over"].shape, BLINDS), 0.5) if q is None else q
     said = torch.cat([value.reach(q, d["place"]), value.reach(q_last, last)[None]])
-    past = value.survival(d["place"], d["lost"], d["over"], said, trace)
+    past = value.survival(d["place"], d["over"], d["end"], said, trace)
     got, passed = value.labels(past, d["place"])
     # Of the part that got to a blind, the share that got past it; and that part.
     return past, torch.where(got > 0, passed / got.clamp_min(1e-30), 0.0), got
@@ -58,8 +58,7 @@ def test_decided_targets_do_not_depend_on_where_the_rollout_stops(chances):
 
 def test_a_run_that_fell_back_has_to_pass_the_blinds_between_again():
     place, last = torch.tensor([[4]]), torch.tensor([1])
-    no = torch.tensor([[False]])
-    d = {"place": place, "lost": no, "over": no}
+    d = {"place": place, "over": torch.tensor([[False]]), "end": place}
     _, target, weight = taught(d, last, torch.tensor([[0.9, 0.8, 0.7, 0.6, 0.5, 0.4]]))
     assert target[0, 0, 4].item() == pytest.approx(0.8 * 0.7 * 0.6 * 0.5)
     assert target[0, 0, 5].item() == pytest.approx(0.4)
@@ -101,12 +100,11 @@ def test_the_luck_of_a_deal_is_kept_from_the_decision_that_brought_it():
     said = value.reach(torch.rand(3, 1, BLINDS, generator=torch.Generator().manual_seed(4)), torch.tensor([[2], [2], [3]]))
     luck = torch.zeros(2, 1, BLINDS)
     luck[0] = 0.1
-    plain, fair = (value.survival(place, no, no, said, 1.0, x) for x in (None, luck))
+    plain, fair = (value.survival(place, no, place, said, 1.0, x) for x in (None, luck))
     assert torch.allclose(fair[0, 0, 2:], plain[0, 0, 2:] - 0.1) and torch.equal(fair[1], plain[1])
     assert torch.equal(fair[0, 0, :2], plain[0, 0, :2])
     # Nor is it blamed for the end of a run that such decisions mostly survive.
-    end = torch.tensor([[True]])
-    lost = value.survival(place[:1], end, end, said[:2], 1.0, torch.full((1, 1, BLINDS), -0.75))
+    lost = value.survival(place[:1], ~no[:1], place[:1], said[:2], 1.0, torch.full((1, 1, BLINDS), -0.75))
     assert lost[0, 0].tolist() == [1, 1, 0.75, 0.75, 0.75, 0.75]
 
 
@@ -129,7 +127,7 @@ def test_advantages_add_up_to_the_prize_and_average_to_nothing(chances):
         best = value.furthest(d["place"], d["over"], last, torch.zeros(20000, dtype=torch.long))
         assert torch.equal(best, places)
         had, v = value.paid(best, prize), value.worth(q[places], places, best, prize)
-        then = torch.where(d["over"], torch.where(d["lost"], had[:-1], prize.sum()), (had + v)[1:])
+        then = torch.where(d["over"], value.paid(d["end"], prize), (had + v)[1:])
         a = value.advantages(d["over"], had[:-1], v[:-1], then, 1.0)
         assert a.mean().abs() < 0.01
         # With a full trace, the first decision's advantage is what its run was paid less what it was worth.

@@ -197,7 +197,7 @@ def test_a_decision_brings_the_mean_of_all_its_deals():
         "share": torch.tensor([1 / 3, 1 / 3, 1 / 2, 1 / 4, 1 / 2]), "chances": torch.tensor([lost, won, hope(0.6), hope(0.2), lost]),
     }
     # One run is lost, one goes on, one is won.
-    ends = {"over": torch.tensor([[True, False, True]]), "won": torch.tensor([[False, False, True]])}
+    ends = {"over": torch.tensor([[True, False, True]]), "place": torch.tensor([[0, 0, J.PLACES]])}
     chances = torch.tensor([[hope(0.5)] * 3, [hope(0.9), hope(0.4), hope(0.9)]])
     r = train.Rollout(seen, nowhere, torch.zeros(3), ends, nowhere, chances, chances, dealt)
     v = lesson(train.Plan(seats=3, keep=0.0), r)
@@ -205,6 +205,24 @@ def test_a_decision_brings_the_mean_of_all_its_deals():
     assert (v.advantage + 0.5).tolist() == pytest.approx(brought, abs=1e-5)
     # So do the chances to get past the blind at hand.
     assert (v.past[:, 0] / v.got[:, 0]).tolist() == pytest.approx(brought, abs=1e-5)
+
+
+@pytest.mark.parametrize("others", [0, 1])
+def test_a_blind_that_the_last_step_of_a_run_passes_is_passed(others):
+    """As one is that is skipped before a boss that leaves no move to choose, whether or not the run ends so on other deals."""
+    seen = Batch.of(J.Table(1, weights(), 1000, train.DECKS, pause=True).observe())
+    lost = torch.zeros(others, J.PLACES)
+    dealt = {
+        "at": torch.zeros(others, dtype=torch.long), "place": torch.full((others,), 2), "share": torch.full((others,), 0.5), "chances": lost,
+    }
+    chances = torch.full((2, 1, J.PLACES), 0.9)
+    ends, one = {"over": torch.tensor([[True]]), "place": torch.tensor([[2]])}, torch.ones(1, dtype=torch.long)
+    r = train.Rollout(replace(seen, place=one), one, torch.zeros(1), ends, 0 * one, chances, chances, dealt if others else {})
+    prizes = torch.full((J.PLACES,), 1 / J.PLACES, device=GPU)
+    v = train.Lesson(r.to(GPU), torch.zeros(1, dtype=torch.long, device=GPU), prizes, train.Plan(seats=1))
+    assert v.got[0, :4].tolist() == [0, 1, 1, 0] and v.past[0, :4].tolist() == [0, 1, 0, 0]
+    # It was paid for that blind, and nothing beyond.
+    assert v.advantage.item() == pytest.approx((1 - sum(0.9**k for k in range(1, J.PLACES))) / J.PLACES, abs=1e-5)
 
 
 def test_a_move_sees_less_of_its_round_than_decisions_between_rounds_do(played):

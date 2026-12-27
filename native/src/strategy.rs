@@ -1746,7 +1746,7 @@ impl Run {
 			let can = phase == Phase::BlindSelect && g.blind_select.on_deck == Some(slot);
 			if can {
 				// Here and not among what the action changes: the gate that decides on skips reads nothing else.
-				x[11] = (pays(g, tag) / 10.0).clamp(0.0, 3.0) as f32;
+				x[11] = (pays(g, tag) / 10.0) as f32;
 			}
 			if let Some(k) = add(view, TAGS + tag.index() as u16, Place::Tag, x)
 				&& can
@@ -2831,8 +2831,8 @@ mod tests {
 			(TagKind::Economy, 1, 30.0),
 			(TagKind::Skip, 0, 5.0),
 			(TagKind::Skip, 2, 15.0),
-			(TagKind::Handy, 0, 7.0),
-			(TagKind::Handy, 1, 14.0),
+			(TagKind::Handy, 0, 40.0),
+			(TagKind::Handy, 1, 80.0),
 			(TagKind::Garbage, 1, 8.0),
 		] {
 			let mut run = before_a_blind([tag; 2], 1);
@@ -2844,7 +2844,7 @@ mod tests {
 					id: 100 + id,
 				});
 			}
-			(run.game.run.dollars, run.game.run.hands_played, run.game.run.unused_discards) = (10.0, 7.0, 4.0);
+			(run.game.run.dollars, run.game.run.hands_played, run.game.run.unused_discards) = (10.0, 40.0, 4.0);
 			run.look(&player(), &mut Desk::default());
 			let index = skip(&run).expect("the small blind can be skipped");
 			let stated = run.view.tokens[(index - VERBS) / 2].x[11];
