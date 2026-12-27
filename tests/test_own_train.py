@@ -265,6 +265,18 @@ def test_an_update_is_one_step_however_it_is_cut_up(played):
     assert (taught[0] - taught[1]).norm() < 0.02 * taught[0].norm()
 
 
+def test_the_encoders_of_the_inputs_take_a_tenth_of_a_step():
+    net = Net(Shape(width=32, layers=1, heads=2)).to(GPU)
+    before = {name: p.detach().clone() for name, p in net.named_parameters()}
+    for p in net.parameters():
+        p.grad = torch.ones_like(p)
+    Optimizer(net, 1e-3, decay=0.0).step()
+    moved = {name: (before[name] - p).mean().item() / 1e-3 for name, p in net.named_parameters()}
+    # The first step of Adam is as long as the learning rate.
+    assert all(moved[k] == pytest.approx(0.1, rel=0.01) for k in ("item.0.weight", "item.2.bias", "world.0.bias", "world.2.weight"))
+    assert all(moved[k] == pytest.approx(1.0, rel=0.01) for k in ("id.weight", "came.weight", "scene.weight", "passing.bias", "norm.weight"))
+
+
 def test_decisions_teach_together_what_each_one_does_alone(played):
     """They stand in rows as long as the longest of their group, of which nothing may show."""
     _, net, *_, r = played

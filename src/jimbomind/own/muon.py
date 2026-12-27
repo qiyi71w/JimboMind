@@ -4,6 +4,10 @@ the momentum of a matrix with all its directions made equally long, so that what
 import torch
 from torch import nn
 
+# How much of a step the encoders of the inputs take. In whole ones they used up most of what an update may change of the policy
+# and only wandered; now that is left to the layers that get somewhere.
+CALM = 0.1
+
 
 class Muon(torch.optim.Optimizer):
     """Every parameter group holds matrices of one shape, which are worked on together."""
@@ -40,7 +44,7 @@ class Muon(torch.optim.Optimizer):
 
 
 class Optimizer:
-    """For networks whose hidden matrices are those in `blocks`."""
+    """For networks whose hidden matrices are those in `blocks` and whose inputs are encoded by `item` and `world`."""
 
     def __init__(self, net: nn.Module, lr: float, decay: float = 1e-3, momentum: float = 0.95) -> None:
         hidden = {name for name, p in net.named_parameters() if "blocks." in name and name.endswith(".weight") and p.ndim > 1}
@@ -52,6 +56,7 @@ class Optimizer:
             Muon(matrices, lr, decay, momentum),
             torch.optim.AdamW(rest, lr=lr, betas=(1 - reach, 1 - reach / 10), eps=1e-6, weight_decay=decay, fused=True),
         ]
+        self.calm = [p for name, p in net.named_parameters() if name.split(".")[0] in ("item", "world")]
 
     def set_lr(self, lr: float) -> None:
         for part in self.parts:
@@ -62,9 +67,12 @@ class Optimizer:
         for part in self.parts:
             part.zero_grad(set_to_none=True)
 
+    @torch.no_grad()
     def step(self) -> None:
+        before = [p.clone() for p in self.calm]
         for part in self.parts:
             part.step()
+        torch._foreach_lerp_(self.calm, before, 1 - CALM)
 
     def state_dict(self) -> list[dict]:
         return [part.state_dict() for part in self.parts]
