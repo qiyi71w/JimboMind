@@ -10,10 +10,10 @@ import jimbomind_native as J
 from jimbomind.own import value
 from jimbomind.own.net import Batch, Net
 
-MOVES = 8  # are tried: those the policy likes best
+MOVES = 8  # are tried at most, the policy's own among them: those it likes best
 SURE = 0.998  # a move the policy is as sure of as this is made at once
 WON = 0.98  # so is any where the run is won so likely: what little is left to gain is not worth the copies
-LEAST = 0.0005  # moves it likes less than this are not tried
+LEAST = 0.0005  # moves it likes no more than this are not tried
 
 
 def stages(told: str) -> list[int]:

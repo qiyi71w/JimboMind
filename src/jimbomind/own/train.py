@@ -51,8 +51,6 @@ class Plan:
     drift: float = 0.03  # how far an update takes the policy, as a KL divergence, at the start
     drift_end: float = 0.002  # the same later on: ever more games decide on ever smaller steps
     drift_fall: float = 1000.0  # updates in which it falls to a third
-    settle_from: float = 0.0  # from so many games on the steps shrink, evenly, to a twentieth at `settle_by`: small steps
-    settle_by: float = 0.0  # take away what the noise of the larger ones costs; 0 for no such end
     least: float = 1e-6  # the smallest step size
     sure: float = 0.95  # where the policy did what it was as sure of as this, there is little to learn: such decisions
     few: float = 0.125  # are learned from only this often, each for all of its kind that are not
@@ -526,9 +524,7 @@ def main() -> None:
         stats = improve(net, opt, d, plan, plan.entropy + (plan.entropy_end - plan.entropy) * u / plan.updates)
         with torch.no_grad():
             torch._foreach_lerp_(list(average.parameters()), list(net.parameters()), 1 / max(20.0, plan.average * u))
-        left = (plan.settle_by - done["games"]) / max(plan.settle_by - plan.settle_from, 1.0) if plan.settle_by else 1.0
-        # The way a step goes grows with its square. Less than a twentieth of it cannot be told from rounding.
-        drift = max(plan.drift_end, plan.drift * math.exp(-u / plan.drift_fall)) * min(max(left, 0.05), 1.0) ** 2
+        drift = max(plan.drift_end, plan.drift * math.exp(-u / plan.drift_fall))
         done["lr"] = min(max(done["lr"] * min(max((drift / max(stats["kl"], 1e-6)) ** 0.25, 0.8), 1.15), plan.least), 2e-3)
         t3 = time.time()
         over = ends["over"]
