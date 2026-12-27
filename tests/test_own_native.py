@@ -33,6 +33,18 @@ def test_a_batch_with_an_action_nobody_offers_changes_nothing(weights):
     assert same(table.observe(), twin.observe())
 
 
+def test_numbers_of_deals_are_read_row_by_row_or_not_at_all(weights):
+    table = J.Table(4, weights, 1000, DECKS)
+    before = table.observe()
+    good = before["offered"].argmax(1)
+    deals = np.array([[0] * 4, [3] * 4])
+    for wrong in (np.asfortranarray(deals), deals.T.copy(), deals.ravel()[None]):
+        with pytest.raises(ValueError, match="rows"):
+            table.step(good, wrong)
+        assert same(table.observe(), before)
+    table.step(good, deals)
+
+
 def play(weights, games, **how):
     """Leaves every shop at once and makes the moves rated best. Returns by game where it ended, and how many blinds were
     played in all."""
@@ -242,7 +254,8 @@ def test_arena_takes_arrays_of_the_right_shape_only():
         arena.start(i, "b_red", 8_000_000_000_000 + i)
     before = arena.status().tolist()
     actions = np.zeros(2, np.int32)
-    with pytest.raises(ValueError):
-        arena.step(actions, np.full((5, 2), -1, np.int32))
-    assert arena.status().tolist() == before
+    for wrong in (np.full((5, 2), -1, np.int32), np.full((2, 5), -1, np.int32, order="F")):
+        with pytest.raises(ValueError):
+            arena.step(actions, wrong)
+        assert arena.status().tolist() == before
     assert len(arena.step(actions, np.full((2, 5), -1, np.int32))["over"]) == 2

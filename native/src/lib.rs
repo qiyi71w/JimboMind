@@ -91,6 +91,10 @@ impl Arena {
 		if let Some((is, should)) = shapes.iter().find(|(is, should)| is != should) {
 			return Err(bad(format!("an observation array of shape {is:?} instead of {should:?}")));
 		}
+		let flat = [obs.is_c_contiguous(), sel.is_c_contiguous(), masks.is_c_contiguous(), specs.is_c_contiguous(), hctx.is_c_contiguous()];
+		if flat.contains(&false) {
+			return Err(bad("an observation array that does not lie in memory row by row"));
+		}
 		let obs = obs.as_slice_mut()?;
 		let sel = sel.as_slice_mut()?;
 		let masks = masks.as_slice_mut()?;
@@ -117,8 +121,8 @@ impl Arena {
 		picks: PyReadonlyArray2<'py, i32>,
 	) -> PyResult<Bound<'py, PyDict>> {
 		let n = self.envs.len();
-		if actions.shape() != [n] || picks.shape() != [n, MAX_PICKS] {
-			return Err(bad("one action and one row of picks per env"));
+		if actions.shape() != [n] || picks.shape() != [n, MAX_PICKS] || !picks.is_c_contiguous() {
+			return Err(bad("one action and one row of picks per env, row by row"));
 		}
 		let actions = actions.as_slice()?;
 		let picks = picks.as_slice()?;

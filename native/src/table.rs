@@ -1,6 +1,6 @@
 //! Many runs side by side for a policy network: observations out, actions in. Games are training seeds only.
 
-use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, ToPyArray};
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods, ToPyArray};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -295,10 +295,12 @@ impl Table {
 		again: Option<PyReadonlyArray2<'py, i64>>,
 	) -> PyResult<Bound<'py, PyDict>> {
 		let (actions, n) = (actions.as_slice()?, self.seats.len());
-		let again = again.as_ref().map(|a| a.as_slice()).transpose()?;
-		if actions.len() != n || again.is_some_and(|a| a.len() != 2 * n) {
-			return Err(PyValueError::new_err("one action per seat, and two numbers of deals"));
+		// Its rows are read as they lie in memory.
+		let fits = |a: &PyReadonlyArray2<'_, i64>| a.shape() == [2, n] && a.is_c_contiguous();
+		if actions.len() != n || again.as_ref().is_some_and(|a| !fits(a)) {
+			return Err(PyValueError::new_err("one action per seat, and two rows of numbers of deals"));
 		}
+		let again = again.as_ref().map(|a| a.as_slice()).transpose()?;
 		let again = |i: usize| again.map_or_else(Again::default, |a| Again { cards: a[i] as usize, shops: a[n + i] as usize });
 		// A run that ended before its first decision has none to take.
 		let takes = |s: &Seat, a: i64| s.done() || s.run.over.is_some() || s.run.view.offered().any(|i| i as i64 == a);
