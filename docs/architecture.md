@@ -53,6 +53,41 @@ flowchart LR
 | `runfiles` | 训练运行目录的记录（检查点、段、进度、评测）、留存规则、更新连续性核对与学习曲线；驱动与控制端共用 |
 | `colab` | 服务器上的 Colab 控制端（只用标准库）：任务队列、抢卡、从归档准备环境、镜像与 Drive 核对、留存、断线恢复、CU 账本与封顶，见 [Colab 训练与运行器](colab.md) |
 
+## 自研智能体（`native/`、`src/jimbomind/own/`）
+
+[自研智能体](own-agent.md)自成一套，不接上面的评测框架，有自己的考试程序。原生模块用 Rust 写，直接链接分叉的 `sim` 底层引擎，许多局并排打；Python 一侧管网络、选动作、推演、训练和统计。
+
+```mermaid
+flowchart LR
+  table[table：许多局并排] --> strategy[strategy：一局的桌面与可选动作]
+  strategy --> odds[odds：回合内的候选打法]
+  odds --> scoring[scoring：直接算分]
+  strategy -- 执行动作 --> sim[sim 底层引擎]
+  odds -- 执行、试打 --> sim
+  table -- 桌面、可选动作 --> net[net：主网络]
+  net -- 分数、过关概率 --> pick[Python：选动作]
+  pick -- 选中的动作 --> table
+  table -- 每一步和结局 --> train[train：学习进程]
+  train -- 权重 --> net
+```
+
+| 模块 | 职责 |
+| --- | --- |
+| `native/src/table.rs` | 许多局并排：交出桌面和可选动作，执行选中的动作；按要求把摸牌、货架这类运气另发几份；复制正在打的局供推演 |
+| `native/src/strategy.rs` | 把一局化成一串决策：桌面上每样东西一个 token，给出可选动作，写明能预先算出的后果；只剩一种选择的步骤直接走掉 |
+| `native/src/odds.rs` | 回合内：给出牌和弃牌分类，挑出值得考虑的，估计过关概率；重抽看不见的牌 |
+| `native/src/scoring.rs` | 不真打一手，直接算出得分，和 `sim` 打出来的完全相同；算不了的交给 `sim` |
+| `native/src/spoils.rs` | 估计出牌、弃牌和留牌能换到的钱 |
+| `native/src/search.rs` | `--deals`：回合内的动作在另发的牌上各走一步，重新估计 |
+| `native/src/blinds.rs` | 过关概率小网络的练习盲注 |
+| `net` | 主网络：给动作打分，并说出过每个盲注的概率 |
+| `value` | 从过关概率得出局面价值、训练标签和优势 |
+| `muon` | 优化器：transformer 各层的矩阵用 Muon，其余用 AdamW |
+| `odds` | 训练回合内估计过关概率的小网络 |
+| `train` | 训练主循环：若干对局进程、一个学习进程；用另发的几份减掉运气；存档与续训 |
+| `thought` | `--think`：拿不准时在副本上把各个动作往下打一段再选 |
+| `exam` | 固定开局上的胜率、误差和下界 |
+
 ## 原版对拍（`parity/`）
 
 `jimbomind-parity` 是独立的 Rust 程序，直接链接分叉的 `sim`（底层引擎与封装层）和 `oracle`（无界面原版），不经 Python。`admission` 把计划中的局分给若干子进程，每个子进程持有一个无界面原版，逐局追加记录；父进程汇总报告。真实客户端那一侧是 Python 脚本 `parity/client/replay.py`，经分叉的桥驱动装了模组的游戏，与 Rust 程序只通过运行目录里的文件交接。原版评测时，`bridge` 作为评测框架的环境运行在 Windows 上，经标准输入输出与 WSL 中的评测框架交换 JSON 行；智能体进程照常由评测框架启动，输入只经框架的协议，不与桥通信。详见[原版对拍](parity.md)。

@@ -35,6 +35,21 @@ uv pip install --python .venv/bin/python -e ".[agent]"
 
 训练驱动（`python -m jimbomind.train`）另需 `jimbomind[train]`（pyyaml、zstandard），以及分叉同一提交的 `agent/` 目录（基线配置、嵌入初值表、人类起始池）。Colab 运行时上的环境由控制端从归档安装，见 [Colab 训练与运行器](colab.md)。
 
+## 自研智能体
+
+[自研智能体](own-agent.md)用不到上面的 wheel 和 `antezero-agent`。另外需要：
+
+- 支持 CUDA 的 NVIDIA 显卡：考试和训练都在显卡上算网络。在 RTX 5070 Ti 和 RTX PRO 6000 上测过。
+- Rust stable 工具链（用 1.98.0 测过）和 C 编译器（如 gcc），编译原生模块 `native/`。Cargo 从 GitHub 取同一分叉提交的 `sim` crate。
+
+```bash
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -e ".[agent]" ./native
+.venv/bin/python -c "import jimbomind_native, torch; print(torch.cuda.is_available())"
+```
+
+最后一条应输出 `True`。改了 `native/` 的源码以后，重新执行第二条就会重新编译。权重的下载和核对见[权重](own-agent.md#权重)。
+
 ## 原版对拍工具
 
 [原版对拍](parity.md)的 `jimbomind-parity` 是 Rust 程序，跑准入对拍要在 Windows x86_64 上构建，需要：

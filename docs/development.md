@@ -19,6 +19,16 @@ uv pip install --python .venv/bin/python -e ".[agent]" pytest
 - 原版评测的配对与门槛：门槛判定（5% 的边界、无翻转时的 3/N 上界、有翻转时的配对差、原版胜率）是纯单元测试；配对用一个替身环境代替桥（模拟器上对局，在指定决策点注入接口偏差、改动观测或登记规则偏差），检查归类、第一个分歧点、未完成比较的列表和门槛结论。
 - Colab 控制端（`tests/test_colab.py`）：运行时是本地目录，控制端自己的启动、轮询脚本和 rsync 照常在上面执行；账号用量、Drive 与训练驱动（`tests/agents/fake_trainer.py`）是替身。覆盖受控中断后从镜像续训、清理旧检查点前的 Drive 哈希核对、连续无进展暂停、封顶停车与学习曲线、空闲释放，以及 CU 的记账与分摊。真实 Colab 上的运行见 [Colab 训练与运行器](colab.md)。
 
+自研智能体（环境见[安装与更新](install.md#自研智能体)，不需要模拟器 wheel）：
+
+```bash
+PYO3_PYTHON=$PWD/.venv/bin/python cargo test --release --manifest-path native/Cargo.toml
+.venv/bin/python -m pytest -q tests/test_own_*.py
+```
+
+- 原生测试：在随机造的局面上，直接算出的得分和模拟器打出来的完全相同，不靠运气时挣的钱和小丑数字也相同；换掉玩家看不见的东西（牌堆顺序、面朝下的牌、石头牌底下的牌、内部编号）后，桌面、可选动作和引擎的估计不变；给出的动作模拟器都接受，写明的钱和构筑变化与执行后一致。
+- Python 测试：许多局并排的接口、局面价值、考试的统计、训练的一轮和推演。没装 `jimbomind_native` 时只跑局面价值那一组，其余跳过；训练那一组和另外几项还需要 CUDA 显卡。
+
 原版对拍工具：
 
 ```bash
