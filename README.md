@@ -1,44 +1,116 @@
+<div align="center">
+
 # JimboMind
 
-JimboMind 衡量智能体在 Balatro 1.0.1o 金注难度下、只用玩家可见信息打通全部 15 副起始牌组的能力。
+**从零训练的 Balatro 金注智能体，以及衡量这类智能体的评测工具**
 
-## 状态
+[![Release](https://img.shields.io/badge/release-own--agent--v1-blue?style=flat-square)](https://github.com/qiyi71w/JimboMind/releases/tag/own-agent-v1)
+![Balatro](https://img.shields.io/badge/Balatro-1.0.1o-d95652?style=flat-square)
+![Python](https://img.shields.io/badge/Python-%E2%89%A53.12-3c873a?style=flat-square)
+[![License](https://img.shields.io/badge/license-MIT-yellow?style=flat-square)](LICENSE)
 
-开发中。现有部分是模拟器上的评测：对 AnteZero `4475dad` 格式的检查点，在开发面板上用纯模型贪心或带推理辅助的智能体对局，由独立判定器从轨迹判定金注通关，逐开局落盘，并给出各牌组与全牌组金注胜率及区间、两个检查点的逐局配对差。智能体每个决策收到可见局面、网络观测和合法动作；单局计算预算按计数原语记账并强制执行；推理辅助（回合内确定化前瞻、小丑排序求解器、三种预算分配）在预算内运行，可逐项开关；隐藏信息不变性检验可以对任一智能体运行；正式评测用的留出批有生成、承诺与核对、一次机会登记和两阶段消耗前检查。另有在本机 Windows 上与无界面原版逐步对拍的准入工具，它同时检验封装层观测的隐藏信息，并统计封装层诊断；同一工具也作为原版评测桥，让冻结的智能体在无界面原版上对局，再与它在模拟器上的同一批开局逐局配对，给出未完成比较的比例、模拟器偏差的上界和原版胜率。训练在 Colab 运行时上进行：服务器上的控制端从归档安装环境、按时把检查点镜像到 Google Drive 并核对哈希、断线后从镜像续训、按实际 CU 记账并在封顶处停车。
+简体中文 | [English](README.en.md)
 
-仓库里还有一个从零训练的智能体：一张网络打完整局，15 副牌组用同一份权重，没有用人类对局，也没有用外部的权重。成绩、权重和用法见[自研智能体](docs/own-agent.md)。
+[成果](#成果) • [快速上手](#快速上手) • [它怎么打牌](#它怎么打牌) • [评测框架](#评测框架) • [文档](#文档)
+
+</div>
+
+JimboMind 研究一个问题：在 Balatro 的金注难度下，只用玩家看得见的信息，智能体能把全部 15 副起始牌组打通到什么程度。仓库里有两部分：
+
+- **自研智能体**：一张网络打完整局，15 副牌组用同一份权重。训练没有用人类对局，也没有用外部的权重。
+- **评测框架**：让智能体只看到玩家看得见的东西，独立判定胜负，并和原版游戏脚本逐步对照。
+
+## 成果
+
+自研智能体 v1 在模拟器上的全牌组金注胜率，也就是 15 副牌组各自胜率的平均：
+
+| 用法 | 局数 | 胜率 | 95% 下界 | 最弱的黑色牌组 |
+| --- | ---: | ---: | ---: | ---: |
+| 不推演 | 45,000 | **75.57%** | 75.19% | 44.1% |
+| 拿不准时先推演再选 | 4,590 | **81.22%** | 80.12% | 50.7% |
+
+<details>
+<summary>15 副牌组各自的胜率</summary>
+
+| 牌组 | 蓝色 | 黄色 | 幽灵 | 魔法 | 黄道 | 红色 | 方格 | 绿色 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 不推演 | 88.9% | 88.5% | 83.0% | 82.9% | 81.7% | 79.8% | 76.7% | 75.5% |
+| 推演 | 89.2% | 93.1% | 89.2% | 87.6% | 84.6% | 85.3% | 83.3% | 86.3% |
+
+| 牌组 | 废弃 | 浮雕 | 古怪 | 彩绘 | 星云 | 等离子 | 黑色 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 不推演 | 75.0% | 74.7% | 74.2% | 73.1% | 68.3% | 67.2% | 44.1% |
+| 推演 | 81.7% | 81.4% | 80.1% | 80.4% | 73.2% | 72.2% | 50.7% |
+
+不推演每副 3,000 局，推演每副 306 局。
+
+</details>
+
+- **开局没有用过。** 考试用的种子段没有参与训练和挑版本。推演考的是其中前 4,590 局，同样这些开局不推演是 76.25%。
+- **不偷看。** 不推演时，把牌堆顺序这类看不见的东西换了 788,480 次，选择没有一次改变。推演时换 61,443 次，有 6 次改变，原因和对照见[核对记录](docs/own-agent.md#成绩)。
+- **和原版一致。** 150 局、61,840 条命令在原版 Lua 脚本里逐条重放，每一步的局面和最后的胜负都与模拟器相同。
+
+> [!NOTE]
+> 成绩来自智能体自带的考试程序，不是本仓库的[正式评测](docs/formal.md)，也没有在游戏客户端里打过。引擎替网络挑打法，推演又多次调用网络，按[术语表](GLOSSARY.md)都算推理辅助，所以两行都不是纯模型胜率。
 
 ## 快速上手
 
-需要 Linux、Python ≥ 3.12，以及本地构建的模拟器 wheel（本项目的 AnteZero 分叉，构建见[安装与更新](docs/install.md)）。
+需要 Linux、支持 CUDA 的 NVIDIA 显卡、[uv](https://docs.astral.sh/uv/)、Rust stable 和 C 编译器（如 gcc）。
 
 ```bash
+git clone --branch own-agent-v1 https://github.com/qiyi71w/JimboMind.git
+cd JimboMind
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python <antezero_sim wheel> --no-deps \
-  "antezero-agent @ git+https://github.com/qiyi71w/antezero@87d4e9eba272127c11b2db6f1b9263d88450d36d#subdirectory=agent"
-uv pip install --python .venv/bin/python -e ".[agent]"
+uv pip install --python .venv/bin/python -e ".[agent]" ./native
+curl -LO https://github.com/qiyi71w/JimboMind/releases/download/own-agent-v1/own-agent-v1.pt
 
-# 开发面板每副前 10 局（共 150 局），纯模型贪心
-.venv/bin/jimbomind eval --checkpoint runs/100/ckpt.pt --sim-wheel <antezero_sim wheel> \
-  --out evals/u1000 --per-deck 10
-.venv/bin/jimbomind report evals/u1000
+# 每副牌组 10 局，共 150 局
+.venv/bin/python -m jimbomind.own.exam own-agent-v1.pt --first 7700000000010 --games 150
+```
+
+最后一条命令输出一行 JSON，写着总胜率和每副牌组的胜场。在 RTX 5070 Ti 笔记本上约 18 秒，赢 112 局；换一张显卡，个别局的胜负会不同。
+
+> [!TIP]
+> 加上 `--think 8,8,8` 就在拿不准时先推演再选，胜率更高，但慢得多。想接着这份权重训练，见[训练](docs/own-agent.md#训练)。
+
+## 它怎么打牌
+
+1. **引擎算清楚。** Rust 写的引擎精确算出每手牌的得分，从成百上千种打法里挑出值得考虑的，并写明能预先算出的后果。
+2. **网络做选择。** 一个 756 万参数的 transformer 读桌面和候选动作，给每个动作打分，同时估计通关的概率。选盲、商店、卡包、出牌和弃牌都由它从候选里选。
+3. **拿不准就推演。** 可选的一步：在对局的副本上，把看不见的牌重新发几遍，各个动作往下打一段，再选平均结果最好的。
+
+网络从随机参数开始，打了 2,713 万局。游戏规则由 [AnteZero](https://github.com/namecallfilter/antezero) 的模拟器执行（MIT 许可，版权归其作者），这里用的是[本项目的分叉](https://github.com/qiyi71w/antezero)。做法和已知限制见[自研智能体](docs/own-agent.md)。
+
+## 评测框架
+
+评测框架目前评测 AnteZero 格式的检查点，还没有接上自研智能体。
+
+- **只给看得见的**：智能体在单独的进程里，每个决策只收到[可见局面](docs/visible-state.md)、网络观测和合法动作；[隐藏信息不变性检验](docs/evaluation.md#隐藏信息不变性检验)查它有没有用到别的。
+- **独立判定**：由单独的判定器从对局轨迹判定是否通关，给出各牌组和全牌组的胜率与区间，也能逐局比较两个检查点。
+- **推理辅助有预算**：前瞻、小丑排序这些[推理辅助](docs/inference.md)按计算量记账，用完就停，可以逐项开关。
+- **对照原版**：模拟器和无界面的原版[逐步对拍](docs/parity.md)，智能体也能直接在原版上对局。
+- **正式评测只有一次机会**：[留出批](docs/heldout.md)先公开承诺再开考，用过一次就降为开发面板。
+
+先按[安装与更新](docs/install.md)构建模拟器 wheel 并装好环境，然后：
+
+```bash
+# 开发面板每副前 10 局，共 150 局
+.venv/bin/jimbomind eval --checkpoint <检查点> --sim-wheel <antezero_sim wheel> \
+  --out evals/first --per-deck 10
+.venv/bin/jimbomind report evals/first
 ```
 
 ## 文档
 
-- [自研智能体](docs/own-agent.md)：成绩和怎么考的、权重、考试与训练命令、做法、限制。
-- [评测](docs/evaluation.md)：开局与开发面板、独立判定器、进程隔离、计数原语与单局计算预算、隐藏信息不变性检验、解码往返检验、故障处理、逐开局记录与续跑、末手漏过关诊断、统计口径、原版评测与逐局配对和命令。
-- [可见局面](docs/visible-state.md)：交给智能体的可见局面字段，与「玩家可见信息」的逐项对照；搜索用骨架局面的解码与补齐。
-- [推理辅助](docs/inference.md)：推理配置、回合内确定化前瞻、小丑排序求解器、计费、三种预算分配、每局的历史与随机数。
-- [留出批与正式评测前提](docs/heldout.md)：留出批的生成、承诺与揭示核对，一次机会登记，两阶段消耗前检查。
-- [正式评测与演练](docs/formal.md)：逐局把关、按实测速度选择场地、判定声明、生成和核对复核材料。
-- [原版对拍](docs/parity.md)：模拟器与无界面原版的准入对拍、封装层观测的隐藏信息检验、封装层诊断、原版评测桥。
-- [安装与更新](docs/install.md)：构建模拟器 wheel、安装、换版本，装自研智能体，构建原版对拍工具。
-- [Colab 训练与运行器](docs/colab.md)：训练驱动的检查点与会话内评测、服务器控制端、归档与镜像、断线恢复、CU 记账、封顶与谱系。
-- [开发](docs/development.md)：测试。
-- [架构](docs/architecture.md)：模块划分与进程边界。
-- [术语表](GLOSSARY.md)。
-
-## 许可
-
-[MIT](LICENSE)，包括自研智能体的权重。评测使用的 AnteZero 和自研智能体使用的 AnteZero 模拟器同为 MIT 许可，版权归其作者。
+| 想了解 | 看这里 |
+| --- | --- |
+| 自研智能体的成绩、权重、训练和限制 | [自研智能体](docs/own-agent.md) |
+| 安装、换版本 | [安装与更新](docs/install.md) |
+| 怎么评测、怎么统计，全部命令 | [评测](docs/evaluation.md) |
+| 智能体能看到哪些字段 | [可见局面](docs/visible-state.md) |
+| 前瞻、小丑排序和计算预算 | [推理辅助](docs/inference.md) |
+| 正式评测的前提和流程 | [留出批](docs/heldout.md)、[正式评测与演练](docs/formal.md) |
+| 和原版游戏对照 | [原版对拍](docs/parity.md) |
+| 在 Colab 上训练检查点 | [Colab 训练与运行器](docs/colab.md) |
+| 代码怎么分工，怎么跑测试 | [架构](docs/architecture.md)、[开发](docs/development.md) |
+| 术语的准确含义 | [术语表](GLOSSARY.md) |
