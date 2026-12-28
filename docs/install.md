@@ -39,7 +39,7 @@ uv pip install --python .venv/bin/python -e ".[agent]"
 
 [自研智能体](own-agent.md)用不到上面的 wheel 和 `antezero-agent`。另外需要：
 
-- 支持 CUDA 的 NVIDIA 显卡：考试和训练都在显卡上算网络。在 RTX 5070 Ti 和 RTX PRO 6000 上测过。
+- 支持 CUDA 的 NVIDIA 显卡：测试和训练均在显卡上运行网络。已在 RTX 5070 Ti 和 RTX PRO 6000 上验证。
 - Rust stable 工具链（用 1.98.0 测过）和 C 编译器（如 gcc），编译原生模块 `native/`。Cargo 从 GitHub 取同一分叉提交的 `sim` crate。
 
 ```bash

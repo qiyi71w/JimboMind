@@ -55,7 +55,7 @@ flowchart LR
 
 ## 自研智能体（`native/`、`src/jimbomind/own/`）
 
-[自研智能体](own-agent.md)自成一套，不接上面的评测框架，有自己的考试程序。原生模块用 Rust 写，直接链接分叉的 `sim` 底层引擎，许多局并排打；Python 一侧管网络、选动作、推演、训练和统计。
+[自研智能体](own-agent.md)独立于上述评测框架，自带测试程序。原生模块使用 Rust 编写，直接链接分叉的 `sim` 底层引擎，并行进行多局对局；Python 部分负责网络、动作选择、推演、训练和统计。
 
 ```mermaid
 flowchart LR
