@@ -1,0 +1,19 @@
+[build-system]
+requires = ["maturin>=1.9.4,<2"]
+build-backend = "maturin"
+
+[project]
+name = "jimbomind-native"
+version = "0.1.0"
+description = "JimboMind's own agent core: in-round play by exact scoring and sampled futures"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = ["numpy>=2.0"]
+
+[tool.maturin]
+module-name = "jimbomind_native"
+locked = true
+
+# Installing it again builds it again when its sources have changed.
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "Cargo.lock" }, { file = "src/**/*.rs" }]

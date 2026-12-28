@@ -1,0 +1,24 @@
+[package]
+name = "jimbomind-native"
+version = "0.1.0"
+edition = "2024"
+description = "JimboMind's own agent core: in-round play by exact scoring and sampled futures"
+license = "MIT"
+publish = false
+
+[lib]
+name = "jimbomind_native"
+crate-type = ["cdylib", "rlib"]
+
+# The game engine is the project's AnteZero fork, used as the environment only.
+[dependencies]
+sim = { git = "https://github.com/qiyi71w/antezero", rev = "87d4e9eba272127c11b2db6f1b9263d88450d36d" }
+pyo3 = { version = "0.30", features = ["abi3-py312"] }
+numpy = "0.30"
+rayon = "1.12"
+mimalloc = { version = "0.1", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
