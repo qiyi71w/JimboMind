@@ -11,7 +11,7 @@
 
 [简体中文](README.md) | English
 
-[Results](#results) • [Quick start](#quick-start) • [How it plays](#how-it-plays) • [Evaluation harness](#evaluation-harness) • [Documentation](#documentation)
+[Results](#results) • [Quick start](#quick-start) • [How it works](#how-it-works) • [Evaluation harness](#evaluation-harness) • [Documentation](#documentation)
 
 </div>
 
@@ -70,7 +70,7 @@ The last command prints one line of JSON with the overall win rate and the wins 
 > [!TIP]
 > Add `--think 8,8,8` to have the agent think ahead when it is unsure. It wins more often but is much slower. To train further from these weights, see [training](docs/own-agent.md#训练).
 
-## How it plays
+## How it works
 
 At each decision, an engine written in Rust computes the exact score of each hand, picks the plays worth considering out of hundreds or thousands, and states the consequences it can work out in advance. A transformer with 7.56 million parameters then reads the table and these candidates, scores each action and estimates the chance of winning the run. Blinds, the shop, packs, plays and discards are all chosen from the candidates.
 
