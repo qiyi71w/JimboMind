@@ -134,6 +134,7 @@ dependencies = [
  "numpy",
  "pyo3",
  "rayon",
+ "sha2",
  "sim",
 ]
 

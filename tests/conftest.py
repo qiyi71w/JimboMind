@@ -1,3 +1,4 @@
+import signal
 import sys
 import time
 from collections import Counter
@@ -89,6 +90,16 @@ def fake_env_factory(scenarios, obs_width=4):
 
     FakeEnv.attempts = attempts
     return FakeEnv
+
+
+@pytest.fixture
+def trains():
+    """For a test that trains in its own process: what training sets for all of that is put back afterwards."""
+    torch = pytest.importorskip("torch")
+    tf32, stop = torch.backends.cuda.matmul.allow_tf32, signal.getsignal(signal.SIGTERM)
+    yield
+    torch.backends.cuda.matmul.allow_tf32 = tf32
+    signal.signal(signal.SIGTERM, stop)
 
 
 @pytest.fixture

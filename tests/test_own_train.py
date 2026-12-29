@@ -2,6 +2,7 @@
 
 import copy
 import queue
+import signal
 from dataclasses import replace
 
 import numpy as np
@@ -14,7 +15,7 @@ if not torch.cuda.is_available():
 
 from jimbomind.own import train  # noqa: E402
 from jimbomind.own.muon import Optimizer  # noqa: E402
-from jimbomind.own.net import Batch, Net, Shape, mixed  # noqa: E402
+from jimbomind.own.net import ENGINE, Batch, Net, Shape, load, mixed, save  # noqa: E402
 
 GPU = torch.device("cuda")
 
@@ -144,6 +145,22 @@ def test_a_player_tells_every_round_by_the_weights_that_came_with_it(playing):
         assert torch.equal(told.dealt["at"], r.dealt["at"])
         for a, b in ((told.chances, r.chances), (told.latest, r.latest), (told.dealt["chances"], r.dealt["chances"])):
             assert torch.allclose(a.float(), b.float(), atol=2e-3)
+
+
+@pytest.mark.parametrize("updates", [0, 1])
+def test_a_checkpoint_names_the_engine_that_trained_it_last(tmp_path, monkeypatch, trains, updates):
+    """One stopped before its first update holds the weights it began with, and those are still of the engine before."""
+    net, before = networks(1)[0], {"commit": "before", "digest": "before"}
+    done = {"update": 5, "games": 0, "decisions": 0, "dealt": 0, "lr": 1e-4}
+    state = {"net": net.state_dict(), "net_average": net.state_dict(), "estimate": torch.from_numpy(weights()), "done": done}
+    save(tmp_path / "start.pt", net.shape, before, state)
+    if not updates:
+        monkeypatch.setattr(train, "quicken", lambda *_: signal.raise_signal(signal.SIGTERM))
+    told = "--updates 6 --seats 16 --players 1 --sides 1 --steps 4 --odds-every 0 --check 1 --check-games 15".split()
+    monkeypatch.setattr("sys.argv", ["", str(tmp_path / "run"), "--start", str(tmp_path / "start.pt"), *told])
+    train.main()
+    kept = load(tmp_path / "run" / "last.pt", "cpu")
+    assert kept["done"]["update"] == 5 + updates and kept["engine"] == (ENGINE if updates else before)
 
 
 def test_a_network_in_half_precision_says_the_same(played):

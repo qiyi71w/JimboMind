@@ -72,6 +72,17 @@ echo "5065f286c73d5e2f978e3b4e6bd0c578606075fd7105fea92a25903d4bba29ab  own-agen
 
 文件不包含优化器状态。
 
+训练程序保存的检查点另外记录所用的引擎：
+
+| 键 | 内容 |
+| --- | --- |
+| `inputs` | 输入与动作的版本，即 `native/src/strategy.rs` 中的 `INPUTS`。与当前引擎不同时，测试和继续训练均拒绝加载 |
+| `engine` | 最近一次更新权重所用的引擎，仅作记录，不同时仍可加载。`commit` 为编译时的 Git 提交，引擎有未提交的改动时带 `-dirty`，源码不受 Git 管理时为 `unknown`；`digest` 为 `native/src/` 的 Rust 源码与 `native/` 的 `Cargo.toml` 和 `Cargo.lock`（含模拟器的提交）的 SHA-256 摘要，可用于比对源码是否相同 |
+
+`jimbomind.own.odds` 保存的估计文件同样记录 `inputs`，用于 `--odds` 或继续训练时按同一规则检查。
+
+`own-agent-v1` 发布时尚无这两项；没有 `inputs` 的文件按版本 1 处理。输入或动作的位置、含义发生变化时，即使数量不变，也须将 `INPUTS` 加 1：此时旧权重的形状可能仍然吻合，仅凭形状无法发现不匹配。
+
 ## 测试
 
 首先按[安装与更新](install.md#自研智能体)配置环境。
@@ -81,7 +92,7 @@ echo "5065f286c73d5e2f978e3b4e6bd0c578606075fd7105fea92a25903d4bba29ab  own-agen
 .venv/bin/python -m jimbomind.own.exam own-agent-v1.pt --first 7700000000010 --games 150
 ```
 
-程序输出一行 JSON，包含总胜率、标准误和下界，各牌组的胜场、胜率和下界，平均到达的盲注位置（从 0 到 23 编号，跳过的盲注也计入，通关记为 24），以及耗时。
+程序输出一行 JSON，包含总胜率、标准误和下界，各牌组的胜场、胜率和下界，平均到达的盲注位置（从 0 到 23 编号，跳过的盲注也计入，通关记为 24），测试所用引擎（`engine`）与检查点记录的引擎（`trained_with`，未记录时为 `null`），以及耗时。
 
 | 参数 | 作用 |
 | --- | --- |

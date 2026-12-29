@@ -222,8 +222,27 @@ class Net(nn.Module):
         return torch.where(skips, scores + rest, scores), self._chances(b, x)
 
 
-def save(path: Path, shape: Shape, state: dict) -> None:
-    """In one go: whoever reads the file finds all of it."""
+ENGINE = {"commit": J.COMMIT, "digest": J.DIGEST}  # the one at hand
+
+
+def save(path: Path, shape: Shape, engine: dict | None, state: dict) -> None:
+    """In one go: whoever reads the file finds all of it. `engine` is the one the weights were last trained with, if known."""
     part = path.with_suffix(".part")
-    torch.save({"shape": asdict(shape), **state}, part)
+    torch.save({"shape": asdict(shape), "inputs": J.INPUTS, "engine": engine, **state}, part)
     part.replace(path)
+
+
+def check_inputs(path: Path, inputs: int | None) -> None:
+    """Refuses the weights in `path`, trained on version `inputs` of what the engine tells, if this one tells other things."""
+    # Files that do not say are older than the first change of the inputs, own-agent-v1 among them.
+    inputs = 1 if inputs is None else inputs
+    if inputs != J.INPUTS:
+        raise ValueError(f"{path} was trained on version {inputs} of the engine's inputs, and this engine gives version {J.INPUTS}")
+
+
+def load(path: Path, device: torch.device) -> dict:
+    """What `save` kept. An engine that tells a network other things than it was trained on does not get it; one that only
+    works differently does."""
+    kept = torch.load(path, map_location=device, weights_only=True)
+    check_inputs(path, kept.get("inputs"))
+    return kept

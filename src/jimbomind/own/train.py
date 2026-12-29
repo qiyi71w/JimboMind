@@ -30,7 +30,7 @@ from torch import Tensor, nn
 import jimbomind_native as J
 from jimbomind.own import odds, thought, value
 from jimbomind.own.muon import Optimizer
-from jimbomind.own.net import Batch, Block, Net, Shape, mixed, save, send
+from jimbomind.own.net import ENGINE, Batch, Block, Net, Shape, load, mixed, save, send
 
 DECKS = ["b_red", "b_blue", "b_yellow", "b_green", "b_black", "b_magic", "b_nebula", "b_ghost", "b_abandoned",
          "b_checkered", "b_zodiac", "b_painted", "b_anaglyph", "b_plasma", "b_erratic"]
@@ -445,10 +445,12 @@ def main() -> None:
     device = torch.device("cuda")
     torch.manual_seed(plan.seed)
     torch.backends.cuda.matmul.allow_tf32 = True
-    estimate = np.load(args.odds)["w"] if args.odds else None
+    estimate = odds.load(args.odds) if args.odds else None
     done = {"update": 0, "games": 0, "decisions": 0, "dealt": 0, "lr": plan.lr}
     shape = Shape(**{f.name: getattr(args, f.name) for f in fields(Shape)})
-    kept = torch.load(args.start, map_location=device, weights_only=True) if args.start else {}
+    kept = load(args.start, device) if args.start else {}
+    # Until this engine has trained them the weights are those of the one before.
+    engine = kept.get("engine") if kept else ENGINE
     if kept:
         shape, done = Shape(**kept["shape"]), {k: kept["done"][k] for k in done}
         if not args.odds:
@@ -498,7 +500,7 @@ def main() -> None:
         ahead = done | {"dealt": done["dealt"] + 2 * plan.steps * side}
         state = {k: v.state_dict() for k, v in parts.items()} | {"done": ahead, "estimate": torch.from_numpy(estimate)}
         for name in names:
-            save(args.out / name, shape, state)
+            save(args.out / name, shape, engine, state)
 
     # Asked to stop, it finishes the update at hand and keeps what it has.
     stop = threading.Event()
@@ -534,7 +536,7 @@ def main() -> None:
         t3 = time.time()
         over = ends["over"]
         won, place = ends["won"][over], ends["place"][over]
-        done["update"] = u + 1
+        done["update"], engine = u + 1, ENGINE
         done["games"] += int(over.sum())
         done["decisions"] += len(d["action"])
         if learner and u % plan.odds_every == 0:

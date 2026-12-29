@@ -13,7 +13,7 @@ from pathlib import Path
 import torch
 
 from jimbomind.own import thought, train
-from jimbomind.own.net import Net, Shape
+from jimbomind.own.net import ENGINE, Net, Shape, load
 
 Z = 1.96  # both bounds are those of a 95% interval
 
@@ -52,12 +52,13 @@ def main() -> None:
     if args.first < 0 or args.first + args.games > train.TRAIN_SEEDS:
         p.error(f"--first must leave its games below seed {train.TRAIN_SEEDS}: from there on they may have been trained on")
     device, begun = torch.device("cuda"), time.time()
-    kept = torch.load(args.checkpoint, map_location=device, weights_only=True)
+    kept = load(args.checkpoint, device)
     net = Net(Shape(**kept["shape"])).to(device).requires_grad_(False)
     net.load_state_dict(kept[args.weights])
     r = train.check(net, kept["estimate"].cpu().numpy(), args.games, device, first=args.first, deals=args.deals, think=args.think)
     told = {"checkpoint": args.checkpoint.name, "trained": kept["done"]["games"], "first": args.first, "games": args.games}
     told |= {"weights": args.weights, "deals": args.deals, "think": args.think}
+    told |= {"engine": ENGINE, "trained_with": kept.get("engine")}
     print(json.dumps(told | report(r["wins"], args.games // len(train.DECKS)) | {"blinds": r["blinds"], "seconds": time.time() - begun}))
 
 

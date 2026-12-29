@@ -18,6 +18,9 @@ numpy = "0.30"
 rayon = "1.12"
 mimalloc = { version = "0.1", default-features = false }
 
+[build-dependencies]
+sha2 = "0.11"
+
 [profile.release]
 opt-level = 3
 lto = "fat"
