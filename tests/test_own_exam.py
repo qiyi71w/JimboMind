@@ -3,12 +3,13 @@
 import queue
 import threading
 
+import numpy as np
 import pytest
 
 pytest.importorskip("jimbomind_native")
-pytest.importorskip("torch")
+torch = pytest.importorskip("torch")
 
-from jimbomind.own import exam, train  # noqa: E402
+from jimbomind.own import exam, net, odds, train  # noqa: E402
 
 
 def test_few_games_leave_the_win_rate_in_doubt():
@@ -24,6 +25,37 @@ def test_an_exam_keeps_off_the_games_trained_on(monkeypatch, capsys):
     with pytest.raises(SystemExit):
         exam.main()
     assert "--first" in capsys.readouterr().err
+
+
+def test_a_checkpoint_goes_with_the_inputs_it_was_trained_on(tmp_path, monkeypatch):
+    """The weights fit an engine that tells other things in as many numbers, too."""
+    old, new = tmp_path / "old.pt", tmp_path / "new.pt"
+    torch.save({"done": 1}, old)  # says nothing of its inputs, as own-agent-v1
+    monkeypatch.setattr(net.J, "INPUTS", 2)
+    net.save(new, net.Shape(), net.ENGINE, {"done": 2})
+    kept = net.load(new, "cpu")
+    assert kept["done"] == 2 and kept["engine"] == net.ENGINE
+    with pytest.raises(ValueError, match="version 1 .* version 2"):
+        net.load(old, "cpu")
+    monkeypatch.setattr(net.J, "INPUTS", 1)
+    assert net.load(old, "cpu")["done"] == 1
+    with pytest.raises(ValueError, match="version 2 .* version 1"):
+        net.load(new, "cpu")
+
+
+def test_an_estimate_goes_with_the_inputs_it_was_learned_on(tmp_path, monkeypatch, trains):
+    """Else a checkpoint begun with it would pass for one of the inputs at hand."""
+    old, new, weights = tmp_path / "old.npz", tmp_path / "new.npz", np.arange(3, dtype=np.float32)
+    np.savez(old, w=weights)  # from before estimates said so
+    monkeypatch.setattr(net.J, "INPUTS", 1)
+    assert (odds.load(old) == weights).all()
+    monkeypatch.setattr(net.J, "INPUTS", 2)
+    odds.save(new, weights)
+    assert (odds.load(new) == weights).all()
+    for program, option in ((train, "--odds"), (odds, "--start")):
+        monkeypatch.setattr("sys.argv", ["", str(tmp_path / "out"), option, str(old)])
+        with pytest.raises(ValueError, match="version 1 .* version 2"):
+            program.main()
 
 
 def test_a_player_ahead_of_the_others_waits_for_them():

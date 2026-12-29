@@ -14,6 +14,6 @@ dependencies = ["numpy>=2.0"]
 module-name = "jimbomind_native"
 locked = true
 
-# Installing it again builds it again when its sources have changed.
+# Installing it again builds it again when its sources have changed, or the commit it tells.
 [tool.uv]
-cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "Cargo.lock" }, { file = "src/**/*.rs" }]
+cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "Cargo.lock" }, { file = "build.rs" }, { file = "src/**/*.rs" }, { git = { commit = true } }]

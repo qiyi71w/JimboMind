@@ -19,6 +19,10 @@ use crate::odds::{
 	renumber, undrawn,
 };
 
+/// The version of what a network is told and of what it answers with: the inputs, identities, areas and actions below, and the
+/// inputs of the in-round estimate. It goes up whenever one of them moves or comes to mean something else, also where their
+/// number stays the same: the weights of a checkpoint would still fit then, and nothing else would tell.
+pub const INPUTS: u32 = 1;
 /// Tokens of one observation at most.
 pub const TOKENS: usize = 48;
 pub const GLOBAL: usize = 256;

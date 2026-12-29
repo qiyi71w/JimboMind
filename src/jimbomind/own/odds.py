@@ -11,6 +11,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 import jimbomind_native as J
+from jimbomind.own.net import check_inputs
 
 
 def flat(net: nn.Sequential) -> np.ndarray:
@@ -37,6 +38,17 @@ def network(weights: np.ndarray | None, device: torch.device) -> nn.Sequential:
                 left = left[n + m.out_features :]
     assert len(left) == 0
     return net
+
+
+def save(path: Path, weights: np.ndarray) -> None:
+    np.savez(path, w=weights, inputs=J.INPUTS)
+
+
+def load(path: Path) -> np.ndarray:
+    """The weights `save` kept, if they were learned on what this engine tells."""
+    with np.load(path) as kept:
+        check_inputs(path, int(kept["inputs"]) if "inputs" in kept else None)
+        return kept["w"]
 
 
 class Learner:
@@ -87,7 +99,7 @@ def main() -> None:
     p.add_argument("--start", type=Path)
     p.add_argument("--blinds", type=int, default=60000, help="blinds played per round")
     args = p.parse_args()
-    learner = Learner(np.load(args.start)["w"] if args.start else None, torch.device("cuda"), keep=8)
+    learner = Learner(load(args.start) if args.start else None, torch.device("cuda"), keep=8)
     made, test = J.Blinds(), J.Blinds()
     test.synthesize(20000, 1 << 62)
     for k in range(args.rounds):
@@ -100,7 +112,7 @@ def main() -> None:
             t = test.play(learner.weights(), len(test), 5)["cleared"]
             print(f"{k + 1:3d}  practice {100 * cleared:.2f}  test {100 * t.mean():.2f} ±{100 * t.std() / len(t) ** 0.5:.2f}"
                   f"  loss {loss:.4f}", flush=True)
-            np.savez(args.out, w=learner.weights())
+            save(args.out, learner.weights())
 
 
 if __name__ == "__main__":

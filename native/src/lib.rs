@@ -244,6 +244,9 @@ impl Arena {
 fn jimbomind_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
 	m.add_class::<Arena>()?;
 	m.add_class::<blinds::Blinds>()?;
+	m.add("COMMIT", env!("JIMBOMIND_COMMIT"))?;
+	m.add("DIGEST", env!("JIMBOMIND_DIGEST"))?;
+	m.add("INPUTS", strategy::INPUTS)?;
 	m.add("OBS_SIZE", OBS_SIZE)?;
 	m.add("SEL_F", SEL_F)?;
 	m.add("N_ACTIONS", N_ACTIONS)?;
