@@ -40,9 +40,12 @@ class Muon(torch.optim.Optimizer):
 
 
 class Optimizer:
-    """For networks whose hidden matrices are those in `blocks`."""
+    """For networks whose hidden matrices are those in `blocks`. `fresh` names matrices with columns for inputs that the network was not
+    told when it began to learn, the first of these columns, and how many times as long the steps of them are: they start from nothing."""
 
-    def __init__(self, net: nn.Module, lr: float, decay: float = 1e-3, momentum: float = 0.95) -> None:
+    def __init__(
+        self, net: nn.Module, lr: float, decay: float = 1e-3, momentum: float = 0.95, fresh: list[tuple[nn.Parameter, int, float]] = (),
+    ) -> None:
         hidden = {name for name, p in net.named_parameters() if "blocks." in name and name.endswith(".weight") and p.ndim > 1}
         matrices = [p for name, p in net.named_parameters() if name in hidden]
         rest = [p for name, p in net.named_parameters() if name not in hidden]
@@ -52,6 +55,7 @@ class Optimizer:
             Muon(matrices, lr, decay, momentum),
             torch.optim.AdamW(rest, lr=lr, betas=(1 - reach, 1 - reach / 10), eps=1e-6, weight_decay=decay, fused=True),
         ]
+        self.fresh = [(p.data[:, first:], times) for p, first, times in fresh if times != 1]
 
     def set_lr(self, lr: float) -> None:
         for part in self.parts:
@@ -63,8 +67,11 @@ class Optimizer:
             part.zero_grad(set_to_none=True)
 
     def step(self) -> None:
+        before = [x.clone() for x, _ in self.fresh]
         for part in self.parts:
             part.step()
+        for (x, times), old in zip(self.fresh, before, strict=True):
+            x.sub_(old).mul_(times).add_(old)
 
     def state_dict(self) -> list[dict]:
         return [part.state_dict() for part in self.parts]

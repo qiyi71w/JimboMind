@@ -20,16 +20,21 @@ def passed(end: Tensor, blinds: int) -> Tensor:
     return torch.arange(blinds, device=end.device) < end[..., None]
 
 
-def survival(place: Tensor, over: Tensor, end: Tensor, said: Tensor, trace: float | Tensor, luck: Tensor | None = None) -> Tensor:
+def survival(
+    place: Tensor, over: Tensor, end: Tensor, said: Tensor, trace: float | Tensor, luck: Tensor | None = None, left: Tensor | None = None,
+) -> Tensor:
     """For every decision and blind j, whether its run gets past j. `said` are the chances to get past every blind the
     network gave each state and, one row more, the one the rollout stops in. What comes after a state counts by `trace` as it
     went and else as said of the state. `luck` is how far what a decision led to, the end of the run included, was better
-    than what comes there on average; it is left out."""
+    than what comes there on average; it is left out. Of a run that is `left` at a decision nothing more is known than what is
+    said there."""
     past = said[-1]
     trace = torch.as_tensor(trace, dtype=past.dtype, device=past.device).expand(place.shape)[..., None]
     j, out = torch.arange(past.shape[-1], device=place.device), past.new_empty(*place.shape, past.shape[-1])
     for t in reversed(range(len(place))):
         past = torch.where(over[t][:, None], passed(end[t], len(j)).to(past.dtype), past)
+        if left is not None:
+            past = torch.where(left[t][:, None], said[t], past)
         if luck is not None:
             past = past - luck[t]
         out[t] = past = torch.where(j >= place[t][:, None], past, 1.0)
