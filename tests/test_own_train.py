@@ -37,7 +37,7 @@ def networks(n):
 
 def begin(plan, net):
     """Two sides that play by `net`, at the first decisions of their games."""
-    return [train.Side(t, net, plan.again) for t in train.tables(plan, weights(), 1000, 0.0)]
+    return [train.Side(t, net, plan) for t in train.tables(plan, weights(), 1000, 0.0)]
 
 
 @pytest.fixture(scope="module")
@@ -221,7 +221,7 @@ def test_a_decision_brings_the_mean_of_all_its_deals():
         "share": torch.tensor([1 / 3, 1 / 3, 1 / 2, 1 / 4, 1 / 2]), "chances": torch.tensor([lost, won, hope(0.6), hope(0.2), lost]),
     }
     # One run is lost, one goes on, one is won.
-    ends = {"over": torch.tensor([[True, False, True]]), "place": torch.tensor([[0, 0, J.PLACES]])}
+    ends = {"over": torch.tensor([[True, False, True]]), "place": torch.tensor([[0, 0, J.PLACES]]), "left": torch.zeros(1, 3, dtype=torch.bool)}
     chances = torch.tensor([[hope(0.5)] * 3, [hope(0.9), hope(0.4), hope(0.9)]])
     r = train.Rollout(seen, nowhere, torch.zeros(3), ends, nowhere, chances, chances, dealt)
     v = lesson(train.Plan(seats=3, keep=0.0), r)
@@ -240,7 +240,7 @@ def test_a_blind_that_the_last_step_of_a_run_passes_is_passed(others):
         "at": torch.zeros(others, dtype=torch.long), "place": torch.full((others,), 2), "share": torch.full((others,), 0.5), "chances": lost,
     }
     chances = torch.full((2, 1, J.PLACES), 0.9)
-    ends, one = {"over": torch.tensor([[True]]), "place": torch.tensor([[2]])}, torch.ones(1, dtype=torch.long)
+    ends, one = {"over": torch.tensor([[True]]), "place": torch.tensor([[2]]), "left": torch.tensor([[False]])}, torch.ones(1, dtype=torch.long)
     r = train.Rollout(replace(seen, place=one), one, torch.zeros(1), ends, 0 * one, chances, chances, dealt if others else {})
     prizes = torch.full((J.PLACES,), 1 / J.PLACES, device=GPU)
     v = train.Lesson(r.to(GPU), torch.zeros(1, dtype=torch.long, device=GPU), prizes, train.Plan(seats=1))

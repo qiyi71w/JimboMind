@@ -1,4 +1,4 @@
-//! JimboMind's own agent core, as a Python module.
+//! The core of JimboMind's agent, as a Python module.
 
 mod blinds;
 mod odds;
@@ -275,5 +275,6 @@ fn jimbomind_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
 	m.add("MOVE", strategy::MOVE)?;
 	m.add("TAG", strategy::TAG)?;
 	m.add("SPARE", strategy::SPARE)?;
+	m.add("LEAVE", table::LEAVE)?;
 	Ok(())
 }

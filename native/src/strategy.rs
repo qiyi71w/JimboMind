@@ -8,24 +8,40 @@ use std::sync::Arc;
 use sim::actions::forced_mask;
 use sim::card::{AnyCard, Card, CardLike, Forced, Kind, Sticker, SuitTest};
 use sim::data::{
-	BlindKind, Booster, Edition, Enhancement, HandType, Joker, PackKind, Rank, Spectral, Suit, TagKind, Tarot, Voucher,
+	BlindKind, Booster, Edition, Enhancement, HandType, Joker, PackKind, Rank, Seal, Spectral, Suit, TagKind, Tarot, Voucher,
 };
-use sim::game::{Blind, BlindSlot, HandLevels, Phase, Round, Scratch, State};
+use sim::game::{Blind, BlindSlot, HandLevels, Phase, Round, State};
+use sim::hand_eval::evaluate;
 use sim::rng::{PseudoRandom, splitmix64};
 use sim::{Action, ActionError, CardMask, Game, PlayingCard};
 
 use crate::odds::{
-	Ahead, Choice, InRound, LEVELS, Move, Player, Row, Typical, Work, assumed, copies, hide, lay_out, looks, put_in_order, redeal,
-	renumber, undrawn,
+	Ahead, Cards, Choice, InRound, LEVELS, Move, Near, Player, REACHED, Row, Shown, Typical, Work, assumed, copies, hide, lay_out, looks, pose,
+	put_in_order, redeal, renumber, spare, undrawn,
 };
+use crate::spoils::Spoils;
 
 /// The version of what a network is told and of what it answers with: the inputs, identities, areas and actions below, and the
 /// inputs of the in-round estimate. It goes up whenever one of them moves or comes to mean something else, also where their
 /// number stays the same: the weights of a checkpoint would still fit then, and nothing else would tell.
-pub const INPUTS: u32 = 1;
+pub const INPUTS: u32 = 2;
 /// Tokens of one observation at most.
-pub const TOKENS: usize = 48;
-pub const GLOBAL: usize = 256;
+pub const TOKENS: usize = 144;
+/// The global inputs from here on say what cards are held, and after `FACE` of them what cards may still be drawn.
+const CARDS: usize = 256;
+/// And from here on what jokers in sight ask for, and which poker hands the round has seen.
+const ASKED: usize = CARDS + 2 * FACE + 6;
+/// And from here on which tarot or planet was used last: The Fool makes another one.
+const LAST: usize = ASKED + 2 * 13 + 3 * 4 + 2 * HandType::ALL.len() + 3;
+/// And from here on which voucher of this ante is known to wait in the shops to come.
+const WAITS: usize = LAST + (SPECTRALS - TAROTS) as usize;
+/// And from here on what the shop still has on sale while a pack from it lies open.
+const SHELF: usize = WAITS + (PACKS - VOUCHERS) as usize;
+/// And from here on what can be spent and what money brings, and what the run has seen: hands, planets, Gros Michel.
+const PAST: usize = SHELF + 9;
+/// And from here on which cards by suit and rank are held, and then which may still be drawn.
+const FACES: usize = PAST + 6 + HandType::ALL.len() + (SPECTRALS - PLANETS) as usize;
+pub const GLOBAL: usize = FACES + 2 * 52;
 /// Blinds ahead whose clear chance is stated.
 pub const AHEAD: usize = 6;
 /// What an action would change: whether it is offered, whether its effect is known, the typical scores, the chances
@@ -33,9 +49,22 @@ pub const AHEAD: usize = 6;
 pub const EFFECT: usize = 2 + LEVELS + AHEAD + 3;
 const PLAIN: usize = 23;
 const FACE: usize = 29;
-pub const ITEM: usize = PLAIN + FACE + 2 * EFFECT;
+/// The inputs of a token from here on say what cards a move leaves in hand.
+const KEPT: usize = PLAIN + FACE;
+/// And from here on what else comes of it, or of a consumable used in a round.
+const TURN: usize = KEPT + FACE;
+/// And from here on how the round may go on after it: the hands expected to be left over, and how far the next cards may go.
+const NEXT: usize = TURN + 18;
+/// And from here on the poker hand that a boss or a tag names, its level, and its share of the hands played; of a consumable for
+/// a blind in danger the best hand there is after it, what that scores of what the blind still asks for, and how much more that is.
+const NAMED: usize = NEXT + 1 + REACHED;
+/// And from here on whether a target is one for the pack that lies open, the editions of the cards of a move or a target, the chips
+/// they gained for good, whether they are debuffed, whether one that is more than a plain card is written over; and how far a joker
+/// that waits has got.
+const MORE: usize = NAMED + HandType::ALL.len() + 4;
 /// The inputs of a token that say what it is; the others say what acting on it would change.
-pub const TOLD: usize = PLAIN + FACE;
+pub const TOLD: usize = MORE + 8;
+pub const ITEM: usize = TOLD + 2 * EFFECT;
 /// The one of them that takes such changes to know: the joker whose sale costs the build the least.
 pub const WEAKEST: usize = 22;
 /// Actions on no token: go on, and reroll the shop.
@@ -50,9 +79,15 @@ pub const ROUND: usize = 3;
 pub const LIKELY: usize = 83;
 /// The global inputs from here on say where the round stands whose moves the network chooses.
 pub const SPARE: usize = 235;
-/// Plays and discards shown at each decision of a round at most.
-const PLAYS: usize = 8;
-const DISCARDS: usize = 16;
+/// Plays and discards shown at each decision of a round: nearly all there are where games count, else the best and a few of the
+/// rest, which take less time to learn from.
+const ALL: [Shown; 2] = [Shown { best: 32, alike: 5, more: 0, of: 32 }; 2];
+const SOME: [Shown; 2] = [Shown { best: 12, alike: 3, more: 6, of: 40 }, Shown { best: 10, alike: 1, more: 8, of: 40 }];
+/// A blind less likely to be cleared than this is in danger: what a consumable does for it is worth the time to work out.
+const OPEN: f32 = 0.9;
+/// Sets of cards offered then for a consumable by what they do for the blind, at most, and the cards of the hand looked at.
+const TIMELY: usize = 3;
+const SPAN: usize = 13;
 
 /// The money the `tag` of a skipped blind pays at once, and again for every Double Tag held.
 fn pays(g: &Game, tag: TagKind) -> f64 {
@@ -202,26 +237,27 @@ pub struct Desk {
 	pub work: Work,
 	stage: Option<Game>,
 	trial: Option<Game>,
+	cards: Cards,
 	memo: Memo,
 }
 
 /// All that decides what hands score, as [`set_stage`] leaves it.
 struct Build {
-	cards: Arc<Vec<PlayingCard>>,
-	jokers: Vec<Card>,
+	cards: Arc<Cards>,
+	jokers: Arc<Vec<Card>>,
 	/// The consumables, if a voucher has the planets among them count.
 	held: Option<Vec<Kind>>,
 	hands: HandLevels,
 	round: Round,
-	/// Money, tarots used, probabilities, hands played, skips, the deck's first size, joker slots.
-	numbers: [f64; 7],
+	/// Money, tarots used, probabilities, hands played, skips, the deck's first size, joker slots, the size of a hand.
+	numbers: [f64; 8],
 }
 
 impl Build {
-	fn numbers(stage: &Game) -> [f64; 7] {
-		let (r, slots) = (&stage.run, stage.areas.limits.jokers.limit);
+	fn numbers(stage: &Game) -> [f64; 8] {
+		let (r, slots, size) = (&stage.run, stage.areas.limits.jokers.limit, stage.areas.hand.limit.limit);
 		let tarots = stage.history.consumable_usage_tarot;
-		[r.dollars, tarots, r.probabilities, r.hands_played, r.skips, r.starting_deck_size, slots]
+		[r.dollars, tarots, r.probabilities, r.hands_played, r.skips, r.starting_deck_size, slots, size]
 	}
 
 	fn held(stage: &Game) -> Option<impl Iterator<Item = Kind> + '_> {
@@ -229,14 +265,14 @@ impl Build {
 		counts.then(|| stage.areas.consumables.iter().map(|c| c.kind))
 	}
 
-	/// The build on `stage`; it shares its cards with one of those `known`, if they are the same.
-	fn on<'a>(stage: &Game, known: impl Iterator<Item = &'a Known>) -> Build {
-		let a = &stage.areas;
-		let (all, n) = (|| a.deck.iter().chain(&a.hand.cards), a.deck.len() + a.hand.cards.len());
-		let deck = known.map(|k| &k.build.cards).find(|c| c.len() == n && c.iter().eq(all()));
+	/// The build on `stage` with its `cards`; it shares them, and its jokers, with one of those `known`, if they are the same.
+	fn on(stage: &Game, cards: &Cards, known: &Memo) -> Build {
+		let builds = || known.0.iter().rev().map(|(_, k)| &k.build);
+		let deck = builds().map(|b| &b.cards).find(|c| ***c == *cards);
+		let jokers = builds().map(|b| &b.jokers).find(|j| ***j == stage.areas.jokers);
 		Build {
-			cards: deck.map_or_else(|| Arc::new(all().copied().collect()), Arc::clone),
-			jokers: a.jokers.clone(),
+			cards: deck.map_or_else(|| Arc::new(cards.clone()), Arc::clone),
+			jokers: jokers.map_or_else(|| Arc::new(stage.areas.jokers.clone()), Arc::clone),
 			held: Build::held(stage).map(Iterator::collect),
 			hands: stage.hands,
 			round: stage.round,
@@ -244,11 +280,8 @@ impl Build {
 		}
 	}
 
-	/// The hand whose level alone sets `stage` apart, whatever its cards are, nothing if they are the same.
+	/// The hand whose level alone sets `stage` apart, whatever its cards and jokers are, nothing if all are the same.
 	fn alike(&self, stage: &Game) -> Option<Option<HandType>> {
-		if self.jokers != stage.areas.jokers {
-			return None;
-		}
 		let mut hands = HandType::ALL.into_iter().filter(|&h| self.hands[h] != stage.hands[h]);
 		let hand = hands.next();
 		let like = hands.next().is_none()
@@ -261,11 +294,6 @@ impl Build {
 			};
 		like.then_some(hand)
 	}
-
-	fn has_cards_of(&self, stage: &Game) -> bool {
-		let a = &stage.areas;
-		self.cards.len() == a.deck.len() + a.hand.cards.len() && self.cards.iter().eq(a.deck.iter().chain(&a.hand.cards))
-	}
 }
 
 /// Jokers that count the cards in hand while others score, or have them score.
@@ -273,14 +301,68 @@ const COUNT_HELD: [Joker; 6] =
 	[Joker::Baron, Joker::ShootTheMoon, Joker::RaisedFist, Joker::Blackboard, Joker::ReservedParking, Joker::Splash];
 /// Jokers that count what the cards of the whole deck are.
 const COUNT_DECK: [Joker; 3] = [Joker::SteelJoker, Joker::Stone, Joker::DriversLicense];
+/// Jokers that count the hands or the discards that are left.
+const COUNT_TURNS: [Joker; 4] = [Joker::Dusk, Joker::Acrobat, Joker::Banner, Joker::MysticSummit];
+/// Jokers that never change what a hand scores but by the cards in hand, the hands and the discards they give.
+const IDLE: [Joker; 38] = [
+	Joker::Juggler,
+	Joker::Drunkard,
+	Joker::MerryAndy,
+	Joker::Troubadour,
+	Joker::TurtleBean,
+	Joker::CreditCard,
+	Joker::Marble,
+	Joker::J8Ball,
+	Joker::Chaos,
+	Joker::DelayedGrat,
+	Joker::Egg,
+	Joker::Burglar,
+	Joker::SixthSense,
+	Joker::Faceless,
+	Joker::Superposition,
+	Joker::Seance,
+	Joker::RiffRaff,
+	Joker::Vagabond,
+	Joker::Cloud9,
+	Joker::Rocket,
+	Joker::Luchador,
+	Joker::Gift,
+	Joker::Mail,
+	Joker::ToTheMoon,
+	Joker::Hallucination,
+	Joker::Golden,
+	Joker::DietCola,
+	Joker::Trading,
+	Joker::MrBones,
+	Joker::Certificate,
+	Joker::RingMaster,
+	Joker::Invisible,
+	Joker::Satellite,
+	Joker::Cartomancer,
+	Joker::Astronomer,
+	Joker::Burnt,
+	Joker::Chicot,
+	Joker::Perkeo,
+];
+/// Hands a round takes by and large, as far as jokers go that lose something with every one.
+const TAKEN: usize = 3;
 
-/// A build with its typical scores, those against a boss that debuffs cards or hands, and its power against the `blinds`.
+/// A build with its typical scores, those of the blinds ahead that find it in another state than the one before, those against a
+/// boss that debuffs cards, hands or jokers in every way that is looked at, and its power against the `blinds`.
 struct Known {
 	build: Arc<Build>,
 	typical: Typical,
-	opposed: Option<(BlindKind, Typical)>,
+	later: Vec<(usize, Typical)>,
+	opposed: Option<(BlindKind, Vec<Typical>)>,
 	blinds: [Ahead; AHEAD],
+	/// See [`Way::hands`].
+	hands: usize,
 	power: Power,
+}
+
+/// What the scores `t` of a build tell of one that differs from it in the level of `hand` at most.
+fn near(t: &Typical, hand: Option<HandType>) -> Near<'_> {
+	hand.map_or(Near::Same(t), |hand| Near::Level(t, hand))
 }
 
 /// The builds looked at lately, each with the decisions taken since it was last asked for. An action changes one thing, so
@@ -300,12 +382,24 @@ impl Memo {
 		});
 	}
 
-	/// The build on `stage`, best of all rated against `blinds`; else one that differs in the level of the hand returned
-	/// with it.
-	fn find(&mut self, stage: &Game, blinds: &[Ahead; AHEAD]) -> Option<(Arc<Known>, Option<HandType>)> {
+	/// The build on `stage` with its `cards`, best of all rated against `blinds`; else one that differs in the level of the hand
+	/// returned with it.
+	fn find(&mut self, stage: &Game, cards: &Cards, blinds: &[Ahead; AHEAD]) -> Option<(Arc<Known>, Option<HandType>)> {
 		let mut best: Option<(u8, usize, Option<HandType>)> = None;
+		// Most of them share their jokers.
+		let mut jokers: Option<(*const Vec<Card>, bool)> = None;
 		for (i, (_, k)) in self.0.iter().enumerate().rev() {
-			let Some(hand) = k.build.alike(stage).filter(|_| k.build.has_cards_of(stage)) else { continue };
+			if *k.build.cards != *cards {
+				continue;
+			}
+			let held = Arc::as_ptr(&k.build.jokers);
+			if jokers.is_none_or(|j| j.0 != held) {
+				jokers = Some((held, *k.build.jokers == stage.areas.jokers));
+			}
+			if jokers.is_some_and(|j| !j.1) {
+				continue;
+			}
+			let Some(hand) = k.build.alike(stage) else { continue };
 			let fits = match hand {
 				None if k.blinds == *blinds => 2,
 				None => 1,
@@ -338,23 +432,79 @@ pub fn place(g: &Game) -> usize {
 	((g.run.ante - 1) * 3 + facing(g).index() as i32).clamp(0, PLACES as i32 - 1) as usize
 }
 
+/// Whether the joker `c` does not perish before the blind `k` rounds from now.
+fn lasts(c: &Card, k: usize) -> bool {
+	!c.core.debuff && !matches!(c.ability.sticker, Some(Sticker::Perishable { tally }) if tally <= k as f64)
+}
+
+/// The hands, the discards and the cards in hand that the joker `c` gives a round.
+fn gives(c: &Card) -> [f64; 3] {
+	match c.joker() {
+		Some(Joker::Juggler) => [0.0, 0.0, 1.0],
+		Some(Joker::Drunkard) => [0.0, 1.0, 0.0],
+		Some(Joker::MerryAndy) => [0.0, 3.0, -1.0],
+		Some(Joker::Troubadour) => [-1.0, 0.0, 2.0],
+		Some(Joker::Stuntman) => [0.0, 0.0, -2.0],
+		Some(Joker::TurtleBean) => [0.0, 0.0, c.ability.extra],
+		_ => [0.0; 3],
+	}
+}
+
+/// How many jokers act as Burglar when the blind `k` rounds from now begins, which gives up all discards for three more hands.
+/// Those that copy others are put to copy the first there is of the jokers that act then (see [`pose`]).
+fn burglars(g: &Game, k: usize) -> usize {
+	let active = |j: Joker| g.areas.jokers.iter().filter(|c| c.is_joker(j) && lasts(c, k)).count();
+	let own = active(Joker::Burglar);
+	let first = || acting(g, Action::SelectBlind).into_iter().find(|&j| active(j) > 0);
+	if own > 0 && first() == Some(Joker::Burglar) {
+		own + active(Joker::Blueprint) + active(Joker::Brainstorm)
+	} else {
+		own
+	}
+}
+
 /// The blinds from the next one on, as far as the player knows them.
 fn upcoming(g: &Game) -> [Ahead; AHEAD] {
 	const BASE: [f64; 8] = [300.0, 1000.0, 3200.0, 9000.0, 25000.0, 60000.0, 110_000.0, 200_000.0];
 	let first = facing(g).index();
-	let (hands, discards) = (g.round.base_hands, g.round.base_discards);
-	let size = g.areas.hand.limit.limit;
-	let chicot = g.areas.jokers.iter().any(|c| c.is_active_joker(Joker::Chicot));
+	// What jokers give that have perished or worn off by then.
+	let lost = |k: usize| {
+		let mut lost = [0.0; 3];
+		for c in g.areas.jokers.iter().filter(|c| !c.core.debuff) {
+			let gone = match c.joker() {
+				_ if !lasts(c, k) => gives(c),
+				Some(Joker::TurtleBean) => [0.0, 0.0, c.ability.extra.min(k as f64)],
+				_ => continue,
+			};
+			lost.iter_mut().zip(gone).for_each(|(l, g)| *l += g);
+		}
+		lost
+	};
+	// The size of a hand, and the cards more that Juggle Tag brings the next round alone.
+	let (round, juggled) = (g.flow.phase == Phase::Round, g.round.temp_handsize.unwrap_or(0.0));
+	let taken = f64::from(u8::from(round && g.blind.active(BlindKind::Manacle)));
+	let disabled = round && g.blind.disabled;
+	let size = g.areas.hand.limit.limit - juggled + taken;
+	let tags = g.tags.held.iter().filter(|t| t.kind == TagKind::Juggle).count();
+	let more = if round { juggled } else { 3.0 * tags as f64 };
 	std::array::from_fn(|k| {
+		let [fewer, spent, smaller] = lost(k);
+		let (hands, discards) = (g.round.base_hands - fewer, g.round.base_discards - spent);
+		let size = size - smaller + if k == 0 { more } else { 0.0 };
+		let chicot = g.areas.jokers.iter().any(|c| c.is_joker(Joker::Chicot) && lasts(c, k));
+		let burglars = burglars(g, k);
 		let (ante, slot) = (g.run.ante + ((first + k) / 3) as i32, BlindSlot::ALL[(first + k) % 3]);
 		let base = match usize::try_from(ante - 1) {
 			Ok(ante) => BASE.get(ante).copied().unwrap_or(0.0),
 			Err(_) => 100.0,
 		};
 		let chips = base * g.setup.starting_params.ante_scaling;
-		let known = (ante == g.run.ante && !(chicot && slot == BlindSlot::Boss)).then(|| g.blind_select.kind(slot));
-		let mult = known.map_or([1.0, 1.5, 2.0][slot.index()], |b| b.def().mult);
-		let boss = known.filter(|b| b.is_boss());
+		let known = (ante == g.run.ante).then(|| g.blind_select.kind(slot));
+		// Chicot has a boss ask for no more than others do, and otherwise do nothing.
+		let mult = known.map_or([1.0, 1.5, 2.0][slot.index()], |b| if chicot { b.def().mult.min(2.0) } else { b.def().mult });
+		let boss = known.filter(|b| b.is_boss() && !chicot && !(k == 0 && disabled));
+		// The Water has taken the discards before Burglar does, and gives them back.
+		let kept = chicot && known == Some(BlindKind::Water);
 		let next = if k == 0 {
 			(g.round.bonus_next_hands, g.round.bonus_discards)
 		} else {
@@ -362,12 +512,13 @@ fn upcoming(g: &Game) -> [Ahead; AHEAD] {
 		};
 		Ahead {
 			chips: (chips * mult) as f32,
-			hands: if boss == Some(BlindKind::Needle) {
-				1
-			} else {
-				(hands + next.0).max(1.0) as usize
-			},
-			discards: if boss == Some(BlindKind::Water) {
+			hands: 3 * burglars
+				+ if boss == Some(BlindKind::Needle) {
+					1
+				} else {
+					(hands + next.0).max(1.0) as usize
+				},
+			discards: if boss == Some(BlindKind::Water) || burglars > 0 && !kept {
 				0
 			} else {
 				(discards + next.1).max(0.0) as usize
@@ -399,26 +550,41 @@ fn set_stage<'a>(g: &Game, stage: &'a mut Option<Game>) -> &'a mut Game {
 		c.times_played = 0;
 	}
 	let n = a.deck.len();
-	let held = 8.min(n);
-	// Evenly over the deck, from the back so that the places stay valid.
-	for k in (0..held).rev() {
-		let c = a.deck.remove(k * n / held);
-		a.hand.cards.push(c);
+	if n < 16 {
+		// Evenly over the deck, from the back so that the places stay valid.
+		let held = 8.min(n);
+		for k in (0..held).rev() {
+			let c = a.deck.remove(k * n / held);
+			a.hand.cards.push(c);
+		}
+	} else {
+		// Evenly over the ranks, from the lowest to the kings, for what looks at the cards held. The last of them make room for
+		// those that are played: what stays is mixed all the same.
+		let mut order: Vec<usize> = (0..n).collect();
+		order.sort_by_key(|&i| (a.deck[i].effective_rank(), i));
+		let mut held = [4, 7, 0, 5, 2, 6, 1, 3].map(|k| order[(k * n * 10 + 38) / 77]);
+		a.hand.cards.extend(held.iter().map(|&i| a.deck[i]));
+		held.sort_unstable();
+		for i in held.into_iter().rev() {
+			a.deck.remove(i);
+		}
 	}
 	s.flow.phase = Phase::Round;
 	s.flow.state = State::SelectingHand;
 	s.blind = Blind::default();
 	s.round.chips = 0.0;
-	s.round.hands_left = s.round.base_hands.max(1.0);
-	s.round.discards_left = s.round.base_discards;
+	let burglars = burglars(g, 0);
+	s.round.hands_left = s.round.base_hands.max(1.0) + 3.0 * burglars as f64;
+	s.round.discards_left = if burglars > 0 { 0.0 } else { s.round.base_discards };
 	s.round.hands_played = 0.0;
 	s.round.discards_used = 0.0;
-	level_out(s);
+	level_out(s, g.flow.phase == Phase::Round);
 	s
 }
 
-/// Sets what changes with every blind, but counts for nothing with the jokers on the stage `s`, to the same as ever.
-fn level_out(s: &mut Game) {
+/// Sets what changes with every blind, but counts for nothing with the jokers on the stage `s`, to the same as ever. Hands
+/// have been played before only in a `round` at play: a blind to come begins with none.
+fn level_out(s: &mut Game, round: bool) {
 	use Joker as J;
 	let held = [
 		&[J::Bull, J::Bootstraps][..],
@@ -449,16 +615,13 @@ fn level_out(s: &mut Game) {
 	level(&mut s.areas.limits.jokers.limit, slots, 5.0);
 	for h in s.hands.iter_mut() {
 		level(&mut h.played, plays, 0.0);
-		level(&mut h.played_this_round, repeats, 0.0);
+		level(&mut h.played_this_round, repeats && round, 0.0);
 	}
 	for c in &mut s.areas.jokers {
 		let core = &mut c.core;
 		(core.base_cost, core.extra_cost, core.cost, c.ability.extra_value) = (0.0, 0.0, 0.0, 0.0);
 		level(&mut core.sell_cost, sales, 0.0);
 		level(&mut core.hands_played_at_create, hands, 0.0);
-		if let Some(Sticker::Perishable { tally }) = &mut c.ability.sticker {
-			*tally = tally.min(1.0);
-		}
 	}
 	let r = &mut s.round;
 	if !idol {
@@ -478,22 +641,148 @@ fn typical(g: &Game, desk: &mut Desk, luck: &PseudoRandom) -> Typical {
 	Typical::new(stage, luck, &mut desk.work.scratch)
 }
 
-/// Whether `boss` changes what hands score.
-fn bends(boss: BlindKind) -> bool {
+/// Whether the joker `c` can count for more in some of the blinds ahead than in others.
+fn fades(c: &Card) -> bool {
+	use Joker as J;
+	let Some(j) = c.joker().filter(|_| !c.core.debuff) else { return false };
+	let wears = [J::Popcorn, J::IceCream, J::Selzer, J::TurtleBean, J::GrosMichel, J::Campfire, J::HitTheRoad, J::CardSharp];
+	let perishes = matches!(c.ability.sticker, Some(Sticker::Perishable { .. }));
+	perishes || wears.contains(&j) || COUNT_TURNS.contains(&j)
+}
+
+/// The way of a build through the `blinds` ahead, the next of which is the `first` of its ante.
+#[derive(Clone, Copy)]
+struct Way<'b> {
+	blinds: &'b [Ahead; AHEAD],
+	first: usize,
+	/// The hands that the next one takes, as far as jokers wear off with them.
+	hands: usize,
+	/// Whether something counts the cards that stay in hand, or there can be too few of them for a play of five.
+	held: bool,
+}
+
+impl<'b> Way<'b> {
+	fn new(g: &Game, blinds: &'b [Ahead; AHEAD]) -> Way<'b> {
+		let hands = if g.flow.phase == Phase::Round { g.round.hands_left.max(1.0) as usize } else { blinds[0].hands };
+		let a = &g.areas;
+		let steel = |c: &PlayingCard| c.enhancement == Enhancement::Steel;
+		let held = a.jokers.iter().any(|c| COUNT_HELD.iter().any(|&j| c.is_active_joker(j)))
+			|| blinds.iter().any(|b| b.size < 5)
+			|| a.deck.iter().chain(&a.hand.cards).chain(&a.play).chain(&a.discard).any(steel);
+		Way { blinds, first: facing(g).index(), hands: TAKEN.min(hands), held }
+	}
+
+	/// Whether all blinds meet the `stage` as it is.
+	fn is_steady(&self, stage: &Game) -> bool {
+		let a = &stage.areas;
+		!a.jokers.iter().any(fades) && !(self.held && self.blinds.iter().any(|b| b.size as f64 != a.hand.limit.limit))
+	}
+
+	/// Takes the `stage` from the blind before to the `k`th: with the round between them jokers wear off and then perish, and
+	/// what counts the cards in hand, the hands and the discards finds those of this blind. Returns whether hands can score
+	/// otherwise by that.
+	fn step(&self, stage: &mut Game, k: usize) -> bool {
+		use Joker as J;
+		let mut changed = false;
+		if k > 0 {
+			let hands = if k == 1 { self.hands } else { TAKEN.min(self.blinds[k - 1].hands) } as f64;
+			let after_boss = (self.first + k) % 3 == 0;
+			for h in stage.hands.iter_mut().filter(|h| h.played_this_round > 0.0) {
+				(h.played_this_round, changed) = (0.0, true);
+			}
+			let (mut slots, mut odds) = (0.0, stage.run.probabilities);
+			stage.areas.jokers.retain_mut(|c| {
+				let Some(j) = c.joker().filter(|_| !c.core.debuff) else { return true };
+				let was = (c.ability.mult, c.ability.chips, c.ability.x_mult);
+				let a = &mut c.ability;
+				// What is left of one that comes to its end some day.
+				let left = match j {
+					J::Popcorn => {
+						a.mult -= 4.0;
+						a.mult
+					}
+					J::IceCream => {
+						a.chips -= 5.0 * hands;
+						a.chips
+					}
+					J::Selzer => {
+						a.extra -= hands;
+						a.extra
+					}
+					J::TurtleBean => {
+						a.extra -= 1.0;
+						a.extra
+					}
+					// It counts as long as it is more likely than not to be there still.
+					J::GrosMichel => {
+						a.extra -= (1.0 - odds / 6.0).max(1e-9).ln();
+						std::f64::consts::LN_2 - a.extra
+					}
+					_ => f64::INFINITY,
+				};
+				if j == J::HitTheRoad || j == J::Campfire && after_boss {
+					a.x_mult = 1.0;
+				}
+				let gone = left <= 0.0;
+				if let Some(Sticker::Perishable { tally }) = a.sticker.as_mut().filter(|_| !gone) {
+					*tally -= 1.0;
+					c.core.debuff = *tally <= 0.0;
+				}
+				let negative = c.core.edition == Some(Edition::Negative);
+				if c.core.debuff || gone {
+					changed |= gone || !IDLE.contains(&j) || !negative && c.core.edition.is_some();
+					odds *= if j == J::Oops { 0.5 } else { 1.0 };
+					slots += f64::from(u8::from(gone && negative));
+				}
+				changed |= was != (c.ability.mult, c.ability.chips, c.ability.x_mult);
+				!gone
+			});
+			stage.areas.limits.jokers.limit -= slots;
+			stage.run.probabilities = odds;
+		}
+		let (limit, size) = (&mut stage.areas.hand.limit, self.blinds[k].size as f64);
+		if self.held && limit.limit != size {
+			limit.change(size - limit.limit);
+			changed = true;
+		}
+		if stage.areas.jokers.iter().any(|c| COUNT_TURNS.iter().any(|&j| c.is_active_joker(j))) {
+			let turns = (self.blinds[k].hands as f64, self.blinds[k].discards as f64);
+			let round = &mut stage.round;
+			changed |= turns != (round.hands_left, round.discards_left);
+			(round.hands_left, round.discards_left) = turns;
+		}
+		changed
+	}
+
+	/// Takes the `stage` from the next blind to the `at`th.
+	fn walk(&self, stage: &mut Game, at: usize) {
+		for k in 0..=at {
+			self.step(stage, k);
+		}
+	}
+}
+
+/// Whether `boss` changes what hands score with `jokers`.
+fn bends(boss: BlindKind, jokers: &[Card]) -> bool {
 	use BlindKind as B;
-	matches!(
-		boss,
+	match boss {
 		B::Arm
-			| B::Flint
-			| B::Club
-			| B::Goad
-			| B::Head
-			| B::Window
-			| B::Plant
-			| B::Pillar
-			| B::FinalLeaf
-			| B::FinalHeart
-	)
+		| B::Flint
+		| B::Club
+		| B::Goad
+		| B::Head
+		| B::Window
+		| B::Plant
+		| B::Pillar
+		| B::FinalLeaf
+		| B::FinalHeart => true,
+		// Every play is of five cards then.
+		B::Psychic => {
+			let counts = |c: &Card| COUNT_HELD.iter().chain(&[Joker::Half, Joker::Square]).any(|&j| c.is_active_joker(j));
+			jokers.iter().any(counts)
+		}
+		_ => false,
+	}
 }
 
 /// Sets `stage` against `boss`: the cards it debuffs are.
@@ -523,43 +812,66 @@ fn oppose(stage: &mut Game, boss: BlindKind) {
 fn power(g: &Game, player: &Player, desk: &mut Desk, luck: &PseudoRandom) -> (Power, Typical) {
 	let blinds = upcoming(g);
 	let stage = set_stage(g, &mut desk.stage);
-	let near = desk.memo.find(stage, &blinds);
-	if let Some((known, None)) = &near
+	desk.cards.set(stage);
+	let found = desk.memo.find(stage, &desk.cards, &blinds);
+	let way = Way::new(g, &blinds);
+	if let Some((known, None)) = &found
 		&& known.blinds == blinds
+		&& (known.later.is_empty() || known.hands == way.hands)
 	{
 		return (known.power, known.typical);
 	}
-	let scores = |stage: &Game, of: &dyn Fn(&Known) -> Option<&Typical>, scratch: &mut Scratch| {
-		match near.as_ref().and_then(|(k, hand)| Some((of(k)?, *hand))) {
-			Some((t, None)) => *t,
-			known => Typical::work_out(stage, luck, scratch, known.and_then(|(t, hand)| Some((t, hand?)))),
-		}
-	};
-	let build = match &near {
+	let build = match &found {
 		Some((k, None)) => Arc::clone(&k.build),
-		_ => Arc::new(Build::on(stage, desk.memo.0.iter().map(|(_, k)| &**k))),
+		_ => Arc::new(Build::on(stage, &desk.cards, &desk.memo)),
 	};
-	let typical = scores(stage, &|k| Some(&k.typical), &mut desk.work.scratch);
-	let (mut ahead, mut opposed) = ([1.0; AHEAD], None);
-	let levels = rate(player, stage, &typical, &blinds, &mut ahead);
-	for (blind, ahead) in blinds.iter().zip(&mut ahead) {
-		let Some(boss) = blind.boss.filter(|&b| bends(b)) else { continue };
+	let known = found.as_ref().map(|(k, hand)| near(&k.typical, *hand));
+	let typical = Typical::work_out(stage, luck, &mut desk.work.scratch, known);
+	let (mut ahead, mut later, mut opposed) = ([1.0; AHEAD], Vec::new(), None);
+	// Where the build changes on the way, every blind meets it as it is by then.
+	let steady = way.is_steady(stage);
+	let levels = rate(player, stage, &typical, &blinds[..if steady { AHEAD } else { 0 }], &mut ahead);
+	// What is known of a build on its way to other blinds tells nothing of this one, unless it stays the same all along.
+	let found = found.filter(|(k, _)| steady || k.blinds == blinds && k.hands == way.hands);
+	if !steady {
+		let mut t = typical;
+		for k in 0..AHEAD {
+			if way.step(stage, k) {
+				let known = found.as_ref().and_then(|(known, hand)| Some(near(&known.later.iter().find(|l| l.0 == k)?.1, *hand)));
+				t = Typical::work_out(stage, luck, &mut desk.work.scratch, known);
+				later.push((k, t));
+			}
+			rate(player, stage, &t, &blinds[k..=k], &mut ahead[k..=k]);
+		}
+	}
+	for (k, blind) in blinds.iter().enumerate() {
+		let Some(boss) = blind.boss.filter(|&b| bends(b, &g.areas.jokers)) else { continue };
+		let known = |way: usize| {
+			let (k, hand) = found.as_ref()?;
+			let (_, ways) = k.opposed.as_ref().filter(|o| o.0 == boss)?;
+			ways.get(way).map(|t| near(t, *hand))
+		};
 		if matches!(boss, BlindKind::FinalHeart | BlindKind::FinalLeaf) {
-			*ahead = against(g, boss, blind, player, desk, luck).0;
+			let (chance, _, ways) = against(g, boss, k, &blinds, player, desk, luck, &known);
+			(ahead[k], opposed) = (chance, Some((boss, ways)));
 			continue;
 		}
 		let stage = set_stage(g, &mut desk.stage);
+		way.walk(stage, k);
 		oppose(stage, boss);
-		let t = scores(stage, &|k| k.opposed.as_ref().filter(|o| o.0 == boss).map(|o| &o.1), &mut desk.work.scratch);
-		rate(player, stage, &t, std::slice::from_ref(blind), std::slice::from_mut(ahead));
-		opposed = Some((boss, t));
+		let t = Typical::work_out(stage, luck, &mut desk.work.scratch, known(0));
+		rate(player, stage, &t, &blinds[k..=k], &mut ahead[k..=k]);
+		opposed = Some((boss, vec![t]));
 	}
 	let power = Power { levels, ahead };
+	let hands = way.hands;
 	let known = Known {
 		build,
 		typical,
+		later,
 		opposed,
 		blinds,
+		hands,
 		power,
 	};
 	desk.memo.0.push((0, Arc::new(known)));
@@ -568,26 +880,40 @@ fn power(g: &Game, player: &Player, desk: &mut Desk, luck: &PseudoRandom) -> (Po
 
 /// The chances against `blinds` with the deck of `stage` and the typical scores `t`.
 fn rate(player: &Player, stage: &mut Game, t: &Typical, blinds: &[Ahead], ahead: &mut [f32]) -> [f32; LEVELS] {
+	let kept = stage.areas.deck.len();
 	stage.areas.deck.append(&mut stage.areas.hand.cards);
-	player.ahead(stage, t, blinds, ahead)
+	let levels = player.ahead(stage, t, blinds, ahead);
+	let a = &mut stage.areas;
+	a.hand.cards.extend(a.deck.drain(kept..));
+	levels
 }
 
-/// The chance of the build of `g` to clear the `blind` of a last `boss` that looks at the jokers. The debuff of Verdant Leaf
-/// ends when a joker is sold: also the joker to sell, if that is the better way.
-fn against(
+/// The chance of the build of `g` to clear the `at`th of the `blinds`, that of a last `boss` that looks at the jokers. The
+/// debuff of Verdant Leaf ends when a joker is sold: also the joker to sell, if that is the better way. With them the typical
+/// scores in every way that is looked at, one after another: what is `known` of each tells them.
+#[expect(clippy::too_many_arguments)]
+fn against<'k>(
 	g: &Game,
 	boss: BlindKind,
-	blind: &Ahead,
+	at: usize,
+	blinds: &[Ahead; AHEAD],
 	player: &Player,
 	desk: &mut Desk,
 	luck: &PseudoRandom,
-) -> (f32, Option<usize>) {
-	let jokers = &g.areas.jokers;
+	known: &dyn Fn(usize) -> Option<Near<'k>>,
+) -> (f32, Option<usize>, Vec<Typical>) {
+	let (blind, way) = (&blinds[at], Way::new(g, blinds));
+	let mut met = None;
+	way.walk(set_stage(g, &mut met), at);
+	let jokers = &met.expect("the stage is set").areas.jokers;
+	let mut ways = Vec::with_capacity(jokers.len() + 1);
 	// How strong the build is, all in one number, and the chance it has, changed by `set`.
 	let mut tried = |set: &dyn Fn(&mut Game), blind: &Ahead| -> (f32, f32) {
 		let stage = set_stage(g, &mut desk.stage);
+		way.walk(stage, at);
 		set(stage);
-		let t = Typical::new(stage, luck, &mut desk.work.scratch);
+		let t = Typical::work_out(stage, luck, &mut desk.work.scratch, known(ways.len()));
+		ways.push(t);
 		let mut chance = [0.0];
 		rate(player, stage, &t, std::slice::from_ref(blind), &mut chance);
 		(t.total(), chance[0])
@@ -608,7 +934,7 @@ fn against(
 			0 => without(None),
 			n => open.into_iter().map(|k| without(Some(k))).sum::<f32>() / n as f32,
 		};
-		return (chance, None);
+		return (chance, None, ways);
 	}
 	let (mut best, mut sale) = (tried(&|stage| oppose(stage, boss), blind), None);
 	if boss == BlindKind::FinalLeaf {
@@ -623,7 +949,7 @@ fn against(
 			}
 		}
 	}
-	(best.1, sale)
+	(best.1, sale, ways)
 }
 
 /// Jokers that multiply go after those that add; Ceremonial Dagger goes last, where it has no neighbour to destroy.
@@ -706,7 +1032,27 @@ fn arrange(g: &mut Game, before: &[u32], desk: &mut Desk) {
 			order = only;
 		}
 	}
+	spare(g, &mut order);
 	put_in_order(g, &order);
+}
+
+/// The jokers that act as the player takes `action`, as far as there is room for what they make; what brings the most first.
+fn acting(g: &Game, action: Action) -> Vec<Joker> {
+	let a = &g.areas;
+	let slots = a.limits.consumables.limit - a.consumables.len() as f64;
+	let seats = a.limits.jokers.limit - a.jokers.len() as f64;
+	let all: &[(bool, Joker)] = match action {
+		Action::SelectBlind => &[
+			(seats >= 3.0, Joker::RiffRaff),
+			(true, Joker::Burglar),
+			(slots >= 2.0, Joker::Cartomancer),
+			(true, Joker::Certificate),
+		],
+		Action::OpenBooster(_) => &[(slots >= 1.0, Joker::Hallucination)],
+		Action::EndShop => &[(!a.consumables.is_empty(), Joker::Perkeo)],
+		_ => &[],
+	};
+	all.iter().filter(|x| x.0).map(|x| x.1).collect()
 }
 
 /// What a consumable would be used on.
@@ -716,11 +1062,16 @@ enum Target {
 	Copy { from: usize, to: usize },
 }
 
-/// Target sets worth offering for a consumable of `kind`, at most four.
-fn targets(g: &Game, kind: Kind, t: &Typical) -> Vec<Target> {
+/// What each card in hand is worth to the deck, and what it gains with a rank more.
+struct Worths {
+	cards: Vec<f32>,
+	gains: Vec<f32>,
+}
+
+fn worths(g: &Game, t: &Typical) -> Worths {
 	let hand = &g.areas.hand.cards;
 	let smeared = g.areas.eval_flags().smeared;
-	// What it changes stays, and so counts among all cards, those of this round discarded unseen included.
+	// What a consumable changes stays, and so counts among all cards, those of this round discarded unseen included.
 	let deck: Vec<&PlayingCard> = g.areas.deck.iter().chain(hand).chain(&g.areas.discard).collect();
 	let share = |s: Suit| {
 		deck.iter().filter(|c| c.is_suit(s, SuitTest::Flush, smeared)).count() as f32 / deck.len().max(1) as f32
@@ -743,12 +1094,30 @@ fn targets(g: &Game, kind: Kind, t: &Typical) -> Vec<Target> {
 			+ if c.core.edition.is_some() { 1.0 } else { 0.0 }
 			+ if c.seal.is_some() { 0.5 } else { 0.0 }
 	};
+	let gain = |c: &PlayingCard| -> f32 {
+		let r = c.effective_rank().map_or(0, |r| r.id());
+		Rank::ALL
+			.into_iter()
+			.find(|q| q.id() == r + 1)
+			.zip(c.effective_rank())
+			.map_or(-1.0, |(up, now)| rank_worth(up) - rank_worth(now))
+	};
+	Worths {
+		cards: hand.iter().map(worth).collect(),
+		gains: hand.iter().map(gain).collect(),
+	}
+}
+
+/// Target sets worth offering for a consumable of `kind`, at most four.
+fn targets(g: &Game, kind: Kind, worths: &Worths) -> Vec<Target> {
+	let hand = &g.areas.hand.cards;
+	let smeared = g.areas.eval_flags().smeared;
 	let mut order: Vec<(f32, usize)> = hand
 		.iter()
 		.enumerate()
 		.take(CardMask::CAPACITY)
 		.filter(|(_, c)| !c.core.face_down)
-		.map(|(i, c)| (worth(c), i))
+		.map(|(i, _)| (worths.cards[i], i))
 		.collect();
 	order.sort_by(|a, b| b.0.total_cmp(&a.0));
 	let best = |keep: &dyn Fn(&PlayingCard) -> bool| -> Vec<usize> {
@@ -791,16 +1160,8 @@ fn targets(g: &Game, kind: Kind, t: &Typical) -> Vec<Target> {
 		Kind::Tarot(Tarot::Tower) => sets(&low, &ones[..3]),
 		Kind::Tarot(Tarot::HangedMan) => sets(&low, &twos),
 		Kind::Tarot(Tarot::Strength) => {
-			let gain = |i: usize| -> f32 {
-				let r = hand[i].effective_rank().map_or(0, |r| r.id());
-				Rank::ALL
-					.into_iter()
-					.find(|q| q.id() == r + 1)
-					.zip(hand[i].effective_rank())
-					.map_or(-1.0, |(up, now)| rank_worth(up) - rank_worth(now))
-			};
 			let mut up: Vec<usize> = order.iter().map(|&(_, i)| i).collect();
-			up.sort_by(|&a, &b| gain(b).total_cmp(&gain(a)));
+			up.sort_by(|&a, &b| worths.gains[b].total_cmp(&worths.gains[a]));
 			sets(&up, &twos)
 		}
 		Kind::Tarot(Tarot::Death) => {
@@ -815,12 +1176,7 @@ fn targets(g: &Game, kind: Kind, t: &Typical) -> Vec<Target> {
 				.collect()
 		}
 		Kind::Tarot(tarot @ (Tarot::Star | Tarot::Moon | Tarot::Sun | Tarot::World)) => {
-			let suit = match tarot {
-				Tarot::Star => Suit::Diamonds,
-				Tarot::Moon => Suit::Clubs,
-				Tarot::Sun => Suit::Hearts,
-				_ => Suit::Spades,
-			};
+			let suit = suit_of(tarot);
 			let other = best(&|c| !c.is_suit(suit, SuitTest::Flush, smeared));
 			match other.len() {
 				0 => sets(&low, &ones[..1]),
@@ -841,6 +1197,53 @@ fn targets(g: &Game, kind: Kind, t: &Typical) -> Vec<Target> {
 		Kind::Spectral(Spectral::Cryptid) => sets(&best(&|_| true), &ones),
 		_ => Vec::new(),
 	}
+}
+
+/// The suit that The Star, The Moon, The Sun or The World gives cards.
+fn suit_of(tarot: Tarot) -> Suit {
+	match tarot {
+		Tarot::Star => Suit::Diamonds,
+		Tarot::Moon => Suit::Clubs,
+		Tarot::Sun => Suit::Hearts,
+		_ => Suit::Spades,
+	}
+}
+
+/// All target sets for a consumable of `kind` that can make a play score more at once, each with what the deck gains by it.
+fn all_targets(g: &Game, kind: Kind, worths: &Worths) -> Vec<(Target, f32)> {
+	let hand = &g.areas.hand.cards;
+	let smeared = g.areas.eval_flags().smeared;
+	let seen: Vec<usize> = (0..hand.len().min(SPAN)).filter(|&i| !hand[i].core.face_down).collect();
+	let mut out = Vec::new();
+	// Every set of so many of the cards `from`, by the sum of what each brings.
+	let mut sets = |from: &[usize], sizes: std::ops::RangeInclusive<usize>, brings: &dyn Fn(usize) -> f32| {
+		for m in 1u32..1 << from.len() {
+			if sizes.contains(&(m.count_ones() as usize)) {
+				let picked = from.iter().enumerate().filter(|(k, _)| m >> k & 1 == 1);
+				let (set, sum) = picked.fold((0, 0.0), |(set, sum), (_, &i)| (set | 1 << i, sum + brings(i)));
+				out.push((Target::Cards(CardMask::from_bits(set)), sum));
+			}
+		}
+	};
+	let card = |i: usize| worths.cards[i];
+	match kind {
+		Kind::Tarot(Tarot::Empress | Tarot::Heirophant) => sets(&seen, 2..=2, &card),
+		Kind::Tarot(Tarot::Lovers | Tarot::Chariot | Tarot::Justice) => sets(&seen, 1..=1, &card),
+		Kind::Tarot(Tarot::Tower) => sets(&seen, 1..=1, &|i| -card(i)),
+		Kind::Tarot(Tarot::Strength) => sets(&seen, 1..=2, &|i| worths.gains[i]),
+		Kind::Tarot(tarot @ (Tarot::Star | Tarot::Moon | Tarot::Sun | Tarot::World)) => {
+			let suit = suit_of(tarot);
+			let other: Vec<usize> = seen.into_iter().filter(|&i| !hand[i].is_suit(suit, SuitTest::Flush, smeared)).collect();
+			sets(&other, 3..=3, &card);
+		}
+		Kind::Spectral(Spectral::DejaVu | Spectral::Cryptid) => sets(&seen, 1..=1, &card),
+		Kind::Tarot(Tarot::Death) => {
+			let pairs = seen.iter().flat_map(|&from| seen.iter().map(move |&to| (from, to))).filter(|(from, to)| from != to);
+			out.extend(pairs.map(|(from, to)| (Target::Copy { from, to }, card(to) - card(from))));
+		}
+		_ => {}
+	}
+	out
 }
 
 /// Whether a consumable of `kind` is used on hand cards the player picks.
@@ -921,7 +1324,34 @@ fn describe(c: &dyn CardLike, dollars: f64, x: &mut [f32; ITEM]) {
 		x[18] = (a.loyalty_remaining / 6.0) as f32;
 		x[19] = (a.caino_xmult.max(1.0).log2() / 3.0) as f32;
 		x[20] = log1p(a.extra_value) / 3.0;
+		x[MORE + 7] = match card.joker() {
+			Some(Joker::Yorick) => (a.yorick_discards / 23.0) as f32,
+			Some(Joker::Invisible) => (a.invis_rounds / 2.0).min(1.0) as f32,
+			_ => 0.0,
+		};
 	}
+}
+
+/// What the playing cards `cards` are beside their faces.
+fn draw_rest<'c>(cards: impl Iterator<Item = &'c PlayingCard>, x: &mut [f32; ITEM]) {
+	let (mut n, mut chips) = (0.0f32, 0.0);
+	let mut sum = [0.0f32; 4];
+	for c in cards.filter(|c| !c.core.face_down) {
+		n += 1.0;
+		chips += c.perma_bonus;
+		match c.core.edition {
+			Some(Edition::Foil) => sum[0] += 1.0,
+			Some(Edition::Holo) => sum[1] += 1.0,
+			Some(Edition::Polychrome) => sum[2] += 1.0,
+			_ => {}
+		}
+		sum[3] += f32::from(u8::from(c.core.debuff));
+	}
+	for k in 0..3 {
+		x[MORE + 1 + k] = sum[k] / n.max(1.0);
+	}
+	x[MORE + 4] = log1p(chips) / 5.0;
+	x[MORE + 5] = sum[3] / n.max(1.0);
 }
 
 /// What a move of the round `g` is and leads to, beside the `best`-rated one.
@@ -964,6 +1394,189 @@ fn tell_move(g: &Game, c: &Choice, best: &Choice) -> [f32; ITEM] {
 	x
 }
 
+/// What the move `m` of the round `g` does besides scoring: the cards it leaves in hand, what they pay in the end, and what
+/// seals and jokers make of those it takes.
+fn tell_rest(g: &Game, spoils: &Spoils, m: &Move, x: &mut [f32; ITEM]) {
+	let hand = &g.areas.hand.cards;
+	let within = |mask: u32, i: usize| i < 32 && mask >> i & 1 == 1;
+	for (_, c) in hand.iter().enumerate().filter(|&(i, c)| !within(m.mask, i) && !c.core.face_down) {
+		draw_face(c, 0.25, &mut x[KEPT..KEPT + FACE]);
+	}
+	let count = |of: &dyn Fn(usize, &PlayingCard) -> bool| hand.iter().enumerate().filter(|&(i, c)| of(i, c)).count() as f32;
+	let live = |c: &PlayingCard| !c.core.face_down && !c.core.debuff;
+	let any = |j: Joker| g.areas.jokers.iter().any(|c| c.is_active_joker(j));
+	let slots = g.areas.limits.consumables.limit - g.areas.consumables.len() as f64;
+	let (room, n) = (slots.max(0.0) as f32, m.mask.count_ones() as usize);
+	let (r, held) = (&g.round, spoils.held(m.mask));
+	x[NEXT] = (m.left / 4.0).clamp(0.0, 2.0);
+	x[NEXT + 1..NAMED].copy_from_slice(&m.reach);
+	draw_rest(hand.iter().enumerate().filter(|&(i, _)| within(m.mask, i)).map(|(_, c)| c), x);
+	let e = &mut x[TURN..NEXT];
+	e[0] = (held / 10.0).clamp(0.0, 3.0);
+	// With Mime every seal works once more, as long as there is room.
+	let sealed = count(&|i, c| !within(m.mask, i) && live(c) && c.seal == Some(Seal::Blue));
+	e[1] = (sealed * (1.0 + spoils.mimes)).min(room) / 2.0;
+	e[2] = count(&|i, c| within(m.mask, i) && c.core.face_down) / 5.0;
+	e[3] = count(&|i, c| within(m.mask, i) && !c.core.face_down && c.core.debuff) / 5.0;
+	e[4] = count(&|i, c| !within(m.mask, i) && !c.core.face_down && c.core.debuff) / 5.0;
+	let gap = (g.areas.hand.limit.limit.max(0.0) as usize).saturating_sub(hand.len() - n);
+	let drawn = if g.blind.active(BlindKind::Serpent) { 3 } else { gap };
+	e[5] = drawn.min(g.areas.deck.len()) as f32 / 8.0;
+	if !m.play {
+		e[6] = count(&|i, c| within(m.mask, i) && live(c) && c.seal == Some(Seal::Purple)).min(room) / 2.0;
+		if r.discards_used <= 0.0 {
+			e[7] = f32::from(u8::from(n == 1 && any(Joker::Trading)));
+			if any(Joker::Burnt) {
+				// The first poker hand discarded gains a level.
+				let cards: Vec<&PlayingCard> = (0..hand.len()).filter(|&i| within(m.mask, i)).map(|i| &hand[i]).collect();
+				let known = cards.iter().all(|c| !c.core.face_down);
+				if let Some(top) = evaluate(&cards, g.areas.eval_flags()).top.filter(|_| known) {
+					let (hand, played) = (&g.hands[top.hand], g.hands.iter().map(|h| h.played).sum::<f64>());
+					(e[8], e[9]) = ((hand.level / 10.0) as f32, (hand.played / played.max(1.0)) as f32);
+					tell_named(g, top.hand, x);
+				}
+			}
+		}
+		return;
+	}
+	if m.clear >= 1.0 {
+		e[10] = ((held + spoils.hand * (r.hands_left as f32 - 1.0)) / 10.0).clamp(0.0, 3.0);
+	}
+	e[11] = f32::from(u8::from(HandType::ALL.get(m.hand) == Some(&r.most_played_hand)));
+	let scores = |of: &dyn Fn(&PlayingCard) -> bool| count(&|i, c| within(m.core, i) && live(c) && of(c)) / 5.0;
+	// Midas Mask gilds before the cards score and stands before Vampire, which takes that, too: neither leaves glass to break.
+	let (midas, all) = (any(Joker::MidasMask), any(Joker::Pareidolia));
+	let gilded = |c: &PlayingCard| midas && c.is_face(all);
+	if any(Joker::Vampire) {
+		e[14] = scores(&|c| c.enhancement != Enhancement::Base || gilded(c));
+	} else {
+		e[12] = scores(&|c| c.enhancement == Enhancement::Glass && !gilded(c));
+		e[13] = scores(&|c| c.enhancement != Enhancement::Gold && gilded(c));
+	}
+	if n == 1 && r.hands_played <= 0.0 {
+		let six = count(&|i, c| within(m.mask, i) && !c.core.face_down && c.effective_rank() == Some(Rank::Six)) > 0.0;
+		e[15] = f32::from(u8::from(any(Joker::Dna) || any(Joker::SixthSense) && six));
+	}
+}
+
+/// The cards held in `g`, and in a round, for which there are `spoils`, those that may still be drawn.
+fn tell_cards(g: &Game, spoils: Option<&Spoils>, x: &mut [f32]) {
+	let (held, x) = x.split_at_mut(FACE);
+	let (unseen, more) = x.split_at_mut(FACE);
+	let hand = &g.areas.hand.cards;
+	hand.iter().filter(|c| !c.core.face_down).for_each(|c| draw_face(c, 0.25, held));
+	let Some(spoils) = spoils else { return };
+	undrawn(g).chain(hand.iter().filter(|c| c.core.face_down)).for_each(|c| draw_face(c, 0.125, unseen));
+	let count = |of: &dyn Fn(&PlayingCard) -> bool| hand.iter().filter(|c| of(c)).count() as f32;
+	more[0] = count(&|c| c.core.face_down) / 4.0;
+	more[1] = count(&|c| !c.core.face_down && c.core.debuff) / 4.0;
+	more[2] = f32::from(u8::from(g.round.hands_played <= 0.0));
+	more[3] = f32::from(u8::from(g.round.discards_used <= 0.0));
+	let slots = g.areas.limits.consumables.limit - g.areas.consumables.len() as f64;
+	more[4] = (slots / 2.0).clamp(0.0, 1.0) as f32;
+	more[5] = (spoils.held(0) / 10.0).clamp(0.0, 3.0);
+}
+
+/// What the jokers in sight of `g` ask for this round, the poker hands it has seen, and how many cards The Pillar would debuff.
+fn tell_asked(g: &Game, x: &mut [f32; GLOBAL]) {
+	let (a, r) = (&g.areas, &g.round);
+	let offered = a.shop_jokers.iter().chain(&a.pack_cards).filter_map(CardLike::as_card);
+	let seen = || a.jokers.iter().chain(offered.clone()).filter(|c| !c.core.face_down);
+	let rank = |j: Joker, r: Rank| if seen().any(|c| c.is_joker(j)) { usize::from(r.id()) - 2 } else { usize::MAX };
+	let suit = |j: Joker, s: Suit| if seen().any(|c| c.is_joker(j)) { s as usize } else { usize::MAX };
+	let mut p = Pen { x, at: ASKED };
+	p.one_of(rank(Joker::Idol, r.idol_card.rank), 13);
+	p.one_of(suit(Joker::Idol, r.idol_card.suit), 4);
+	p.one_of(rank(Joker::Mail, r.mail_rank.rank), 13);
+	p.one_of(suit(Joker::Castle, r.castle_suit), 4);
+	p.one_of(suit(Joker::Ancient, r.ancient_suit), 4);
+	for hand in seen().filter(|c| c.is_joker(Joker::TodoList)).filter_map(|c| c.ability.to_do) {
+		p.x[p.at + hand.index()] = 1.0;
+	}
+	p.at += HandType::ALL.len();
+	for h in HandType::ALL {
+		let played = if g.flow.phase == Phase::Round { g.hands[h].played_this_round } else { 0.0 };
+		p.put(played.min(2.0) / 2.0);
+	}
+	let waited = a.jokers.iter().filter(|c| !c.core.face_down && c.is_joker(Joker::Invisible)).map(|c| c.ability.invis_rounds);
+	p.put(waited.fold(0.0, f64::max).min(2.0) / 2.0);
+	let share = |cards: &mut dyn Iterator<Item = &PlayingCard>| {
+		let (played, n) = cards.fold((0.0, 0.0), |(played, n), c| (played + f64::from(u8::from(c.played_this_ante)), n + 1.0));
+		played / f64::max(n, 1.0)
+	};
+	p.put(share(&mut a.deck.iter().chain(&a.hand.cards).chain(&a.discard).chain(&a.play)));
+	p.put(share(&mut undrawn(g)));
+	debug_assert_eq!(p.at, LAST);
+	if let Some(kind) = g.history.last_tarot_planet {
+		x[LAST + usize::from(identity(kind) - TAROTS)] = 1.0;
+	}
+	if let Some(v) = g.shop.voucher.filter(|_| g.shop.voucher_seen) {
+		x[WAITS + v.index()] = 1.0;
+	}
+	if g.flow.phase == Phase::Pack {
+		tell_shelf(g, &mut x[SHELF..PAST]);
+	}
+	tell_past(g, x);
+	let hand = &a.hand.cards;
+	let mut lay = |c: &PlayingCard, at: usize| {
+		if let Some(r) = c.effective_rank() {
+			x[at + 13 * c.suit as usize + usize::from(r.id()) - 2] += 0.5;
+		}
+	};
+	hand.iter().filter(|c| !c.core.face_down).for_each(|c| lay(c, FACES));
+	undrawn(g).chain(hand.iter().filter(|c| c.core.face_down)).for_each(|c| lay(c, FACES + 52));
+}
+
+/// What can be spent and what money brings, and what the run has seen that other numbers do not tell.
+fn tell_past(g: &Game, x: &mut [f32; GLOBAL]) {
+	let (r, s) = (&g.run, &g.shop);
+	let mut p = Pen { x, at: PAST };
+	p.put(((r.dollars - r.bankrupt_at) / 50.0).clamp(-1.0, 3.0));
+	p.put(-r.bankrupt_at / 20.0);
+	p.put(if g.setup.modifiers.no_interest { 0.0 } else { r.interest_amount / 2.0 });
+	// What the reroll after the next one costs.
+	let again = s.temp_reroll_cost.unwrap_or(s.base_reroll_cost) + s.reroll_cost_increase;
+	p.put((if s.free_rerolls > 1.0 { 0.0 } else { again + f64::from(u8::from(s.free_rerolls <= 0.0)) }) / 10.0);
+	p.put(g.hands.iter().map(|h| h.played).sum::<f64>().ln_1p() / 5.0);
+	let most = g.hands.iter().map(|h| h.played).fold(0.0, f64::max);
+	for h in HandType::ALL {
+		p.put(((most - g.hands[h].played) / 10.0).min(2.0));
+	}
+	for planet in sim::data::ALL_PLANETS {
+		p.put(u8::from(g.history.planets_used.contains(planet)));
+	}
+	p.put(u8::from(g.history.gros_michel_extinct));
+	debug_assert_eq!(p.at, FACES);
+}
+
+/// What the shop still has on sale while a pack from it lies open: how much of it, and at what prices.
+fn tell_shelf(g: &Game, x: &mut [f32]) {
+	let a = &g.areas;
+	let dollars = g.run.dollars - g.run.bankrupt_at;
+	let costs = |joker: bool| {
+		let some = a.shop_jokers.iter().filter(move |c| c.as_card().is_some_and(|c| c.joker().is_some()) == joker);
+		some.map(|c| c.core().cost)
+	};
+	let least = |all: &mut dyn Iterator<Item = f64>| all.min_by(f64::total_cmp).unwrap_or(0.0) / 10.0;
+	x[0] = costs(true).count() as f32 / 2.0;
+	x[1] = least(&mut costs(true)) as f32;
+	x[2] = (costs(true).fold(0.0, f64::max) / 10.0) as f32;
+	x[3] = costs(true).filter(|&c| c <= dollars).count() as f32 / 2.0;
+	x[4] = costs(false).count() as f32 / 2.0;
+	x[5] = least(&mut costs(false)) as f32;
+	x[6] = least(&mut a.shop_vouchers.iter().map(|c| c.core.cost)) as f32;
+	x[7] = a.shop_boosters.len() as f32 / 2.0;
+	x[8] = least(&mut a.shop_boosters.iter().map(|c| c.core.cost)) as f32;
+}
+
+/// The poker hand `hand` that a boss or a tag names.
+fn tell_named(g: &Game, hand: HandType, x: &mut [f32; ITEM]) {
+	let played: f64 = g.hands.iter().map(|h| h.played).sum::<f64>().max(1.0);
+	x[NAMED + hand.index()] = 1.0;
+	x[NAMED + HandType::ALL.len()] = ((g.hands[hand].level - 1.0) / 8.0) as f32;
+	x[NAMED + HandType::ALL.len() + 1] = (g.hands[hand].played / played) as f32;
+}
+
 /// Where the round `g` stands before its move `turn`.
 fn tell_round(g: &Game, turn: u32, x: &mut [f32]) {
 	let need = (g.blind.chips - g.round.chips).max(1.0);
@@ -990,6 +1603,22 @@ fn tell_round(g: &Game, turn: u32, x: &mut [f32]) {
 	}
 }
 
+/// A joker that can go for another one.
+struct Sale {
+	joker: u8,
+	token: usize,
+	/// What the build promises without it (see [`Power::promise`]).
+	left: f32,
+	/// What can be spent then, and whether there is room for a joker.
+	budget: f64,
+	room: bool,
+}
+
+/// The one of the `sales` that costs the build the least.
+fn least<'a>(sales: impl Iterator<Item = &'a Sale>) -> Option<&'a Sale> {
+	sales.reduce(|a, b| if b.left > a.left { b } else { a })
+}
+
 /// The state of play at a strategic decision, from which its view is built.
 struct Scene<'a> {
 	/// Whether to leave out what acts would change (see [`Run::plain`]).
@@ -1001,7 +1630,11 @@ struct Scene<'a> {
 	t: Typical,
 	/// The round at play, whose blind counts as it stands, and the chance to clear it as rated at once.
 	round: Option<(&'a InRound, f32)>,
+	/// The hand positions that score in the best-rated play, and whether it clears the blind.
+	lead: Option<(u32, bool)>,
 	close: bool,
+	/// Where games do not count, what draws the one target set of a consumable that is shown beside the best; else all are.
+	draw: Option<u64>,
 }
 
 impl Scene<'_> {
@@ -1011,7 +1644,7 @@ impl Scene<'_> {
 			return;
 		}
 		x[0] = 1.0;
-		if !certain || self.outcome(act, 0.0, desk, x).is_none() {
+		if !certain || self.outcome(act, desk, x).is_none() {
 			self.money(self.g.run.dollars - cost, x);
 		}
 	}
@@ -1039,15 +1672,15 @@ impl Scene<'_> {
 		(0..hand.len().min(CardMask::CAPACITY)).filter(|&i| !same(&hand[i])).fold(0, |m, i| m | 1 << i)
 	}
 
-	/// What `act` leads to with `lent` dollars more to pay it: the money and the build's power. Nothing if the game
-	/// refuses it even so, or if it ends the round, which leaves more to chance. Where that has a say otherwise it is not
-	/// the chance the run will meet.
-	fn outcome(&self, act: Act, lent: f64, desk: &mut Desk, x: &mut [f32]) -> Option<Power> {
+	/// What `act` leads to: the money and the build's power. Nothing if the game refuses it, or if it ends the round or has
+	/// cards drawn, which leaves more to chance. Where that has a say otherwise it is not the chance the run will meet.
+	fn outcome(&self, act: Act, desk: &mut Desk, x: &mut [f32]) -> Option<Power> {
 		let mut trial = desk.trial.take().unwrap_or_else(|| self.g.clone());
 		trial.clone_from(self.g);
 		trial.rng.clone_from(self.luck);
-		trial.run.dollars += lent;
-		let goes_on = |g: &Game| self.round.is_none() || g.flow.phase == Phase::Round;
+		// The cards a larger hand has drawn at once are the next ones of the run, which nobody has seen.
+		let drawn = |g: &Game| g.areas.deck.len() != self.g.areas.deck.len();
+		let goes_on = |g: &Game| self.round.is_none() || g.flow.phase == Phase::Round && !drawn(g);
 		let then = (act.take(&mut trial).is_ok() && goes_on(&trial)).then(|| {
 			let ids = |g: &Game| g.areas.jokers.iter().map(|c| c.core.id).collect::<Vec<_>>();
 			let before = ids(self.g);
@@ -1074,7 +1707,7 @@ impl Scene<'_> {
 			for k in 0..AHEAD {
 				x[2 + LEVELS + k] = then.ahead[k] - self.now.ahead[k];
 			}
-			self.money(trial.run.dollars - lent, x);
+			self.money(trial.run.dollars, x);
 			then
 		});
 		desk.trial = Some(trial);
@@ -1089,45 +1722,35 @@ impl Scene<'_> {
 		money[2] = ((dollars / 5.0).floor() / 5.0).clamp(0.0, 2.0) as f32;
 	}
 
-	/// What taking the joker on sale for `cost` or in a pack by `then` leads to, whether the player can pay it or not:
-	/// beside the jokers held while there is room, else in place of the `weakest`. Returns the act and its slot if it
-	/// is open to the player.
+	/// What taking the joker on sale for `cost` or in a pack by `then` leads to: beside the jokers held, or else, with no room
+	/// for it or too little money, in place of the one of the `sales` that make way for it which is missed the least. One
+	/// that is `negative` needs no room. Returns the act and its slot, if there is a way.
 	fn joker(
 		&self,
 		then: Action,
 		cost: f64,
-		room: bool,
-		weakest: Option<u8>,
+		negative: bool,
+		sales: &[Sale],
 		desk: &mut Desk,
 		x: &mut [f32; ITEM],
 	) -> Option<(usize, Act)> {
-		let (slot, act) = if room {
+		let (slot, act) = if self.g.check(then).is_ok() {
 			(0, Act::Game(then))
 		} else {
-			(1, Act::Swap { joker: weakest?, then })
+			let makes_way = |s: &&Sale| (negative || s.room) && (cost <= 0.0 || cost <= s.budget);
+			(1, Act::Swap { joker: least(sales.iter().filter(makes_way))?.joker, then })
 		};
-		if self.plain {
-			let g = self.g;
-			let open = match act {
-				Act::Swap { joker, .. } => {
-					cost <= g.run.dollars - g.run.bankrupt_at + g.areas.jokers[usize::from(joker)].core.sell_cost
-				}
-				_ => g.check(then).is_ok(),
-			};
-			return open.then_some((slot, act));
-		}
-		let x = &mut x[side(slot)];
-		if self.outcome(act, 0.0, desk, x).is_some() {
+		if !self.plain {
+			let x = &mut x[side(slot)];
+			self.outcome(act, desk, x)?;
 			x[0] = 1.0;
-			return Some((slot, act));
 		}
-		self.outcome(act, 1000.0, desk, x);
-		None
+		Some((slot, act))
 	}
 }
 
 fn side(slot: usize) -> std::ops::Range<usize> {
-	let at = PLAIN + FACE + slot * EFFECT;
+	let at = TOLD + slot * EFFECT;
 	at..at + EFFECT
 }
 
@@ -1172,7 +1795,7 @@ pub struct Run {
 	/// Whether views only say what is on the table, not what acting on it would change: that takes most of the work.
 	pub plain: bool,
 	/// Whether to work out what the blind at play comes to after a consumable is used, not only whether that clears it at
-	/// once: it takes as long as a decision, and wins more.
+	/// once: it takes as long as a decision, and wins more. Where the blind is in danger (see [`OPEN`]) it is done anyhow.
 	pub close: bool,
 	/// On how many deals of what is hidden to follow up the moves of a round, but for those far behind (see [`Player::foresee`]).
 	pub deals: usize,
@@ -1374,11 +1997,18 @@ impl Run {
 		}
 		let jokers = |g: &Game| g.areas.jokers.iter().map(|c| c.core.id).collect::<Vec<_>>();
 		let before = jokers(&self.game);
+		// Those that copy others copy what acts now.
+		let acts = if let Act::Game(action) = act { acting(&self.game, action) } else { Vec::new() };
+		let posed = pose(&mut self.game, &acts).is_some();
 		let done = act.take(&mut self.game);
 		debug_assert!(done.is_ok(), "{act:?}: {done:?}");
 		if done.is_err() {
 			// An offered action the game refuses would be offered again forever.
 			self.over = Some(false);
+		}
+		// Where the boss has turned and shuffled them nobody can tell any more which is which.
+		if posed && !self.game.areas.jokers.iter().any(|c| c.core.face_down) {
+			put_in_order(&mut self.game, &before);
 		}
 		if jokers(&self.game) != before {
 			arrange(&mut self.game, &before, desk);
@@ -1391,7 +2021,7 @@ impl Run {
 		if self.game.blind.active(BlindKind::FinalLeaf) {
 			let g = &self.game;
 			let luck = PseudoRandom::new_untraced("look");
-			let (_, sale) = against(g, BlindKind::FinalLeaf, &upcoming(g)[0], player, desk, &luck);
+			let (_, sale, _) = against(g, BlindKind::FinalLeaf, 0, &upcoming(g), player, desk, &luck, &|_| None);
 			if let Some(k) = sale {
 				let _ = self.game.step(Action::SellJoker(k as u8));
 			}
@@ -1440,7 +2070,8 @@ impl Run {
 		// Who chooses the moves is shown those worth a look, and knows the blind by where the round stands.
 		let (moves, rated) = match &mut self.round {
 			Some(round) if g.flow.phase == Phase::Round => {
-				round.options(g, player, &mut desk.work, PLAYS, DISCARDS, self.deals)
+				let [plays, discards] = if self.close { ALL } else { SOME };
+				round.options(g, player, &mut desk.work, plays, discards, self.deals)
 			}
 			_ => (Vec::new(), 0.0),
 		};
@@ -1456,7 +2087,9 @@ impl Run {
 			now,
 			t,
 			round: self.round.as_ref().map(|round| (round, rated)),
-			close: self.close,
+			lead: moves.iter().find(|c| c.m.play).map(|c| (c.m.core, c.m.clear >= 1.0)),
+			close: self.close || rated < OPEN,
+			draw: (!self.close).then(|| splitmix64(!self.other(0))),
 		};
 		let view = &mut self.view;
 		view.tokens.clear();
@@ -1498,11 +2131,12 @@ impl Run {
 		let buffoon = phase == Phase::Pack
 			&& (g.pack.open.is_some_and(|p| p.kind == PackKind::Buffoon) || g.areas.pack_cards.iter().any(makes_joker));
 		let n = g.areas.jokers.len();
-		let room = |c: &Card| {
-			c.core.edition == Some(Edition::Negative) || (n as f64) < g.areas.limits.jokers.limit
-		};
-		// The joker whose sale costs the build the least: what it is left with, its index and its token.
-		let mut weakest: Option<(f32, u8, usize)> = None;
+		// Every card sold adds to what Campfire multiplies by, which can save a round in danger.
+		let burns = phase == Phase::Round && rated < OPEN && g.areas.jokers.iter().any(|c| c.is_active_joker(Joker::Campfire));
+		let slots = g.areas.limits.jokers.limit;
+		let full = n as f64 >= slots;
+		let negative = |c: &Card| c.core.edition == Some(Edition::Negative);
+		let mut sales: Vec<Sale> = Vec::new();
 		for (i, c) in g.areas.jokers.iter().enumerate() {
 			let mut x = [0.0; ITEM];
 			if c.core.face_down {
@@ -1513,24 +2147,29 @@ impl Run {
 			describe(c, dollars, &mut x);
 			x[21] = i as f32 / n as f32;
 			let sell = Action::SellJoker(i as u8);
+			// Where a play wins the round as it stands, what costs rent then or comes to its end can go before.
+			let won = scene.lead.is_some_and(|lead| lead.1);
+			let due = phase == Phase::Round && (won && passes(c) || burns && !c.is_active_joker(Joker::Campfire));
 			let can = match phase {
 				Phase::Shop => true,
 				Phase::Pack => buffoon,
-				Phase::Round => c.is_active_joker(Joker::Luchador),
+				Phase::Round => due || c.is_active_joker(Joker::Luchador),
 				_ => false,
 			};
 			let can = can && legal(sell);
-			let mut left = None;
+			// A ready Invisible Joker leaves a copy of a random one of the others.
+			let random = n > 1 && c.is_active_joker(Joker::Invisible) && c.ability.invis_rounds >= 2.0;
+			// Any will do for a swap where nothing is said of what that brings.
+			let mut left = (plain && !random).then_some(0.0);
 			if can && !plain {
 				let x = &mut x[side(1)];
 				x[0] = 1.0;
-				// A ready Invisible Joker leaves a copy of a random joker.
-				let random = c.is_active_joker(Joker::Invisible) && c.ability.invis_rounds >= 2.0;
-				// With room for another joker there is little to sell one for but its price.
-				if phase != Phase::Round && !random && n as f64 >= g.areas.limits.jokers.limit {
-					left = scene.outcome(Act::Game(sell), 0.0, desk, x);
+				// Joker Stencil gains by a sale with room for more jokers, too, and what the build does without can go for its price.
+				if phase != Phase::Round && !random {
+					left = scene.outcome(Act::Game(sell), desk, x).map(|left| left.promise());
 				}
-				if left.is_none() {
+				let told = left.is_some() || due && !random && scene.outcome(Act::Game(sell), desk, x).is_some();
+				if !told {
 					scene.money(g.run.dollars + c.core.sell_cost, x);
 				}
 			}
@@ -1538,23 +2177,32 @@ impl Run {
 				&& can
 			{
 				offer(view, k, 1, Act::Game(sell));
-				if plain && c.core.edition != Some(Edition::Negative) {
-					// Any will do where nothing is said of what a swap brings.
-					weakest = weakest.or(Some((0.0, i as u8, k)));
-				}
-				if let Some(left) = left.filter(|_| c.core.edition != Some(Edition::Negative)) {
-					let left = left.promise();
-					if weakest.is_none_or(|w| left > w.0) {
-						weakest = Some((left, i as u8, k));
-					}
-				}
+				// The slot of a negative joker goes with it, and so does the credit of Credit Card.
+				let credit = if c.is_active_joker(Joker::CreditCard) { 20.0 } else { 0.0 };
+				sales.extend(left.map(|left| Sale {
+					joker: i as u8,
+					token: k,
+					left,
+					budget: dollars + c.core.sell_cost - credit,
+					room: n as f64 - 1.0 < slots - f64::from(u8::from(negative(c))),
+				}));
 			}
 		}
-		if let Some((_, _, k)) = weakest.filter(|_| !plain) {
-			view.tokens[k].x[WEAKEST] = 1.0;
+		// The joker whose sale costs the build the least, where one has to go before another comes.
+		let weakest = least(sales.iter().filter(|s| full && s.room));
+		if let Some(s) = weakest.filter(|_| !plain) {
+			view.tokens[s.token].x[WEAKEST] = 1.0;
 		}
-		let weakest = weakest.map(|w| w.1);
+		let weakest = weakest.map(|s| s.joker);
 
+		// What a consumable bought or sold changes for the build: some jokers count the money, Campfire the cards sold, and
+		// Observatory the planets held.
+		let active = |j: Joker| g.areas.jokers.iter().any(|c| c.is_active_joker(j));
+		let (rich, burning) = (active(Joker::Bull) || active(Joker::Bootstraps), active(Joker::Campfire));
+		let observatory = g.history.used_vouchers.contains(Voucher::Observatory);
+		let counts = |kind: Kind| rich || observatory && matches!(kind, Kind::Planet(_));
+
+		let cramped = cramped(g);
 		for (i, c) in g.areas.consumables.iter().enumerate() {
 			let mut x = [0.0; ITEM];
 			describe(c, dollars, &mut x);
@@ -1564,13 +2212,14 @@ impl Run {
 			};
 			let sell = Action::SellConsumable(i as u8);
 			let can_use = matches!(phase, Phase::Shop | Phase::Pack | Phase::Round) && !takes_cards(c.kind) && legal(use_);
-			let can_sell = phase == Phase::Shop && legal(sell);
+			let makes_way = cramped && c.core.edition != Some(Edition::Negative);
+			let can_sell = (phase == Phase::Shop || makes_way || burns) && legal(sell);
 			if can_use {
 				let cost = takes(c.kind, g.run.dollars);
 				scene.effect(Act::Game(use_), cost, settled(c.kind), desk, &mut x[side(0)]);
 			}
 			if can_sell {
-				scene.effect(Act::Game(sell), -c.core.sell_cost, false, desk, &mut x[side(1)]);
+				scene.effect(Act::Game(sell), -c.core.sell_cost, burning || counts(c.kind), desk, &mut x[side(1)]);
 			}
 			if let Some(k) = add(view, identity(c.kind), Place::Consumable, x) {
 				if can_use {
@@ -1594,7 +2243,7 @@ impl Run {
 				};
 				let cost = c.core().cost;
 				if let Some(card) = c.as_card().filter(|c| c.joker().is_some()) {
-					let act = scene.joker(buy, cost, room(card), weakest, desk, &mut x);
+					let act = scene.joker(buy, cost, negative(card), &sales, desk, &mut x);
 					if let Some((k, (slot, act))) = add(view, identity(card.kind), Place::Shop, x).zip(act) {
 						offer(view, k, slot, act);
 					}
@@ -1610,7 +2259,8 @@ impl Run {
 				let can_buy = legal(buy);
 				let can_use = consumable && legal(at_once);
 				if can_buy {
-					scene.effect(Act::Game(buy), cost, !consumable, desk, &mut x[side(0)]);
+					let told = !consumable || c.as_card().is_some_and(|c| counts(c.kind));
+					scene.effect(Act::Game(buy), cost, told, desk, &mut x[side(0)]);
 				}
 				if can_use {
 					let left = g.run.dollars - cost;
@@ -1666,7 +2316,7 @@ impl Run {
 					targets: CardMask::EMPTY,
 				};
 				if let Some(card) = c.as_card().filter(|c| c.joker().is_some()) {
-					let act = scene.joker(pick, 0.0, room(card), weakest, desk, &mut x);
+					let act = scene.joker(pick, 0.0, negative(card), &sales, desk, &mut x);
 					if let Some((k, (slot, act))) = add(view, identity(card.kind), Place::Pack, x).zip(act) {
 						offer(view, k, slot, act);
 					}
@@ -1709,9 +2359,12 @@ impl Run {
 				}
 			}
 		}
-		for c in &moves {
+		let spoils = (phase == Phase::Round && self.round.is_some()).then(|| Spoils::new(g));
+		for (c, spoils) in moves.iter().zip(spoils.iter().cycle()) {
 			let area = if c.m.play { Place::Play } else { Place::Discard };
-			if let Some(k) = add(view, MOVES + c.m.hand as u16, area, tell_move(g, c, &moves[0])) {
+			let mut x = tell_move(g, c, &moves[0]);
+			tell_rest(g, spoils, &c.m, &mut x);
+			if let Some(k) = add(view, MOVES + c.m.hand as u16, area, x) {
 				offer(view, k, 0, Act::Move(c.m));
 			}
 		}
@@ -1728,6 +2381,14 @@ impl Run {
 		let boss = g.blind_select.boss;
 		let mut x = [0.0; ITEM];
 		x[13] = (boss.def().mult / 4.0) as f32;
+		let named = match boss {
+			BlindKind::Ox => Some(g.round.most_played_hand),
+			BlindKind::Mouth => g.blind.only_hand.filter(|_| g.blind.kind == Some(boss)),
+			_ => None,
+		};
+		if let Some(hand) = named {
+			tell_named(g, hand, &mut x);
+		}
 		let reroll = Action::RerollBoss;
 		let can = phase == Phase::BlindSelect && legal(reroll);
 		if can {
@@ -1747,6 +2408,9 @@ impl Run {
 			}
 			let mut x = [0.0; ITEM];
 			x[21] = slot.index() as f32;
+			if let Some(hand) = g.tags.orbital(g.run.ante, slot).filter(|_| tag == TagKind::Orbital) {
+				tell_named(g, hand, &mut x);
+			}
 			let can = phase == Phase::BlindSelect && g.blind_select.on_deck == Some(slot);
 			if can {
 				// Here and not among what the action changes: the gate that decides on skips reads nothing else.
@@ -1759,8 +2423,10 @@ impl Run {
 			}
 		}
 		survey(&scene, &mut view.global);
+		tell_cards(g, spoils.as_ref(), &mut view.global[CARDS..ASKED]);
+		tell_asked(g, &mut view.global);
 		if let Some(round) = self.round.as_ref().filter(|_| phase == Phase::Round) {
-			tell_round(g, round.turn, &mut view.global[SPARE..]);
+			tell_round(g, round.turn, &mut view.global[SPARE..CARDS]);
 		}
 		self.memo = std::mem::take(&mut desk.memo);
 	}
@@ -1768,6 +2434,44 @@ impl Run {
 	/// Has every build looked at anew, as another estimate asks for.
 	pub fn forget(&mut self) {
 		self.memo = Memo::default();
+	}
+}
+
+/// Whether the joker `c` costs rent at the end of the round, or is of no use after it.
+fn passes(c: &Card) -> bool {
+	let a = &c.ability;
+	let over = match c.joker() {
+		Some(Joker::Popcorn) => a.mult <= 4.0,
+		Some(Joker::IceCream) => a.chips <= 5.0,
+		Some(Joker::Selzer | Joker::TurtleBean) => a.extra <= 1.0,
+		_ => false,
+	};
+	over || a.rental || matches!(a.sticker, Some(Sticker::Perishable { tally }) if tally <= 1.0)
+}
+
+/// Whether there is less room for consumables than what lies on the table may make: seals held or to be thrown away and jokers
+/// in a round, cards of a pack that lies open.
+fn cramped(g: &Game) -> bool {
+	let a = &g.areas;
+	let room = (a.limits.consumables.limit - a.consumables.len() as f64).max(0.0);
+	let any = |j: Joker| a.jokers.iter().any(|c| c.is_active_joker(j));
+	match g.flow.phase {
+		Phase::Round => {
+			let sealed = |s: Seal| {
+				let live = a.hand.cards.iter().filter(|c| !c.core.face_down && !c.core.debuff && c.seal == Some(s));
+				live.count() as f64
+			};
+			let blue = sealed(Seal::Blue) * if any(Joker::Mime) { 2.0 } else { 1.0 };
+			let purple = if g.round.discards_left > 0.0 { sealed(Seal::Purple) } else { 0.0 };
+			let makes = [Joker::J8Ball, Joker::Vagabond, Joker::Superposition, Joker::Seance, Joker::SixthSense];
+			blue.max(purple) > room || room < 1.0 && makes.into_iter().any(any)
+		}
+		Phase::Pack => a.pack_cards.iter().filter_map(CardLike::as_card).any(|c| match c.kind {
+			Kind::Tarot(Tarot::Emperor | Tarot::HighPriestess) => room < 2.0,
+			Kind::Tarot(Tarot::Fool) => room < 1.0,
+			_ => false,
+		}),
+		_ => false,
 	}
 }
 
@@ -1818,61 +2522,123 @@ fn with_forced(all: Vec<Target>, forced: CardMask) -> Vec<Target> {
 	out
 }
 
+/// Using the consumable at `index` on `target`, and all the hand positions that takes; from the `pack` that lies open if so.
+fn using(target: &Target, pack: bool, index: u8) -> (Act, Action) {
+	let on = |targets: CardMask| match pack {
+		true => Action::PickPackCard { index, targets },
+		false => Action::UseConsumable { index, targets },
+	};
+	match *target {
+		Target::Cards(targets) => (Act::Game(on(targets)), on(targets)),
+		Target::Copy { from, to } => {
+			let mut both = CardMask::EMPTY;
+			both.insert(from);
+			both.insert(to);
+			let (from, to) = (from as u8, to as u8);
+			(Act::Copy { pack, index, from, to }, on(both))
+		}
+	}
+}
+
+/// What the best play scores after `act` in the `round` at play, and the hand it is. Nothing if the game refuses it, or if the
+/// round is over then.
+fn best_after(scene: &Scene<'_>, round: &InRound, act: Act, desk: &mut Desk) -> Option<(f64, usize)> {
+	let mut trial = desk.trial.take().unwrap_or_else(|| scene.g.clone());
+	trial.clone_from(scene.g);
+	trial.rng.clone_from(scene.luck);
+	let then = (act.take(&mut trial).is_ok() && trial.flow.phase == Phase::Round).then(|| {
+		lay_out(&mut trial);
+		round.strongest(&trial, &mut desk.work)
+	});
+	desk.trial = Some(trial);
+	then
+}
+
+/// Of all target sets for the consumable at `index`, of `kind`, those after which a play scores the most of what the blind of the
+/// `round`, which is in danger, still asks for. Of those that clear it the deck gains most from come first.
+fn timely(scene: &Scene<'_>, round: &InRound, kind: Kind, index: u8, worths: &Worths, desk: &mut Desk) -> Vec<Target> {
+	let g = scene.g;
+	let need = g.blind.chips - g.round.chips;
+	let mut rated: Vec<(f64, f32, Target)> = Vec::new();
+	for (target, gain) in all_targets(g, kind, worths) {
+		let (act, asked) = using(&target, false, index);
+		let then = if g.check(asked).is_ok() { best_after(scene, round, act, desk) } else { None };
+		rated.extend(then.map(|(most, _)| ((most / need).min(1.0), gain, target)));
+	}
+	rated.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.total_cmp(&a.1)));
+	rated.into_iter().take(TIMELY).map(|r| r.2).collect()
+}
+
 /// Offers the target sets of a consumable, a token each.
 fn aim(scene: &Scene<'_>, kind: Kind, pack: bool, index: u8, view: &mut View, desk: &mut Desk) {
 	let hand = &scene.g.areas.hand.cards;
-	let mut all = targets(scene.g, kind, &scene.t);
+	let worths = worths(scene.g, &scene.t);
+	let mut all = targets(scene.g, kind, &worths);
 	if let Some(forced) = forced_mask(hand) {
 		all = with_forced(all, forced);
 	}
+	all.retain(|target| scene.g.check(using(target, pack, index).1).is_ok());
+	if let Some(draw) = scene.draw.filter(|_| all.len() > 2) {
+		// Every set takes about as long to work out as all moves of a round.
+		let other = splitmix64(draw ^ u64::from(index) << 1 ^ u64::from(pack)) % (all.len() as u64 - 1);
+		all.swap(1, 1 + other as usize);
+		all.truncate(2);
+	}
+	let danger = scene.round.filter(|&(_, now)| !pack && now < OPEN).map(|(round, _)| round);
+	if let Some(round) = danger {
+		for target in timely(scene, round, kind, index, &worths, desk) {
+			if !all.contains(&target) {
+				all.push(target);
+			}
+		}
+	}
+	let need = (scene.g.blind.chips - scene.g.round.chips).max(1.0);
+	let share = |score: f64| ((score.max(1.0) / need).log2() / 4.0).clamp(-2.0, 1.0) as f32;
+	let before = danger.map_or(0.0, |round| share(round.strongest(scene.g, &mut desk.work).0));
+	// How many of the cards it changes score in the play to come, and whether that ends the round.
+	let mark = |cards: u32, x: &mut [f32; ITEM]| {
+		if let Some((core, clears)) = scene.lead {
+			x[TURN + 16] = (core & cards).count_ones() as f32 / cards.count_ones().max(1) as f32;
+			x[TURN + 17] = f32::from(u8::from(clears));
+		}
+	};
 	for target in all {
 		let mut x = [0.0; ITEM];
+		x[MORE] = f32::from(u8::from(pack));
 		let face = PLAIN..PLAIN + FACE;
-		let act = match target {
+		let (act, _) = using(&target, pack, index);
+		match target {
 			Target::Cards(targets) => {
 				let n = targets.len();
 				for i in targets.indices() {
 					draw_face(&hand[i], 1.0 / n as f32, &mut x[face.clone()]);
 				}
 				x[21] = n as f32 / 3.0;
-				let a = if pack {
-					Action::PickPackCard { index, targets }
-				} else {
-					Action::UseConsumable { index, targets }
-				};
-				if scene.g.check(a).is_err() {
-					continue;
-				}
-				Act::Game(a)
+				draw_rest(targets.indices().map(|i| &hand[i]), &mut x);
+				mark(targets.bits(), &mut x);
 			}
 			Target::Copy { from, to } => {
-				let mut both = CardMask::EMPTY;
-				both.insert(from);
-				both.insert(to);
-				let a = if pack {
-					Action::PickPackCard { index, targets: both }
-				} else {
-					Action::UseConsumable { index, targets: both }
-				};
-				if scene.g.check(a).is_err() {
-					continue;
-				}
 				draw_face(&hand[to], 1.0, &mut x[face.clone()]);
 				draw_face(&hand[from], -0.5, &mut x[face]);
 				x[21] = 1.0;
-				Act::Copy {
-					pack,
-					index,
-					from: from as u8,
-					to: to as u8,
-				}
+				draw_rest(std::iter::once(&hand[to]), &mut x);
+				let over = &hand[from];
+				let plain = over.enhancement == Enhancement::Base && over.seal.is_none() && over.core.edition.is_none();
+				x[MORE + 6] = f32::from(u8::from(!plain));
+				mark(1 << from, &mut x);
 			}
-		};
+		}
 		if view.tokens.len() == TOKENS {
 			return;
 		}
 		// Only Aura leaves its outcome to chance.
-		scene.effect(act, 0.0, kind != Kind::Spectral(Spectral::Aura), desk, &mut x[side(0)]);
+		let certain = kind != Kind::Spectral(Spectral::Aura);
+		if let Some((most, best)) = danger.filter(|_| certain).and_then(|round| best_after(scene, round, act, desk)) {
+			x[NAMED + best] = 1.0;
+			x[NAMED + HandType::ALL.len() + 2] = share(most);
+			x[NAMED + HandType::ALL.len() + 3] = share(most) - before;
+		}
+		scene.effect(act, 0.0, certain, desk, &mut x[side(0)]);
 		view.tokens.push(Token {
 			id: identity(kind),
 			area: Place::Target as u8,
@@ -2240,6 +3006,37 @@ mod tests {
 		assert!((1..4).all(|k| order(k) == first));
 	}
 
+	/// The cards a move takes and those it leaves are all that are held, and what stays in hand pays at the end of the round.
+	#[test]
+	fn a_move_is_told_with_the_cards_it_leaves() {
+		let (mut n, mut paid) = (0, 0);
+		for (seed, back) in Back::simulated().enumerate() {
+			wander(400 + seed as u64, back, |run, _, _| {
+				let g = &run.game;
+				if g.flow.phase != Phase::Round || g.areas.hand.cards.iter().any(|c| c.core.face_down || c.is_stone()) {
+					return;
+				}
+				for &(i, act) in &run.view.acts {
+					let Act::Move(m) = act else { continue };
+					let x = &run.view.tokens[(usize::from(i) - VERBS) / 2].x;
+					for k in 0..FACE {
+						let all = x[KEPT + k] * 4.0 + x[PLAIN + k] * m.mask.count_ones() as f32;
+						assert!((all - 4.0 * run.view.global[CARDS + k]).abs() < 1e-3, "{back:?} {k}");
+					}
+					if m.play && m.clear >= 1.0 {
+						// No hand follows one that wins the round.
+						assert!(x[NEXT + 1..NAMED].iter().all(|&p| p == 0.0) && x[NEXT] == (g.round.hands_left as f32 - 1.0) / 4.0);
+					}
+					let pays = |c: &PlayingCard| c.enhancement == Enhancement::Gold && !c.core.debuff && c.seal.is_none();
+					let left = g.areas.hand.cards.iter().enumerate().filter(|&(i, c)| m.mask >> i & 1 == 0 && pays(c)).count();
+					assert!(x[TURN] >= (0.3 * left as f32).min(3.0) - 1e-4);
+					(n, paid) = (n + 1, paid + usize::from(left > 0));
+				}
+			});
+		}
+		assert!(n > 1000 && paid > 20, "{paid} of {n}");
+	}
+
 	/// Nor do the copies that are played on know more than the player: whatever is really hidden, they come to the same.
 	#[test]
 	fn a_branch_ignores_the_hidden_state() {
@@ -2538,6 +3335,208 @@ mod tests {
 		assert_eq!(gain(&[], justice, 0b1000_0000, King, mult, 300.0), 0.0);
 	}
 
+	/// Where the blind is in danger, a consumable is offered for the cards that save the round, whatever they are worth to the
+	/// deck; elsewhere for those alone that the deck gains most from.
+	#[test]
+	fn consumables_go_where_they_save_the_round() {
+		use Rank::{Ace, Five, Four, Jack, King, Nine, Queen, Six, Two};
+		// The targets offered for `card`, by the hand positions they take, each with what it adds to the chance to clear a blind that
+		// asks for `need` with the last hand.
+		let offered = |card: Tarot, hand: [Rank; 8], need: f64| -> Vec<(u32, f32)> {
+			let mut g = Game::new_run("SAVE", Back::Red, Stake::Gold);
+			g.inject(Inject::Consumable { card: Consumable::Tarot(card), edition: None });
+			g.step(Action::SelectBlind).unwrap();
+			for (i, (c, rank)) in g.areas.hand.cards.iter_mut().zip(hand).enumerate() {
+				(c.rank, c.suit) = (rank, Suit::ALL[i % 4]);
+			}
+			(g.round.hands_left, g.round.discards_left, g.blind.chips) = (1.0, 0.0, need);
+			let mut run = Run::new(g, 1);
+			run.advance(&player(), &mut Desk::default());
+			// A plain view tells the same but for what acts would change.
+			let mut other = twin(&run);
+			other.plain = true;
+			other.look(&player(), &mut Desk::default());
+			let told = |v: &View| v.tokens.iter().map(|t| (t.id, t.area, t.x[..TOLD].to_vec())).collect::<Vec<_>>();
+			assert_eq!((run.view.global, told(&run.view)), (other.view.global, told(&other.view)));
+			let on = |a: &Act| match *a {
+				Act::Game(Action::UseConsumable { targets, .. }) => Some(targets.bits()),
+				Act::Copy { from, to, .. } => Some(1 << from | 1 << to),
+				_ => None,
+			};
+			let gain = |k: usize| run.view.tokens[(k - VERBS) / 2].x[side((k - VERBS) % 2)][2 + LEVELS];
+			run.view.acts.iter().filter_map(|(k, a)| Some((on(a)?, gain(usize::from(*k))))).collect()
+		};
+		let fives = [Ace, King, Queen, Jack, Nine, Five, Five, Two];
+		let fours = [Ace, King, Queen, Jack, Nine, Four, Four, Two];
+		for (card, hand, need, saves) in [
+			// A pair of fives with one of glass: (10 + 10) x 2 x 2.
+			(Tarot::Justice, fives, 80.0, &[1 << 5, 1 << 6][..]),
+			// A third four: (30 + 12) x 3.
+			(Tarot::Death, fours, 126.0, &[1 << 5 | 1 << 7, 1 << 6 | 1 << 7][..]),
+			// A third six: (30 + 18) x 3.
+			(Tarot::Strength, [Ace, King, Queen, Jack, Six, Five, Six, Two], 144.0, &[1 << 5][..]),
+		] {
+			let all = offered(card, hand, need);
+			let sure: Vec<u32> = all.iter().filter(|x| x.1 == 1.0).map(|x| x.0).collect();
+			assert!(saves.iter().any(|s| sure.contains(s)), "{card:?}: {all:?}");
+			// No set twice, and nothing more where any play clears it.
+			let mut sets: Vec<u32> = all.iter().map(|x| x.0).collect();
+			sets.sort_unstable();
+			sets.dedup();
+			assert!(sets.len() == all.len() || card == Tarot::Death, "{card:?}: {all:?}");
+			assert!(all.len() <= 4 + TIMELY && offered(card, hand, 5.0).len() <= 4);
+			assert!(!offered(card, hand, 5.0).iter().any(|x| saves.contains(&x.0)) || card == Tarot::Strength);
+		}
+	}
+
+	/// What the player can read on the table is told: what The Fool would make, the hand an Orbital Tag raises, the voucher that waits.
+	#[test]
+	fn what_is_in_plain_sight_is_told() {
+		let look = |g: Game| {
+			let mut run = Run::new(g, 1);
+			run.advance(&player(), &mut Desk::default());
+			run.view
+		};
+		let mut g = Game::new_run("SIGHT", Back::Red, Stake::Gold);
+		let global = look(g.clone()).global;
+		assert!(global[LAST..PAST].iter().all(|&x| x == 0.0));
+		// Each of the 52 cards may be drawn, and none is held.
+		assert!(global[FACES..FACES + 52].iter().all(|&x| x == 0.0) && global[FACES + 52..].iter().all(|&x| x == 0.5));
+		g.history.last_tarot_planet = Some(Kind::Planet(Planet::Venus));
+		g.shop.voucher = Some(Voucher::Hieroglyph);
+		assert!(look(g.clone()).global[WAITS..PAST].iter().all(|&x| x == 0.0), "nobody has seen the voucher");
+		g.shop.voucher_seen = true;
+		let told: Vec<usize> = (LAST..PAST).filter(|&k| look(g.clone()).global[k] != 0.0).collect();
+		assert_eq!(told, [LAST + 22 + Planet::Venus.index(), WAITS + Voucher::Hieroglyph.index()]);
+		g.blind_select.skip_tags.small = Some(TagKind::Orbital);
+		g.tags.orbital_choices = vec![sim::game::OrbitalChoices { ante: g.run.ante, hands: Default::default() }];
+		g.tags.orbital_choices[0].hands[BlindSlot::Small] = Some(HandType::Flush);
+		g.hands.level_up(HandType::Flush, 2.0);
+		let view = look(g);
+		let tag = view.tokens.iter().find(|t| t.id == TAGS + TagKind::Orbital.index() as u16).expect("on offer");
+		let named: Vec<usize> = (0..HandType::ALL.len()).filter(|&k| tag.x[NAMED + k] != 0.0).collect();
+		assert_eq!((named, tag.x[NAMED + HandType::ALL.len()]), (vec![HandType::Flush.index()], 0.25));
+	}
+
+	/// Jokers that copy others copy what acts as a blind begins or cards are thrown away, and stand as before after that. Ceremonial
+	/// Dagger finds none of them beside it.
+	#[test]
+	fn copying_jokers_follow_what_happens() {
+		let (player, mut desk) = (player(), Desk::default());
+		let begin = |jokers: &[Joker], desk: &mut Desk| {
+			let mut g = Game::new_run("POSE", Back::Red, Stake::Gold);
+			for &joker in jokers {
+				g.inject(Inject::joker(joker));
+			}
+			let mut run = Run::new(g, 1);
+			run.advance(&player, desk);
+			run.act(0, Again::default(), &player, desk);
+			run
+		};
+		let hands = |jokers: &[Joker], desk: &mut Desk| begin(jokers, desk).game.round.hands_left;
+		let plain = hands(&[], &mut desk);
+		for (jokers, more) in [
+			(&[Joker::Burglar][..], 3.0),
+			(&[Joker::Burglar, Joker::Joker, Joker::Blueprint], 6.0),
+			(&[Joker::Joker, Joker::Burglar, Joker::Brainstorm], 6.0),
+			(&[Joker::Brainstorm, Joker::Joker, Joker::Burglar, Joker::Blueprint], 9.0),
+		] {
+			assert_eq!(hands(jokers, &mut desk) - plain, more, "{jokers:?}");
+		}
+		// Amber Acorn turns the jokers and shuffles them, and so they stay.
+		let mut moved = 0;
+		for seed in 0..8 {
+			let mut g = Game::new_run(&format!("ACORN{seed}"), Back::Red, Stake::Gold);
+			for joker in [Joker::Blueprint, Joker::Joker, Joker::Certificate] {
+				g.inject(Inject::joker(joker));
+			}
+			for slot in [BlindSlot::Small, BlindSlot::Big] {
+				g.blind_select.states[slot] = sim::game::BlindStatus::Defeated;
+			}
+			g.blind_select.states[BlindSlot::Boss] = sim::game::BlindStatus::Select;
+			(g.blind_select.boss, g.blind_select.on_deck) = (BlindKind::FinalAcorn, Some(BlindSlot::Boss));
+			let order = |g: &Game| g.areas.jokers.iter().map(|c| c.core.id).collect::<Vec<_>>();
+			let stood = order(&g);
+			let (mut run, mut as_is) = (Run::new(g.clone(), 1), g);
+			assert!(pose(&mut as_is, &[Joker::Certificate]).is_some());
+			as_is.step(Action::SelectBlind).unwrap();
+			run.apply(Act::Game(Action::SelectBlind), &mut desk);
+			assert!(run.game.areas.jokers.iter().all(|c| c.core.face_down));
+			assert_eq!(order(&run.game), order(&as_is));
+			moved += u32::from(order(&as_is) != stood);
+		}
+		assert!(moved > 0);
+		for copier in [Joker::Blueprint, Joker::Brainstorm] {
+			let run = begin(&[Joker::Ceremonial, copier, Joker::Cavendish, Joker::Burglar], &mut desk);
+			assert_eq!((run.game.areas.jokers.len(), run.game.round.hands_left - plain), (4, 6.0), "{copier:?}");
+			let mut g = run.game.clone();
+			g.inject(Inject::joker(Joker::Mail));
+			g.areas.hand.cards.iter_mut().for_each(|c| c.rank = Rank::Two);
+			(g.round.mail_rank.rank, g.round.discards_left) = (Rank::Two, 1.0);
+			let order = |g: &Game| g.areas.jokers.iter().map(|c| c.core.id).collect::<Vec<_>>();
+			let (stood, dollars) = (order(&g), g.run.dollars);
+			let mut run = Run::new(g, 1);
+			run.advance(&player, &mut desk);
+			let stands = order(&run.game);
+			let toss = run.view.acts.iter().find(|(_, a)| matches!(a, Act::Move(m) if !m.play));
+			let Some(&(k, Act::Move(m))) = toss else { panic!("cards can be thrown away") };
+			let pays = 10.0 * m.mask.count_ones() as f32;
+			assert_eq!(m.paid, pays);
+			run.act(usize::from(k), Again::default(), &player, &mut desk);
+			assert_eq!((run.game.run.dollars - dollars, order(&run.game)), (f64::from(pays), stands), "{copier:?}, first {stood:?}");
+		}
+		// Of two jokers that pay for the same discard they copy one: 5 for the king and as much by Blueprint, 5 for the faces.
+		for (jokers, pays) in [
+			(&[Joker::Blueprint, Joker::Mail, Joker::Faceless][..], 15.0),
+			(&[Joker::Faceless, Joker::Mail], 10.0),
+			(&[Joker::Faceless, Joker::Joker, Joker::Blueprint], 10.0),
+			(&[Joker::Blueprint, Joker::Joker, Joker::Mail], 10.0),
+		] {
+			let mut run = begin(jokers, &mut desk);
+			let ranks = [Rank::King, Rank::Queen, Rank::Jack];
+			run.game.areas.hand.cards.iter_mut().zip(ranks).for_each(|(c, r)| c.rank = r);
+			run.game.round.mail_rank.rank = Rank::King;
+			let said = Spoils::new(&run.game).discard(0b111);
+			let (mut round, before) = (InRound::new(1, false), run.game.run.dollars);
+			let toss = Move { play: false, mask: 0b111, ..run.view.acts.iter().find_map(|(_, a)| if let Act::Move(m) = a { Some(*m) } else { None }).expect("a move") };
+			assert!(round.make(&mut run.game, &toss, &mut desk.work));
+			assert_eq!((said, run.game.run.dollars - before), (pays, f64::from(pays)), "{jokers:?}");
+		}
+	}
+
+	/// A joker for rent can be sold in a round only where a play wins it as it stands, and what that costs the round is told; a consumable
+	/// only where there is no room for the planet of a blue seal.
+	#[test]
+	fn sales_in_a_round_make_way_or_save_the_rent() {
+		use Rank::{Eight, Five, Jack, Nine, Queen, Six, Three, Two};
+		let offered = |need: f64, discards: f64, consumables: usize, seal: Option<Seal>| {
+			let mut g = Game::new_run("RENT", Back::Red, Stake::Gold);
+			g.inject(Inject::joker(Joker::Joker));
+			g.areas.jokers[0].ability.rental = true;
+			for _ in 0..consumables {
+				g.inject(Inject::Consumable { card: Consumable::Tarot(Tarot::Lovers), edition: None });
+			}
+			g.step(Action::SelectBlind).unwrap();
+			for (i, (c, rank)) in g.areas.hand.cards.iter_mut().zip([Two, Three, Five, Six, Eight, Nine, Jack, Queen]).enumerate() {
+				(c.rank, c.suit) = (rank, Suit::ALL[i % 4]);
+			}
+			g.areas.hand.cards[0].seal = seal;
+			(g.round.hands_left, g.round.discards_left, g.blind.chips) = (1.0, discards, need);
+			let mut run = Run::new(g, 1);
+			run.advance(&player(), &mut Desk::default());
+			let sale = |k: u16| run.view.tokens[(usize::from(k) - VERBS) / 2].x[side(1)][2 + LEVELS];
+			let sales = run.view.acts.iter();
+			let jokers: Vec<f32> = sales.clone().filter(|(_, a)| matches!(a, Act::Game(Action::SellJoker(_)))).map(|&(k, _)| sale(k)).collect();
+			(jokers, sales.filter(|(_, a)| matches!(a, Act::Game(Action::SellConsumable(_)))).count())
+		};
+		// The highest card is a queen: (5 + 10) x (1 + 4) with the joker, 15 without it.
+		assert_eq!(offered(75.0, 0.0, 2, None), (vec![-1.0], 0));
+		assert_eq!(offered(15.0, 0.0, 2, Some(Seal::Blue)), (vec![0.0], 2));
+		assert_eq!(offered(15.0, 0.0, 1, Some(Seal::Blue)), (vec![0.0], 0));
+		assert_eq!(offered(5000.0, 0.0, 2, Some(Seal::Purple)), (vec![], 0));
+		assert_eq!(offered(5000.0, 1.0, 2, Some(Seal::Purple)), (vec![], 2));
+	}
+
 	/// Luchador, sold against The Wall, ends the round where half of what the boss asks for is scored: what comes after is no
 	/// part of it.
 	#[test]
@@ -2564,6 +3563,42 @@ mod tests {
 		assert!(matches!(run.rounds[..], [(_, true, _)]));
 	}
 
+	/// A sale can make the hand larger, and cards are drawn for it at once: which ones nobody can know before.
+	#[test]
+	fn a_sale_that_draws_cards_does_not_tell_which() {
+		let (player, mut desk) = (player(), Desk::default());
+		for (joker, boss) in [(Joker::Stuntman, None), (Joker::MerryAndy, None), (Joker::Luchador, Some(BlindKind::Manacle))] {
+			let mut g = Game::new_run("DRAWN", Back::Red, Stake::Gold);
+			// With Campfire any sale can save a round in danger, and is offered then.
+			g.inject(Inject::joker(Joker::Campfire));
+			g.inject(Inject::joker(joker));
+			if let Some(boss) = boss {
+				g.blind_select.boss = boss;
+				for slot in [BlindSlot::Small, BlindSlot::Big] {
+					g.blind_select.states[slot] = sim::game::BlindStatus::Defeated;
+				}
+				g.blind_select.states[BlindSlot::Boss] = sim::game::BlindStatus::Select;
+				g.blind_select.on_deck = Some(BlindSlot::Boss);
+			}
+			g.step(Action::SelectBlind).unwrap();
+			g.blind.chips = 5000.0;
+			let mut run = Run::new(g, 1);
+			run.advance(&player, &mut desk);
+			let sales = run.view.acts.iter().filter_map(|&(_, act)| match act {
+				Act::Game(sale @ Action::SellJoker(_)) => Some(sale),
+				_ => None,
+			});
+			let sales: Vec<Action> = sales.collect();
+			let [sale] = sales[..] else { panic!("{joker:?}: {sales:?}") };
+			let mut after = run.game.clone();
+			after.step(sale).unwrap();
+			assert!(after.areas.deck.len() < run.game.areas.deck.len(), "{joker:?} has cards drawn");
+			for n in 1..9 {
+				assert!(shown(&unseen(&run, n, &player, &mut desk)) == shown(&run), "{joker:?}, {n}");
+			}
+		}
+	}
+
 	/// The first shop of a run with strong hands and $50.
 	fn shop(seed: &str) -> Run {
 		let (player, mut desk) = (player(), Desk::default());
@@ -2579,6 +3614,173 @@ mod tests {
 			run.act(first, Again::default(), &player, &mut desk);
 		}
 		run
+	}
+
+	/// What a sale does to the build is told with room for more jokers as well: with Joker Stencil any other joker sold multiplies.
+	#[test]
+	fn a_sale_is_told_with_room_to_spare() {
+		let sale = |jokers: &[Joker]| {
+			let mut run = shop("STENCIL");
+			jokers.iter().for_each(|&j| run.game.inject(Inject::joker(j)));
+			run.look(&player(), &mut Desk::default());
+			let last = &run.view.tokens[jokers.len() - 1];
+			assert_eq!((last.id, last.x[WEAKEST]), (identity(Kind::Joker(jokers[jokers.len() - 1])), 0.0));
+			let x = &last.x[side(1)];
+			assert_eq!(x[1], 1.0, "{jokers:?}");
+			x[2..2 + LEVELS].to_vec()
+		};
+		assert!(sale(&[Joker::Joker, Joker::Egg]).iter().all(|&l| l == 0.0));
+		assert!(sale(&[Joker::Stencil, Joker::Egg]).iter().all(|&l| (l - 1.25f32.log2() / 2.0).abs() < 1e-3));
+	}
+
+	/// A joker that costs more than there is can be had for one that is sold and brings enough.
+	#[test]
+	fn a_joker_too_dear_can_be_had_for_another() {
+		use Joker::{CreditCard, Egg};
+		let (player, mut desk) = (player(), Desk::default());
+		// Which joker goes for one that costs eight dollars, and the money left then.
+		let mut offer = |dollars: f64, held: &[(Joker, f64)]| {
+			let mut run = shop("DEAR");
+			run.game.inject(Inject::joker(Joker::Cavendish));
+			let mut dear = run.game.areas.jokers.pop().unwrap();
+			dear.core.cost = 8.0;
+			run.game.areas.shop_jokers[0] = AnyCard::Card(dear);
+			for &(joker, price) in held {
+				run.game.inject(Inject::joker(joker));
+				let held = run.game.areas.jokers.last_mut().unwrap();
+				(held.core.sell_cost, held.ability.invis_rounds) = (price, 2.0);
+			}
+			run.game.run.dollars = dollars;
+			run.look(&player, &mut desk);
+			let (index, sold) = run.view.acts.iter().find_map(|&(i, act)| match act {
+				Act::Swap { joker, then: Action::BuyShopCard(0) } => Some((i, Some(joker))),
+				Act::Game(Action::BuyShopCard(0)) => Some((i, None)),
+				_ => None,
+			})?;
+			run.act(usize::from(index), Again::default(), &player, &mut desk);
+			assert!(run.over.is_none() && run.game.areas.jokers.iter().any(|c| c.is_joker(Joker::Cavendish)));
+			Some((sold.map(|k| held[usize::from(k)].0), run.game.run.dollars))
+		};
+		assert_eq!(offer(10.0, &[(Egg, 4.0)]), Some((None, 2.0)));
+		assert_eq!(offer(5.0, &[(Egg, 2.0)]), None);
+		assert_eq!(offer(5.0, &[(Egg, 2.0), (Joker::Joker, 4.0)]), Some((Some(Joker::Joker), 1.0)));
+		assert!(offer(5.0, &[(Joker::Joker, 4.0), (Egg, 3.0)]).is_some_and(|(sold, _)| sold.is_some()));
+		// The credit goes with Credit Card.
+		assert_eq!(offer(-15.0, &[(CreditCard, 4.0)]), None);
+		assert_eq!(offer(-15.0, &[(CreditCard, 4.0), (Egg, 3.0)]), Some((Some(Egg), -20.0)));
+		// Which joker Invisible Joker leaves a copy of is up to chance, unless there is none.
+		assert_eq!(offer(5.0, &[(Joker::Invisible, 4.0)]), Some((Some(Joker::Invisible), 1.0)));
+		assert_eq!(offer(5.0, &[(Joker::Invisible, 4.0), (Egg, 2.0)]), None);
+	}
+
+	/// Card Sharp counts for a hand from the second time on that it is played in a blind to come, whatever was played in the last.
+	#[test]
+	fn card_sharp_counts_for_hands_played_again() {
+		let (player, luck) = (player(), PseudoRandom::new_untraced("test"));
+		let told = |jokers: &[Joker], played: f64, boss: BlindKind| {
+			let mut g = Game::new_run("SHARP", Back::Red, Stake::Gold);
+			jokers.iter().for_each(|&j| g.inject(Inject::joker(j)));
+			g.hands[HandType::Pair].played_this_round = played;
+			g.blind_select.boss = boss;
+			power(&g, &player, &mut Desk::default(), &luck).0
+		};
+		for boss in [BlindKind::Needle, BlindKind::Eye] {
+			let sharp = [Joker::CardSharp];
+			let (bare, sharp, after) = (told(&[], 0.0, boss), told(&sharp, 0.0, boss), told(&sharp, 2.0, boss));
+			assert_eq!((sharp.levels, sharp.ahead), (after.levels, after.ahead));
+			// Three hands out of four come to three times as much, to nine times where Blueprint copies it.
+			let raised = |p: &Power, by: f32| (0..LEVELS).all(|k| (p.levels[k] - bare.levels[k] - by.log2()).abs() < 1e-3);
+			assert!(raised(&sharp, 2.5), "{:?} {:?}", bare.levels, sharp.levels);
+			assert!(raised(&told(&[Joker::Blueprint, Joker::CardSharp], 0.0, boss), 7.0));
+			assert!(raised(&told(&[Joker::CardSharp, Joker::Blueprint], 0.0, boss), 2.5));
+			// Not where there is a single hand, or none counts twice.
+			let changed = |k: usize| (sharp.ahead[k] - bare.ahead[k]).abs() > 1e-5;
+			assert!(changed(0) && changed(1) && !changed(2), "{boss:?} {:?} {:?}", bare.ahead, sharp.ahead);
+		}
+	}
+
+	/// The blinds to come ask for what they do and have the hands and discards they do once Burglar, those that copy it then,
+	/// and Chicot are through with them.
+	#[test]
+	fn burglar_counts_in_the_blinds_to_come() {
+		use Joker::{Blueprint, Brainstorm, Burglar, Chicot, RiffRaff};
+		let (player, mut desk) = (player(), Desk::default());
+		let cases: [(&[Joker], BlindKind); 12] = [
+			(&[Burglar], BlindKind::Hook),
+			(&[Burglar, Blueprint], BlindKind::Hook),
+			(&[Blueprint, Brainstorm, Burglar], BlindKind::Hook),
+			(&[Burglar, RiffRaff, Blueprint], BlindKind::Hook),
+			(&[Burglar], BlindKind::Needle),
+			(&[Burglar, Brainstorm], BlindKind::Water),
+			(&[Burglar, Chicot], BlindKind::Water),
+			(&[Chicot, Burglar], BlindKind::Water),
+			(&[Chicot, Burglar], BlindKind::Needle),
+			(&[Chicot], BlindKind::Needle),
+			(&[Chicot], BlindKind::Wall),
+			(&[Chicot], BlindKind::FinalVessel),
+		];
+		for (jokers, boss) in cases {
+			let mut g = Game::new_run("BURGLAR", Back::Red, Stake::Gold);
+			g.areas.limits.jokers.limit = 7.0;
+			jokers.iter().for_each(|&j| g.inject(Inject::joker(j)));
+			g.blind_select.boss = boss;
+			for slot in [BlindSlot::Small, BlindSlot::Big] {
+				g.blind_select.states[slot] = sim::game::BlindStatus::Defeated;
+			}
+			g.blind_select.states[BlindSlot::Boss] = sim::game::BlindStatus::Select;
+			g.blind_select.on_deck = Some(BlindSlot::Boss);
+			let told = upcoming(&g)[0];
+			let mut run = Run::new(g, 1);
+			run.advance(&player, &mut desk);
+			while run.game.flow.phase == Phase::BlindSelect {
+				run.act(0, Again::default(), &player, &mut desk);
+			}
+			let (r, chips) = (&run.game.round, run.game.blind.chips);
+			let told = (told.hands as f64, told.discards as f64, f64::from(told.chips));
+			assert_eq!((r.hands_left, r.discards_left, chips), told, "{jokers:?} {boss:?}");
+		}
+	}
+
+	/// What a consumable that is bought or sold changes is told where a joker counts the money or the cards sold.
+	#[test]
+	fn a_consumable_that_comes_or_goes_is_told_where_it_counts() {
+		let (player, mut desk) = (player(), Desk::default());
+		let mut told = |joker: Joker| {
+			let mut run = shop("COUNTED");
+			run.game.inject(Inject::joker(joker));
+			for _ in 0..2 {
+				run.game.inject(Inject::Consumable { card: Consumable::Tarot(Tarot::Star), edition: None });
+			}
+			let mut star = run.game.areas.consumables.pop().unwrap();
+			star.core.cost = 3.0;
+			run.game.areas.shop_jokers[0] = AnyCard::Card(star);
+			run.look(&player, &mut desk);
+			let effect = |place: Place, slot: usize| {
+				let t = run.view.tokens.iter().find(|t| t.area == place as u8).expect("on the table");
+				let x = &t.x[side(slot)];
+				(x[1], x[2..2 + LEVELS].iter().sum::<f32>())
+			};
+			(effect(Place::Consumable, 1), effect(Place::Shop, 0))
+		};
+		assert_eq!(told(Joker::Joker), ((0.0, 0.0), (0.0, 0.0)));
+		let (sold, bought) = told(Joker::Bull);
+		assert!(sold.0 == 1.0 && sold.1 > 0.0 && bought.0 == 1.0 && bought.1 < 0.0, "{sold:?} {bought:?}");
+		let (sold, bought) = told(Joker::Campfire);
+		assert!(sold.0 == 1.0 && sold.1 > 0.0 && bought == (0.0, 0.0), "{sold:?} {bought:?}");
+		// So it is in a round, where one can go to make room for what a Blue Seal brings.
+		let mut run = Run::new(Game::new_run("COUNTED", Back::Red, Stake::Gold), 1);
+		run.advance(&player, &mut desk);
+		run.act(0, Again::default(), &player, &mut desk);
+		assert_eq!(run.game.flow.phase, Phase::Round);
+		run.game.inject(Inject::joker(Joker::Bull));
+		for _ in 0..2 {
+			run.game.inject(Inject::Consumable { card: Consumable::Tarot(Tarot::Star), edition: None });
+		}
+		run.game.areas.hand.cards[0].seal = Some(Seal::Blue);
+		run.look(&player, &mut desk);
+		let sold = run.view.tokens.iter().find(|t| t.area == Place::Consumable as u8).expect("on the table");
+		let x = &sold.x[side(1)];
+		assert!(x[1] == 1.0 && x[2..2 + LEVELS].iter().sum::<f32>() > 0.0, "{x:?}");
 	}
 
 	/// Wraith bought and used takes its price and all the money that is left.
@@ -2714,6 +3916,8 @@ mod tests {
 			let mut g = Game::new_run(&format!("TRIED{seed}"), backs[seed % backs.len()], Stake::Gold);
 			for _ in 0..r.below(6) {
 				g.inject(Inject::joker(ALL_JOKERS[r.below(ALL_JOKERS.len())]));
+				let sticker = &mut g.areas.jokers.last_mut().unwrap().ability.sticker;
+				*sticker = (r.below(3) == 0).then(|| Sticker::Perishable { tally: 1.0 + r.below(5) as f64 });
 			}
 			let mut change = |g: &mut Game, steel: bool| {
 				let k = r.below(g.areas.deck.len());
@@ -2733,12 +3937,22 @@ mod tests {
 			while change(&mut g, seed % 2 == 0) > 0 {}
 			g.blind_select.boss = ALL_BLINDS[seed % ALL_BLINDS.len()];
 			desk.memo = Memo::default();
+			let mut same = |other: &Game| {
+				let (a, b) = (power(other, &player, &mut desk, &luck), power(other, &player, &mut Desk::default(), &luck));
+				let jokers = || other.areas.jokers.iter().map(|c| c.kind).collect::<Vec<_>>();
+				assert_eq!((a.1, a.0.levels, a.0.ahead), (b.1, b.0.levels, b.0.ahead), "{seed}: {:?}", jokers());
+			};
 			for _ in 0..6 {
 				let mut other = g.clone();
 				while change(&mut other, seed % 2 == 0) > 0 {}
-				let (a, b) = (power(&other, &player, &mut desk, &luck), power(&other, &player, &mut Desk::default(), &luck));
-				let jokers = || other.areas.jokers.iter().map(|c| c.kind).collect::<Vec<_>>();
-				assert_eq!((a.1, a.0.levels, a.0.ahead), (b.1, b.0.levels, b.0.ahead), "{seed}: {:?}", jokers());
+				same(&other);
+				// The level of a hand raised, and the same build against the blinds after the next.
+				other.hands.level_up(HandType::ALL[seed % HandType::ALL.len()], 1.0);
+				same(&other);
+				other.blind_select.states[BlindSlot::Small] = sim::game::BlindStatus::Skipped;
+				other.blind_select.states[BlindSlot::Big] = sim::game::BlindStatus::Select;
+				other.blind_select.on_deck = Some(BlindSlot::Big);
+				same(&other);
 			}
 		}
 	}
@@ -2776,6 +3990,82 @@ mod tests {
 			});
 		}
 		assert!(n > 400, "{n}");
+	}
+
+	/// What a build is told to come to does not hang on where the deck happens to hold a card.
+	#[test]
+	fn cards_alike_are_told_alike() {
+		let (player, mut desk, luck) = (player(), Desk::default(), PseudoRandom::new_untraced("look"));
+		let mut levels = |jokers: &[Joker], change: &dyn Fn(&mut PlayingCard)| {
+			let mut g = Game::new_run("ALIKE", Back::Red, Stake::Gold);
+			for &joker in jokers {
+				g.inject(Inject::joker(joker));
+			}
+			g.areas.deck.iter_mut().for_each(change);
+			power(&g, &player, &mut desk, &luck).0.levels
+		};
+		let near = |a: [f32; LEVELS], b: [f32; LEVELS]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+		let bare = levels(&[], &|_| {});
+		for enhancement in [Enhancement::Mult, Enhancement::Glass, Enhancement::Bonus, Enhancement::Steel, Enhancement::Lucky] {
+			let with = Suit::ALL.map(|suit| {
+				levels(&[], &|c| {
+					if c.rank == Rank::Nine && c.suit == suit {
+						c.enhancement = enhancement;
+					}
+				})
+			});
+			// Pairs, two of four cards. Which suit makes the best flush is another matter.
+			assert!(with.iter().all(|w| (w[1] - with[0][1]).abs() < 1e-3 && (w[7] - with[0][7]).abs() < 1e-3), "{enhancement:?}: {with:?}");
+			assert!(with[0][1] > bare[1] + 1e-3, "{enhancement:?}");
+		}
+		// A flush of any suit has each of its cards as often.
+		let foil = Rank::ALL.map(|rank| {
+			levels(&[], &|c| {
+				if c.rank == rank && c.suit == Suit::Clubs {
+					c.core.edition = Some(Edition::Foil);
+				}
+			})
+		});
+		assert!(foil.iter().all(|f| (f[5] - foil[0][5]).abs() < 1e-3) && foil[0][5] > bare[5] + 0.1, "{foil:?}");
+		// Any steel card helps alike.
+		let steel = [Rank::Two, Rank::Eight, Rank::King].map(|rank| {
+			levels(&[], &|c| {
+				if c.rank == rank && c.suit == Suit::Hearts {
+					c.enhancement = Enhancement::Steel;
+				}
+			})
+		});
+		assert!(near(steel[0], steel[1]) && near(steel[0], steel[2]), "{steel:?}");
+		// Held or not, steel counts for the jokers that count it: sixteen enhanced cards are enough for Driver's License.
+		let made_of = |steel: usize, bonus: usize| {
+			move |c: &mut PlayingCard| {
+				let at = usize::from(c.rank.id()) - 2 + 13 * (c.suit as usize);
+				if at < steel {
+					c.enhancement = Enhancement::Steel;
+				} else if at < steel + bonus {
+					c.enhancement = Enhancement::Bonus;
+				}
+			}
+		};
+		let more = |a: [f32; LEVELS], b: [f32; LEVELS]| a[1] - b[1];
+		let licence = [(13, 3), (13, 2)].map(|(s, b)| more(levels(&[Joker::DriversLicense], &made_of(s, b)), levels(&[], &made_of(s, b))));
+		assert!((licence[0] - 3f32.log2()).abs() < 1e-3 && licence[1].abs() < 1e-3, "{licence:?}");
+		let counted = more(levels(&[Joker::SteelJoker], &made_of(13, 0)), levels(&[], &made_of(13, 0)));
+		assert!((counted - (1.0 + 0.2 * 13.0f32).log2()).abs() < 1e-2, "{counted}");
+		// A copy of Mime works as Mime does.
+		let mimes = [[Joker::Blueprint, Joker::Mime], [Joker::Mime, Joker::Mime]].map(|j| levels(&j, &made_of(4, 0)));
+		assert!(near(mimes[0], mimes[1]), "{mimes:?}");
+		assert!(mimes[0][1] > levels(&[Joker::Mime], &made_of(4, 0))[1] + 1e-2);
+		// Jokers for one suit are worth as much whichever it is, and those for held cards something.
+		let suits = [Joker::GreedyJoker, Joker::LustyJoker, Joker::WrathfulJoker, Joker::GluttenousJoker].map(|j| levels(&[j], &|_| {}));
+		assert!(suits.iter().all(|s| near(*s, suits[0])), "{suits:?}");
+		assert!(suits[0][1] > bare[1] + 0.1);
+		for joker in [Joker::Baron, Joker::ShootTheMoon, Joker::RaisedFist] {
+			assert!(levels(&[joker], &|_| {})[1] > bare[1] + 0.1, "{joker:?}");
+		}
+		// Bloodstone multiplies for half of the hearts of a flush, luck aside.
+		let stone = levels(&[Joker::Bloodstone], &|_| {});
+		assert!((stone[5] - bare[5] - 5.0 * 1.25f32.log2()).abs() < 1e-2, "{} {}", stone[5], bare[5]);
 	}
 
 	/// A run before the small blind of an `ante`, with these tags for it and for the big one.
@@ -2858,27 +4148,67 @@ mod tests {
 		}
 	}
 
-	/// A hand whose cards all have an enhancement can still be given another one, and what that brings is stated.
+	/// A hand whose cards all have an enhancement can still be given another one, and what that brings is stated. Where games do
+	/// not count the best card for it is shown and one of the others, any of them.
 	#[test]
 	fn a_card_that_has_everything_can_still_be_changed() {
-		let mut g = Game::new_run("CHANGE", Back::Red, Stake::Gold);
-		for c in &mut g.areas.deck {
-			c.enhancement = Enhancement::Bonus;
+		let sets = |seed: u64, close: bool| {
+			let mut g = Game::new_run("CHANGE", Back::Red, Stake::Gold);
+			for c in &mut g.areas.deck {
+				c.enhancement = Enhancement::Bonus;
+			}
+			// In danger those that help the most at once are shown as well.
+			for hand in HandType::ALL {
+				g.hands.level_up(hand, 15.0);
+			}
+			g.inject(Inject::Consumable {
+				card: Consumable::Tarot(Tarot::Justice),
+				edition: None,
+			});
+			let mut run = Run::new(g, seed);
+			run.close = close;
+			run.advance(&player(), &mut Desk::default());
+			if run.game.flow.phase == Phase::BlindSelect {
+				run.act(0, Again::default(), &player(), &mut Desk::default());
+			}
+			let targets = (0..run.view.tokens.len()).filter(|&k| run.view.tokens[k].area == Place::Target as u8);
+			let told = targets.inspect(|&k| {
+				assert_eq!(run.view.tokens[k].x[side(0)][1], 1.0);
+				assert!(run.view.offered().any(|i| i == VERBS + 2 * k));
+			});
+			told.map(|k| run.view.tokens[k].x[PLAIN..PLAIN + FACE].to_vec()).collect::<Vec<_>>()
+		};
+		let all = sets(1, true);
+		assert_eq!(all.len(), 4);
+		let mut seen = [0; 4];
+		for seed in 0..40 {
+			let two = sets(seed, false);
+			assert!(two.len() == 2 && two[0] == all[0]);
+			seen[all.iter().position(|x| *x == two[1]).unwrap()] += 1;
 		}
+		assert!(seen[0] == 0 && seen[1..].iter().all(|&n| n >= 5), "{seen:?}");
+	}
+
+	/// Where two cards are left to change both are shown, whatever is drawn.
+	#[test]
+	fn the_last_two_cards_to_change_are_both_shown() {
+		let mut g = Game::new_run("CHANGE", Back::Red, Stake::Gold);
 		g.inject(Inject::Consumable {
-			card: Consumable::Tarot(Tarot::Justice),
+			card: Consumable::Tarot(Tarot::Devil),
 			edition: None,
 		});
-		let mut run = Run::new(g, 1);
-		run.advance(&player(), &mut Desk::default());
-		if run.game.flow.phase == Phase::BlindSelect {
-			run.act(0, Again::default(), &player(), &mut Desk::default());
-		}
-		let targets: Vec<usize> = (0..run.view.tokens.len()).filter(|&k| run.view.tokens[k].area == Place::Target as u8).collect();
-		assert_eq!(targets.len(), 4);
-		for k in targets {
-			assert_eq!(run.view.tokens[k].x[side(0)][1], 1.0);
-			assert!(run.view.offered().any(|i| i == VERBS + 2 * k));
+		for seed in 0..20 {
+			let mut run = Run::new(g.clone(), seed);
+			run.advance(&player(), &mut Desk::default());
+			if run.game.flow.phase == Phase::BlindSelect {
+				run.act(0, Again::default(), &player(), &mut Desk::default());
+			}
+			for c in run.game.areas.hand.cards.iter_mut().skip(2) {
+				c.enhancement = Enhancement::Bonus;
+			}
+			run.look(&player(), &mut Desk::default());
+			let shown = run.view.tokens.iter().filter(|t| t.area == Place::Target as u8).count();
+			assert_eq!(shown, 2, "{seed}");
 		}
 	}
 
@@ -2906,6 +4236,201 @@ mod tests {
 		let (tooth, plant, head) = (chance(BlindKind::Tooth), chance(BlindKind::Plant), chance(BlindKind::Head));
 		assert!(tooth[2] != plant[2] && plant == head, "{tooth:?} {plant:?} {head:?}");
 		assert_eq!(tooth[..2], plant[..2]);
+	}
+
+	/// A joker that perishes counts as ever up to then, and from then on as the game has it once it has perished.
+	#[test]
+	fn a_joker_counts_until_it_perishes() {
+		use Joker as J;
+		let (player, luck) = (player(), PseudoRandom::new_untraced("test"));
+		let given = [J::Cavendish, J::Juggler, J::Drunkard, J::Oops, J::MerryAndy, J::Troubadour, J::Stuntman, J::TurtleBean, J::Popcorn, J::Burglar, J::Chicot];
+		for (n, joker) in given.into_iter().enumerate() {
+			for beside in [J::Bloodstone, J::Banner, J::Baron, J::Blueprint] {
+				let boss = [BlindKind::Head, BlindKind::Water, BlindKind::Needle, BlindKind::Psychic][n % 4];
+				let told = |tally: Option<f64>| {
+					let mut g = Game::new_run("PERISH", Back::Red, Stake::Gold);
+					[beside, joker].into_iter().for_each(|j| g.inject(Inject::joker(j)));
+					g.areas.jokers[1].ability.sticker = tally.map(|tally| Sticker::Perishable { tally });
+					g.blind_select.boss = boss;
+					// The game looks at what has perished as a blind begins.
+					g.step(Action::SelectBlind).unwrap();
+					assert_eq!(g.areas.jokers[1].core.debuff, tally == Some(0.0));
+					power(&g, &player, &mut Desk::default(), &luck).0.ahead
+				};
+				let (ever, never) = (told(None), told(Some(0.0)));
+				for tally in 1..=5 {
+					let ahead = told(Some(tally as f64));
+					assert_eq!(ahead[..tally], ever[..tally], "{joker:?} beside {beside:?}, {tally} left");
+					assert_eq!(ahead[tally..], never[tally..], "{joker:?} beside {beside:?}, {tally} left");
+				}
+			}
+		}
+	}
+
+	/// What wears off with the rounds counts in every blind for what is left of it by then.
+	#[test]
+	fn what_wears_off_counts_for_what_is_left() {
+		use Joker as J;
+		let (player, luck) = (player(), PseudoRandom::new_untraced("test"));
+		// The chances with a joker that bears these numbers, with none if there is none, and with so many more cards in hand.
+		let told = |joker: Option<(Joker, [f64; 4])>, more: f64, boss: BlindKind| {
+			let mut g = Game::new_run("WEAR", Back::Red, Stake::Gold);
+			g.blind_select.boss = boss;
+			g.areas.hand.limit.change(more);
+			if let Some((joker, numbers)) = joker {
+				g.inject(Inject::joker(joker));
+				let a = &mut g.areas.jokers[0].ability;
+				[a.mult, a.chips, a.x_mult, a.extra] = numbers;
+			}
+			power(&g, &player, &mut Desk::default(), &luck).0.ahead
+		};
+		let hook = BlindKind::Hook;
+		let none = told(None, 0.0, hook);
+		// A joker, and one that adds the same but keeps it with the number it has by every blind, or nothing once it is gone.
+		type Left = fn(f64) -> Option<(Joker, [f64; 4])>;
+		let cases: [(Joker, [f64; 4], Left); 8] = [
+			(J::Popcorn, [20.0, 0.0, 1.0, 0.0], |k| (k < 5.0).then_some((J::Flash, [20.0 - 4.0 * k, 0.0, 1.0, 0.0]))),
+			(J::IceCream, [0.0, 100.0, 1.0, 0.0], |k| Some((J::Castle, [0.0, 100.0 - 15.0 * k, 1.0, 0.0]))),
+			(J::IceCream, [0.0, 20.0, 1.0, 0.0], |k| (k < 2.0).then_some((J::Castle, [0.0, 20.0 - 15.0 * k, 1.0, 0.0]))),
+			(J::Selzer, [0.0, 0.0, 1.0, 10.0], |k| (k < 4.0).then_some((J::Selzer, [0.0, 0.0, 1.0, 1000.0]))),
+			(J::GrosMichel, [15.0, 0.0, 1.0, 0.0], |k| (k < 4.0).then_some((J::Flash, [15.0, 0.0, 1.0, 0.0]))),
+			(J::Campfire, [0.0, 0.0, 3.0, 0.0], |k| (k < 3.0).then_some((J::Constellation, [0.0, 0.0, 3.0, 0.0]))),
+			(J::HitTheRoad, [0.0, 0.0, 2.0, 0.0], |k| (k < 1.0).then_some((J::Constellation, [0.0, 0.0, 2.0, 0.0]))),
+			(J::Cavendish, [0.0, 0.0, 1.0, 0.0], |_| Some((J::Constellation, [0.0, 0.0, 3.0, 0.0]))),
+		];
+		for (joker, numbers, left) in cases {
+			let ahead = told(Some((joker, numbers)), 0.0, hook);
+			for (k, told_of) in ahead.into_iter().enumerate() {
+				assert_eq!(told_of, told(left(k as f64), 0.0, hook)[k], "{joker:?} {numbers:?}, blind {k}");
+			}
+			assert_ne!(ahead[0], none[0], "{joker:?}");
+		}
+		let bean = told(Some((J::TurtleBean, [0.0, 0.0, 1.0, 5.0])), 0.0, hook);
+		(0..AHEAD).for_each(|k| assert_eq!(bean[k], told(None, 5.0 - k as f64, hook)[k], "Turtle Bean, blind {k}"));
+		// A single hand is the last one, and without discards none is left.
+		for (boss, joker, like) in [
+			(BlindKind::Needle, J::Acrobat, (J::Cavendish, [0.0, 0.0, 1.0, 0.0])),
+			(BlindKind::Water, J::MysticSummit, (J::Flash, [15.0, 0.0, 1.0, 0.0])),
+		] {
+			let (counts, same) = (told(Some((joker, [0.0, 0.0, 1.0, 0.0])), 0.0, boss), told(Some(like), 0.0, boss));
+			assert!(counts[2] == same[2] && counts[1] != same[1], "{joker:?} {counts:?} {same:?}");
+		}
+	}
+
+	/// Jokers wear off before they perish, no faster than the hands left allow, and by the odds of every round.
+	#[test]
+	fn the_way_goes_round_by_round() {
+		use Joker as J;
+		let (player, luck) = (player(), PseudoRandom::new_untraced("test"));
+		let told = |jokers: &[Joker], set: &dyn Fn(&mut Game)| {
+			let mut g = Game::new_run("ROUNDS", Back::Red, Stake::Gold);
+			jokers.iter().for_each(|&j| g.inject(Inject::joker(j)));
+			g.step(Action::SelectBlind).unwrap();
+			set(&mut g);
+			power(&g, &player, &mut Desk::default(), &luck).0.ahead
+		};
+		let sticker = |tally: f64| Some(Sticker::Perishable { tally });
+		// Popcorn that comes to its end leaves its place, even in the round it would have perished in.
+		let eaten = told(&[J::Popcorn, J::Abstract], &|g| {
+			let a = &mut g.areas.jokers[0].ability;
+			(a.mult, a.sticker) = (4.0, sticker(1.0));
+		});
+		assert_eq!(eaten[1..], told(&[J::Abstract], &|_| {})[1..]);
+		// The last hand of a round takes no more than five chips, three later ones all that are left.
+		let melted = told(&[J::IceCream], &|g| (g.areas.jokers[0].ability.chips, g.round.hands_left) = (10.0, 1.0));
+		assert_eq!(melted[1], told(&[J::Castle], &|g| g.areas.jokers[0].ability.chips = 5.0)[1]);
+		assert_eq!(melted[2..], told(&[], &|_| {})[2..]);
+		// Where Gros Michel is twice as likely to go in the first round it is gone by the fourth blind, else by the fifth: Oops
+		// perishes before that is drawn if it lies to the left.
+		let without = told(&[J::Oops], &|g| (g.areas.jokers[0].core.debuff, g.run.probabilities) = (true, 1.0));
+		for (oops, end) in [(1, 3), (0, 4)] {
+			let jokers = if oops == 0 { [J::Oops, J::GrosMichel] } else { [J::GrosMichel, J::Oops] };
+			let michel = told(&jokers, &|g| g.areas.jokers[oops].ability.sticker = sticker(1.0));
+			assert!(michel[end - 1] != without[end - 1] && michel[end] == without[end], "{jokers:?}");
+		}
+		// Which hands were played counts for Card Sharp in this round alone.
+		let played = told(&[J::CardSharp], &|g| g.hands[HandType::Pair].played_this_round = 1.0);
+		assert_eq!(played[1..], told(&[J::CardSharp], &|_| {})[1..]);
+		// A larger hand holds more kings in the next round alone.
+		let tag = sim::game::Tag { kind: TagKind::Juggle, triggered: false, orbital_hand: None, id: 1 };
+		let kings = |juggled: bool, more: f64| {
+			let mut g = Game::new_run("ROUNDS", Back::Red, Stake::Gold);
+			g.inject(Inject::joker(J::Baron));
+			g.areas.hand.limit.change(more);
+			g.tags.held.extend(juggled.then_some(tag));
+			power(&g, &player, &mut Desk::default(), &luck).0.ahead
+		};
+		assert_eq!(kings(true, 0.0)[0], kings(false, 3.0)[0]);
+		assert_eq!(kings(true, 0.0)[1..], kings(false, 0.0)[1..]);
+		// What is known of a build with more hands left tells nothing of one that wears off less.
+		let mut desk = Desk::default();
+		let mut g = Game::new_run("ROUNDS", Back::Red, Stake::Gold);
+		g.inject(Inject::joker(J::IceCream));
+		g.step(Action::SelectBlind).unwrap();
+		g.areas.jokers[0].ability.chips = 10.0;
+		for hands in [2.0, 1.0] {
+			g.round.hands_left = hands;
+			let ahead = power(&g, &player, &mut desk, &luck).0.ahead;
+			assert_eq!(ahead, power(&g, &player, &mut Desk::default(), &luck).0.ahead, "{hands} left");
+		}
+		// A build is told by the blind it meets, not by how many others it was before: the hand just played is forgotten by the
+		// second blind, and what Campfire has by the fourth.
+		let mut desk = Desk::default();
+		let mut g = Game::new_run("ROUNDS", Back::Red, Stake::Gold);
+		[J::CardSharp, J::Campfire].into_iter().for_each(|j| g.inject(Inject::joker(j)));
+		g.step(Action::SelectBlind).unwrap();
+		g.areas.jokers[1].ability.x_mult = 2.0;
+		for (played, hands) in [(0.0, 4.0), (1.0, 3.0)] {
+			(g.hands[HandType::Pair].played_this_round, g.round.hands_left) = (played, hands);
+			let ahead = power(&g, &player, &mut desk, &luck).0.ahead;
+			assert_eq!(ahead, power(&g, &player, &mut Desk::default(), &luck).0.ahead, "{played} played");
+		}
+	}
+
+	/// The size of a hand is told for every blind without what holds for one round alone.
+	#[test]
+	fn a_hand_is_larger_or_smaller_for_one_round() {
+		let sizes = |g: &Game| upcoming(g).map(|b| b.size);
+		let mut g = Game::new_run("SIZES", Back::Red, Stake::Gold);
+		g.blind_select.boss = BlindKind::Manacle;
+		assert_eq!(sizes(&g), [8, 8, 7, 8, 8, 8]);
+		g.tags.held.push(sim::game::Tag { kind: TagKind::Juggle, triggered: false, orbital_hand: None, id: 1 });
+		assert_eq!(sizes(&g), [11, 8, 7, 8, 8, 8]);
+		g.step(Action::SelectBlind).unwrap();
+		assert_eq!((g.areas.hand.limit.limit, sizes(&g)), (11.0, [11, 8, 7, 8, 8, 8]));
+		let mut g = Game::new_run("SIZES", Back::Red, Stake::Gold);
+		g.blind_select.boss = BlindKind::Manacle;
+		for slot in [BlindSlot::Small, BlindSlot::Big] {
+			g.blind_select.states[slot] = sim::game::BlindStatus::Defeated;
+		}
+		g.blind_select.states[BlindSlot::Boss] = sim::game::BlindStatus::Select;
+		g.blind_select.on_deck = Some(BlindSlot::Boss);
+		g.inject(Inject::joker(Joker::Luchador));
+		g.step(Action::SelectBlind).unwrap();
+		assert_eq!((g.areas.hand.limit.limit, sizes(&g)[..3].to_vec()), (7.0, vec![7, 8, 8]));
+		g.step(Action::SellJoker(0)).unwrap();
+		assert_eq!((g.areas.hand.limit.limit, sizes(&g)[..3].to_vec()), (8.0, vec![8, 8, 8]));
+	}
+
+	/// The jokers said to change no score do not, whatever others are held.
+	#[test]
+	fn idle_jokers_change_no_score() {
+		let luck = PseudoRandom::new_untraced("test");
+		let (mut r, mut desk) = (Xorshift::new(5), Desk::default());
+		let backs: Vec<Back> = Back::simulated().collect();
+		let others: Vec<Joker> = ALL_JOKERS.into_iter().filter(|j| !COUNT_TURNS.contains(j)).collect();
+		for (n, joker) in IDLE.into_iter().cycle().take(40 * IDLE.len()).enumerate() {
+			let mut g = Game::new_run(&format!("IDLE{n}"), backs[n % backs.len()], Stake::Gold);
+			(0..3).for_each(|_| g.inject(Inject::joker(others[r.below(others.len())])));
+			g.inject(Inject::joker(joker));
+			let at = r.below(g.areas.jokers.len());
+			let c = g.areas.jokers.pop().unwrap();
+			g.areas.jokers.insert(at, c);
+			let with = typical(&g, &mut desk, &luck);
+			g.areas.jokers[at].core.debuff = true;
+			let others = || g.areas.jokers.iter().map(|c| c.kind).collect::<Vec<_>>();
+			assert_eq!(with, typical(&g, &mut desk, &luck), "{joker:?} among {:?}", others());
+		}
 	}
 
 	/// Crimson Heart disables a build's only joker; Verdant Leaf leaves the cards alone once the joker that is missed

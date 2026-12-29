@@ -33,11 +33,11 @@ uv pip install --python .venv/bin/python -e ".[agent]"
 
 `jimbomind eval`、`jimbomind replay`、`jimbomind last-hand` 和 `jimbomind pair` 的 `--sim-wheel` 必须指向已安装的那份 wheel：框架逐文件核对后，才把它的哈希写进记录，或与要重放的运行的版本比对。`last-hand` 检查旧版本跑出的运行时，另用 `--sim-commit` 给出那份 wheel 的分叉提交。
 
-训练驱动（`python -m jimbomind.train`）另需 `jimbomind[train]`（pyyaml、zstandard），以及分叉同一提交的 `agent/` 目录（基线配置、嵌入初值表、人类起始池）。Colab 运行时上的环境由控制端从归档安装，见 [Colab 训练与运行器](colab.md)。
+训练驱动（`python -m jimbomind.train`）另需 `jimbomind[train]`（pyyaml、zstandard），以及分叉同一提交的 `agent/` 目录（基线配置、嵌入初值表、人类起始池）。Colab 运行时上的环境由控制端从归档安装。
 
-## 自研智能体
+## JimboMind 智能体
 
-[自研智能体](own-agent.md)用不到上面的 wheel 和 `antezero-agent`。另外需要：
+[JimboMind 智能体](agent.md)用不到上面的 wheel 和 `antezero-agent`。另外需要：
 
 - 支持 CUDA 的 NVIDIA 显卡：测试和训练均在显卡上运行网络。已在 RTX 5070 Ti 和 RTX PRO 6000 上验证。
 - Rust stable 工具链（用 1.98.0 测过）和 C 编译器（如 gcc），编译原生模块 `native/`。Cargo 从 GitHub 取同一分叉提交的 `sim` crate。
@@ -48,7 +48,7 @@ uv pip install --python .venv/bin/python -e ".[agent]" ./native
 .venv/bin/python -c "import jimbomind_native, torch; print(torch.cuda.is_available())"
 ```
 
-最后一条应输出 `True`。改了 `native/` 的源码以后，重新执行第二条就会重新编译。权重的下载和核对见[权重](own-agent.md#权重)。
+最后一条应输出 `True`。改了 `native/` 的源码以后，重新执行第二条就会重新编译。权重的下载和核对见[权重](agent.md#权重)。
 
 ## 原版对拍工具
 
@@ -111,6 +111,6 @@ venv-client\Scripts\python.exe parity\client\replay.py --run <运行目录> --ga
    核对 `parity/Cargo.lock` 里两个包的 Git 来源、`rev` 和 `#` 后的实际提交。只接受此次换版所需的依赖变化，连同清单和桥一起提交。若出现无关变动或锁定构建失败，先查明原因。准入时仍按[原版对拍工具](#原版对拍工具)在 Windows 上做锁定构建并核对 `version` 输出。
 2. 更新本文的依赖说明、构建和安装命令中的提交号。在干净的输出目录按上文构建 wheel，保存归档和 SHA-256，在新环境安装它和同一提交的 `antezero-agent`。核对并更新 `src/jimbomind/provenance.py` 的 `_FORK`、上游基线、来源文件及摘要。
 3. 在候选环境把 `src/jimbomind/versions.py` 的 `FORK_COMMIT` 指向该提交，用新 wheel 和桥重新做[准入对拍](parity.md)。核对构建来源、桥的模拟器提交和运行记录中的提交及 wheel 摘要。换桥还要重做真实客户端冒烟，重新生成并核对[终局夹具证据](heldout.md)。通过后才将 `ADMITTED_WHEEL_SHA256` 设为这份归档的摘要，与上述钉版一起提交。
-4. 在已提交、干净的 HEAD 上，使用该版本的 JimboMind 按[Colab 归档步骤](colab.md)运行 `bundle`。核对 `BUNDLE.json` 的 `jimbomind_commit` 和 `fork_commit`，确认包内的 `versions.py`、分叉 `agent/` 和配套 wheel 来自上述版本，再更新训练和评测归档。正式评测只使用已准入的组合。
+4. 在已提交、干净的 HEAD 上，使用该版本的 JimboMind 运行 `python -m jimbomind.colab bundle --fork <分叉 checkout> --out <目录>`，得到含本仓库全部跟踪文件和分叉 `agent/` 的代码包。核对 `BUNDLE.json` 的 `jimbomind_commit` 和 `fork_commit`，确认包内的 `versions.py`、分叉 `agent/` 和配套 wheel 来自上述版本，再更新训练和评测归档。正式评测只使用已准入的组合。
 
 只重建同一提交的 wheel 时，用 `uv pip install --reinstall` 安装，之后的 `--sim-wheel` 指向实际安装的文件。摘要不同时可用于开发，但不能替代正式构建。更新 JimboMind 自身后重新执行[安装](#安装)中的最后一条命令。

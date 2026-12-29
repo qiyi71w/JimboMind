@@ -1,6 +1,6 @@
 # 正式评测与演练
 
-本机负责两阶段检查、消费登记、配对、场地选择、判定和复核材料。Colab 负责隐藏信息不变性检验、解码往返检验，以及选中模拟器场地时的整批推理。两边安装[同一份代码与 wheel](install.md)，用同一检查点、CUDA 和推理配置。本机另需 Windows 原版桥和[终局夹具证据](heldout.md)。Colab 使用带 `train` 依赖的运行环境。只在已分配、队列空闲的 GPU 上运行一个任务，按[运行器约定](colab.md)记账。命令不申请、释放机器或对外发布。
+本机负责两阶段检查、消费登记、配对、场地选择、判定和复核材料。Colab 负责隐藏信息不变性检验、解码往返检验，以及选中模拟器场地时的整批推理。两边安装[同一份代码与 wheel](install.md)，用同一检查点、CUDA 和推理配置。本机另需 Windows 原版桥和[终局夹具证据](heldout.md)。Colab 使用带 `train` 依赖的运行环境。只在已分配、队列空闲的 GPU 上运行一个任务。命令不申请、释放机器或对外发布。
 
 正式评测的配对两侧、两项检查和整批推理统一使用 FP32（`autocast=none`、`tf32=false`）。生成承诺前须用相同实现和精度重新取得开发面板记录。FP32 可减少跨设备的舍入差异，但不保证逐位复现。
 
@@ -33,7 +33,7 @@ python -m jimbomind.formal_worker checks --checkpoint MODEL.pt --sim-wheel WHEEL
 
 `candidates` 填筛选过的候选总数；自研增益与外部起点分列。每个角色给单个检查点文件；带辅助的角色另给 `inference` 文件。不同的纯模型和上一版分别用 `pure_model` 和 `previous`。作废后新批重测用 `fix_evidence` 列出修复证据文件。
 
-比较上一版时，`players.previous` 的检查点、推理配置和检查结果都要对应冻结的上一版。若实现不同，在该角色下加 `"agent_bundle": "PREVIOUS_DIR"`，指向已解包的[代码归档](colab.md)根目录（含 `jimbomind/src/` 和 `agent/src/`）。在 Colab 对该角色执行 `checks` 和 `simulate` 时都加 `--agent-bundle PREVIOUS_DIR`，使用同一归档在运行时上的路径。省略时沿用当前安装的实现。
+比较上一版时，`players.previous` 的检查点、推理配置和检查结果都要对应冻结的上一版。若实现不同，在该角色下加 `"agent_bundle": "PREVIOUS_DIR"`，指向已解包的代码归档（`python -m jimbomind.colab bundle` 的输出）根目录（含 `jimbomind/src/` 和 `agent/src/`）。在 Colab 对该角色执行 `checks` 和 `simulate` 时都加 `--agent-bundle PREVIOUS_DIR`，使用同一归档在运行时上的路径。省略时沿用当前安装的实现。
 
 归档是可执行代码，只用自行审查过并按保存的摘要核对过的副本；本机计划和工作者参数由操作者提供。旧实现须兼容当前环境、智能体协议和正式推理设置。往返检验在框架内执行，归档的 `skeleton.py`、`visible.py` 必须和框架逐字节相同，否则拒绝使用。归档路径不写入整批请求。
 

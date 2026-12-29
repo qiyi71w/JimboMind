@@ -2,7 +2,7 @@
 name = "jimbomind-native"
 version = "0.1.0"
 edition = "2024"
-description = "JimboMind's own agent core: in-round play by exact scoring and sampled futures"
+description = "The core of JimboMind's agent: in-round play by exact scoring and sampled futures"
 license = "MIT"
 publish = false
 

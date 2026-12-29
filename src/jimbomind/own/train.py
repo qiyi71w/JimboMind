@@ -21,6 +21,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, fields, replace
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -60,14 +61,25 @@ class Plan:
     cut: float = 0.5  # the share of how a round went that the decisions before it see; the rest is the word of the network
     fate: float = 0.5  # weight of learning the chances
     again: float = 16.0  # sets how often what chance brings is dealt again (see `redeals`): the mean of all leaves out its luck
+    heed: float = 0.0  # if not 0 it sets that instead, going by the decisions that see what chance brings (see `Side.deals`)
+    spoils: float = 1.0  # the luck in what a won round brings, a shop and after a boss the next one, against that of any other step
     entropy: float = 0.01
     entropy_end: float = 0.004
     grad: float = 1.0
     momentum: float = 0.8
+    known: str = ""  # inputs of a token and of the state that the network began to learn with, as 52,256: those after them came later
+    eager: str = "1,1"  # how many times as long the steps of what it makes of these are: they start from nothing
     rise: float = 40.0  # the boss of ante k pays k to this power as much as the first one
     ground: float = 350_000.0  # games in which it is 1 at first: wins are too rare then to learn from them alone
     climb: float = 200_000.0  # games over which it rises after that
     scales: int = 16  # groups of decisions, by what their runs had left to hope for, whose advantages are put on one scale each
+    tilt: float = 0.0  # each of these groups counts by the mean of hope * (1 - hope) to this power: by what still hangs on it
+    leave: float = 1.0  # a run with a better chance to win than this is left before its next blind: it has little more to teach
+    stay: float = 0.125  # the share of runs that are played to the end all the same: they show what such chances are worth
+    whole: float = 309.0  # decisions a run takes that is played to the end; where runs are left, games are counted by these
+    cap: float = 0.0  # if not 0 no decision is taught more than so many spreads of its scale: a few make most of the noise
+    closing: float = 1.0  # what the moves of a round count for where a play is offered that is sure to win it (see `counts`)
+    antes: str = ""  # what any decision counts for by the ante, on top of that: eight numbers with commas between
     skip_from: float = 0.0  # games from which on it learns when to skip a blind; the chances have to know first what comes of it
     average: float = 0.05  # share of the updates so far that the averaged weights reach back over, 20 updates at least
     updates: int = 1000
@@ -127,33 +139,110 @@ def redeals(passing: Tensor, place: Tensor, again: float) -> Tensor:
     return (again * hangs - 1 + torch.rand_like(hangs)).floor().clamp(0, MOST).long()
 
 
-class Side:
-    """A group of a player's seats: while its games play on, the network looks at the next one."""
+CLEAR = 4  # the input of a move of a round that tells how likely the blind is to be cleared with it
 
-    def __init__(self, table: "J.Table", net: Net, again: float) -> None:
-        self.table, self.net, self.again, self.pool = table, net, again, ThreadPoolExecutor(1)
+
+def decided(b: Batch) -> Tensor:
+    """Whether a play is offered that is sure to win the round there and then."""
+    sure = (b.areas == J.MOVE) & (b.items[:, CLEAR] >= 1)
+    so_far = torch.cat([torch.zeros(1, dtype=torch.long, device=sure.device), sure.cumsum(0)])
+    last = b.counts.cumsum(0)
+    first, last = send(torch.stack([last - b.counts, last]), sure.device)
+    return so_far[last] > so_far[first]
+
+
+@lru_cache
+def by_ante(antes: str, device: torch.device) -> Tensor:
+    """What decisions count for by the ante, on the GPU once and for all: to make it there takes until all is done that waits there."""
+    return torch.tensor([float(x) for x in antes.split(",")], device=device)
+
+
+def counts(plan: Plan, b: Batch) -> Tensor:
+    """What the decisions of `b` count for, by the state and never by what was done in it: the less the more noise they make for what they
+    have to teach. Where the round is as good as won there is little to choose, and the last antes make a tenth of all noise with a
+    hundredth of the decisions."""
+    playing = b.world[:, J.SPARE] > 0
+    out = torch.where(playing & decided(b), plan.closing, 1.0)
+    return out * by_ante(plan.antes, out.device)[b.place // 3] if plan.antes else out
+
+
+def shares(plan: Plan, playing: Tensor, begins: Tensor) -> tuple[Tensor, Tensor]:
+    """What the decisions before a step see of what it and all after it bring: the moves of a round, and the others. The step is
+    one of the moves where it is `playing`, and the first of its round where that `begins`."""
+    # A round takes some moves more, which are not to shorten what a decision sees of the run after it. How the round went
+    # is mostly luck to those before its first move.
+    others = torch.where(begins, plan.cut * plan.keep, torch.where(playing, plan.keep**0.25, plan.keep))
+    # To a move, how the rest of its round goes is mostly luck, too.
+    return torch.where(playing & ~begins, plan.near, others), others
+
+
+class Side:
+    """A group of a player's seats: while its games play on, the network looks at the next one. Runs that have a better chance to
+    win than `leave` between two rounds are left there, but for a share of `stay`."""
+
+    def __init__(self, table: "J.Table", net: Net, plan: Plan) -> None:
+        self.table, self.net, self.plan, self.pool = table, net, plan, ThreadPoolExecutor(1)
+        self.luck = np.random.default_rng(int(torch.randint(2**31, ())))
         self.device = next(net.parameters()).device
         self.view = table.observe()
         self.batch = Batch.of(self.view, self.device)
+        seats = len(self.view["counts"])
+        # By seat: whether its run is one that stays, and whether it has been past the line by now.
+        self.stays, self.safe = self.luck.random(seats) < plan.stay, np.zeros(seats, bool)
+        self.new = torch.zeros(seats, dtype=torch.bool, device=self.device)  # whether its run began after the last step
 
-    def play(self) -> tuple[Tensor, Tensor, Tensor]:
+    def play(self, start: bool = True) -> tuple[Tensor, Tensor, Tensor]:
         """Draws an action for every decision at hand and has the games play on. Returns the actions, their log-probabilities,
-        and the chances to pass the blinds."""
+        and the chances to pass the blinds. With the `start` of a rollout nothing before it is learned from any more."""
         with mixed(self.net):
             logits, passing = self.net(self.batch)
         a = (logits - torch.empty_like(logits).exponential_().log()).argmax(-1)
+        win = value.reach(passing.float().sigmoid(), self.batch.place)[:, -1]
+        again = self.deals(logits, win, a, start) if self.plan.heed else redeals(passing, self.batch.place, self.plan.again)
+        # In a round none is left: of the rounds that teach the in-round estimate just those that go well would be missing.
+        sure = (self.batch.world[:, J.SPARE] == 0) & (win > self.plan.leave)
         # It is the games that wait for the actions: meanwhile the next side can have its turn.
-        orders = torch.cat([a[None], redeals(passing, self.batch.place, self.again)])
+        orders = torch.cat([a[None], again, sure[None].long()])
         orders, drawn = orders.to("cpu", non_blocking=True), torch.cuda.Event(blocking=True)
         drawn.record()
 
         def games() -> tuple[dict, dict, dict, Batch]:
             drawn.synchronize()
-            ends, view = self.table.step(orders[0].numpy(), orders[1:].numpy()), self.table.observe()
+            sure = orders[3].numpy() > 0
+            left = sure & ~self.stays
+            ends = self.table.step(np.where(left, J.LEAVE, orders[0].numpy()), orders[1:3].numpy())
+            over, safe = ends["over"], self.safe | sure
+            ends |= {"left": left, "safe": safe & over}
+            self.safe = safe & ~over
+            self.stays[over] = self.luck.random(int(over.sum())) < self.plan.stay
+            self.new = torch.from_numpy(over).to(self.device)
+            view = self.table.observe()
             return ends, self.table.others(), view, Batch.of(view, self.device)
 
         self.coming = self.pool.submit(games)
         return a, logits.log_softmax(-1).gather(1, a[:, None])[:, 0], passing.sigmoid().half()
+
+    def deals(self, logits: Tensor, win: Tensor, a: Tensor, start: bool) -> Tensor:
+        """How often to deal again what chance brings after the actions `a`, for cards and for shops alike. Its luck only does harm to
+        what the decisions teach that see it: the more so the louder they are, that is the less sure the policy was, and the
+        larger the share they see. How much luck there is goes with what the run can still `win` or lose, even in rounds that are
+        safe: there it is about money and what jokers grow to."""
+        plan, world = self.plan, self.batch.world
+        playing, first = world[:, J.SPARE] > 0, world[:, J.SPARE + 6] > 0
+        if start:
+            # By seat: what the moves of the round and the other decisions so far have at stake in what comes now.
+            self.stake, self.before = torch.zeros(2, len(a), device=a.device), torch.zeros_like(playing)
+        p, hang = logits.float().softmax(-1), (win * (1 - win)).clamp_min(1e-5)
+        # As loud as `improve` takes them: the square of the gradient, by the weight and the scale of like hopes.
+        loud = (1 - 2 * p.gather(1, a[:, None])[:, 0] + p.square().sum(-1)) * hang ** (2 * plan.tilt - 1)
+        loud = loud * counts(plan, self.batch).square() * (self.batch.offered.sum(-1) > 1)
+        seen = torch.stack(shares(plan, playing, first & ~self.before)).square() * ~self.new
+        self.stake = self.stake * seen + loud * torch.stack([playing, ~playing])
+        self.before = playing
+        often = plan.heed * (self.stake.sum(0) * hang).sqrt()
+        # From a round no shop follows but one that is won.
+        often = torch.stack([often, torch.where(playing, plan.spoils, 1.0) * often])
+        return (often - 1 + torch.rand_like(often[0])).floor().clamp(0, MOST).long()
 
     def catch_up(self) -> tuple[dict, dict]:
         """Waits for the games: what came of the actions, and what other deals would have shown."""
@@ -182,7 +271,7 @@ def collect(sides: list[Side], steps: int) -> Callable[[Net], Rollout]:
                 came.append(s.catch_up())
             seen.append(s.view)
             boards.append(s.batch.table())
-            chosen.append(s.play())
+            chosen.append(s.play(t == 0))
     came += [s.catch_up() for s in sides]
     device, seats = sides[0].device, len(sides[0].view["counts"])
     last = Batch.cat([s.batch.table() for s in sides])
@@ -220,7 +309,6 @@ def player(which: int, orders, rounds, plan: Plan, shape: Shape, estimate: np.nd
     with the in-round estimates it kept and the number of games begun on any side. What the round's states are worth is worked
     out while the next one is at play."""
     first += which * (SEED_SPAN // plan.players)
-    os.nice(10)  # its threads take every core; the learner's single one should not have to queue
     signal.signal(signal.SIGTERM, signal.SIG_IGN)  # the learner is asked to stop, and still needs the round at hand
     # Where MPS limits the learner's share of the GPU, that is to keep it from holding up the players.
     os.environ.pop("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE", None)
@@ -230,7 +318,15 @@ def player(which: int, orders, rounds, plan: Plan, shape: Shape, estimate: np.nd
     # Held in half precision they take half the time, and are no further from what the learner has than a hundredth of a step.
     net, steady = (Net(shape).to(device).half().requires_grad_(False) for _ in range(2))
     quicken(net, steady)
-    sides = [Side(t, net, plan.again) for t in tables(plan, estimate, first, record)]
+
+    def set_up() -> list["J.Table"]:
+        # The threads of the tables take every core. They start from this one and are as nice as it is: those that hand the GPU its
+        # work bit by bit, here and in the learner, are not to queue behind them.
+        os.nice(10)
+        return tables(plan, estimate, first, record)
+
+    with ThreadPoolExecutor(1) as aside:
+        sides = [Side(t, net, plan) for t in aside.submit(set_up).result()]
     teller, stream = ThreadPoolExecutor(1), torch.cuda.Stream()
 
     def hand_over(told: Callable[[Net], Rollout], weights: dict, *rest) -> None:
@@ -291,22 +387,21 @@ class Lesson:
 
     def __init__(self, r: Rollout, best: Tensor, prizes: Tensor, plan: Plan) -> None:
         device = best.device
-        (over, end), (t, n) = (send(r.ends[k], device) for k in ("over", "place")), r.ends["over"].shape
+        (over, end, left), (t, n) = (send(r.ends[k], device) for k in ("over", "place", "left")), r.ends["over"].shape
         self.batch = r.seen
         places = torch.cat([self.batch.place, r.last]).view(t + 1, n)
         place, chances = places[:-1], r.chances.float()
-        # A round takes some moves more, which are not to shorten what a decision sees of the run after it. How the round went
-        # is mostly luck to those before its first move. What the chances are to learn is near, in a round as well.
+        # What the chances are to learn is near, in a round as well.
         playing, first = (self.batch.world[:, J.SPARE + k].view(t, n) > 0 for k in (0, 6))
-        first = first & ~torch.cat([torch.zeros_like(playing[:1]), playing[:-1]])
-        keep = torch.where(first, plan.cut * plan.keep, torch.where(playing, plan.keep**0.25, plan.keep))
-        trace = torch.where(first, plan.cut * plan.trace, plan.trace)
+        begins = first & ~torch.cat([torch.zeros_like(playing[:1]), playing[:-1]])
+        trace = torch.where(begins, plan.cut * plan.trace, plan.trace)
         faced = value.furthest(place, over, places[-1], best)
         self.best = faced[-1]
         had, v = value.paid(faced, prizes), value.worth(chances, places, faced, prizes)
         said, luck = value.reach(chances, places), None
-        # What came of every step: a run that is over has been paid all it ever will be.
+        # What came of every step: a run that is over has been paid all it ever will be; one that is left is taken for what it is worth.
         then = torch.where(over, value.paid(torch.maximum(faced[:-1], end), prizes), (had + v)[1:])
+        then = torch.where(left, (had + v)[:-1], then)
         if r.dealt:
             # Beyond the mean of all it might have brought, what a step brought was luck.
             at, there, share, hopes = (r.dealt[k] for k in ("at", "place", "share", "chances"))
@@ -318,19 +413,18 @@ class Lesson:
             mean = (past.flatten(0, 1) * real[:, None]).index_add(0, at, value.reach(hopes, there) * share[:, None])
             luck = past - mean.view_as(past)
         self.forecast, self.hope = said[:-1, :, -1].mean(), v[:-1].flatten()
-        # To a move, how the rest of its round goes is mostly luck, too.
-        near = torch.where(playing & ~first, plan.near, keep)
-        moves, others = (value.advantages(over, had[:-1], v[:-1], then, k) for k in (near, keep))
+        moves, others = (value.advantages(over, had[:-1], v[:-1], then, k) for k in shares(plan, playing, begins))
         self.advantage = torch.where(playing, moves, others).flatten()
         # What the decisions teach about the chances to pass, as far as the runs have gone by now. From there on it is the latest
         # weights that say how they go on: word of what is new would take the averaged ones too long to get back to the first antes.
         latest = value.reach(r.latest.float(), places)
-        self.got, self.past = (x.flatten(0, 1) for x in value.labels(value.survival(place, over, end, latest, trace, luck), place))
-        self.action, self.logp = r.action, r.logp
+        past = value.survival(place, over, end, latest, trace, luck, left)
+        self.got, self.past = (x.flatten(0, 1) for x in value.labels(past, place))
+        self.action, self.logp, self.left = r.action, r.logp, left.flatten()
 
 
 def cat(lessons: list[Lesson]) -> dict:
-    out = {k: torch.cat([getattr(v, k) for v in lessons]) for k in ("advantage", "hope", "action", "logp", "got", "past")}
+    out = {k: torch.cat([getattr(v, k) for v in lessons]) for k in ("advantage", "hope", "action", "logp", "got", "past", "left")}
     out["batch"] = Batch.cat([v.batch for v in lessons])
     return out
 
@@ -345,16 +439,25 @@ def sample(logp: Tensor, plan: Plan) -> tuple[Tensor, Tensor]:
 
 def improve(net: Net, opt: Optimizer, d: dict, plan: Plan, entropy: float) -> dict:
     """Learns from the newest decisions, by one step for all of them."""
-    free = (d["batch"].offered.sum(-1) > 1).float()  # not where a run only stops
-    playing = d["batch"].world[:, J.SPARE] > 0
-    adv = torch.zeros_like(d["advantage"])
+    free = ((d["batch"].offered.sum(-1) > 1) & ~d["left"]).float()  # not where a run only stops, or was left: nothing was done there
+    playing, counted = d["batch"].world[:, J.SPARE] > 0, counts(plan, d["batch"])
+    adv, hang = (torch.zeros_like(d["advantage"]) for _ in range(2))
     # The more hope a run has left, the more it wins or loses by any decision. So decisions share a scale only with those of
-    # like hopes, or the few that come late would drown the many before them; so do moves of a round among themselves.
+    # like hopes, or the few that come late would drown the many before them; so do moves of a round among themselves. But where
+    # a run is all but won or lost there is only noise to be made louder: every group counts by what still hangs on it.
     for who in (playing, ~playing):
         rows = torch.nonzero(who * free).flatten()
         for some in rows[d["hope"][rows].argsort()].chunk(plan.scales):
-            x = d["advantage"][some]
-            adv[some] = (x - x.mean()) / (x.std(correction=0) + 1e-8)
+            x, hope, share = d["advantage"][some], d["hope"][some].clamp(0, 1), counted[some].square()
+            # Those that count for little are not to say how wide the scale is.
+            share = share / share.sum().clamp_min(1e-12)
+            off = x - (x * share).sum()
+            adv[some] = off / ((off.square() * share).sum().sqrt() + 1e-8)
+            hang[some] = counted[some] * (hope * (1 - hope)).mean() ** plan.tilt
+    hang /= (hang.square().sum() / free.sum().clamp_min(1)).sqrt().clamp_min(1e-8)  # all in all it is as loud as with none
+    if plan.cap:
+        # Mostly runs that die against all odds: what they say is true on average only over far more of them than one step sees.
+        adv.clamp_(-plan.cap, plan.cap)
     kept, stands = sample(d["logp"], plan)
     # On average over the draws, those kept come to the mean of all decisions.
     weight, probe = free * stands / free.sum().clamp_min(1), kept[:2048]
@@ -365,7 +468,7 @@ def improve(net: Net, opt: Optimizer, d: dict, plan: Plan, entropy: float) -> di
         # Not in half precision: there a policy is 4e-4 away from itself, further than the smallest steps take it.
         return net(seen)[0].log_softmax(-1)
 
-    before, sums = policy_now(), torch.zeros(3, device=adv.device)
+    before, sums = policy_now(), torch.zeros(4, device=adv.device)
     opt.zero_grad()
     for some in kept.split(plan.chunk):
         i = send(some, adv.device)
@@ -375,17 +478,19 @@ def improve(net: Net, opt: Optimizer, d: dict, plan: Plan, entropy: float) -> di
         logp = logp_all.gather(1, d["action"][i, None])[:, 0]
         # The policy that played this is an update behind: what was done counts by how much more or less likely it is now.
         since = logp.detach() - d["logp"][i]
-        policy = -(logp * adv[i] * since.exp().clamp_max(2.0) * w).sum()
-        spread = -((logp_all.exp() * logp_all.clamp_min(-1e4)).sum(-1) * w).sum()
+        policy = -(logp * adv[i] * since.exp().clamp_max(2.0) * w * hang[i]).sum()
+        # The bonus on unsure choices goes by the same: it holds the balance to what paid off, decision by decision.
+        unsure = -(logp_all.exp() * logp_all.clamp_min(-1e4)).sum(-1) * w
+        spread = (unsure * hang[i]).sum()
         # Weighing the few for many would make the chances noisier by a third: they are learned alike everywhere.
         fate = value.passing_loss(passing, d["got"][i], d["past"][i]).sum() / len(kept)
         (policy - entropy * spread + plan.fate * fate).backward()
-        sums += torch.stack([spread, ((since.exp() - 1 - since) * w).sum(), fate]).detach()
+        sums += torch.stack([unsure.sum(), ((since.exp() - 1 - since) * w).sum(), fate, spread]).detach()
     norm = torch.nn.utils.clip_grad_norm_(net.parameters(), plan.grad)
     opt.step()
     far = (before.exp() * (before - policy_now()).nan_to_num(0.0)).sum(-1)
     kl = (far * weight[send(probe, adv.device)]).sum() * len(kept) / len(probe)
-    return dict(zip(("entropy", "behind", "fate", "grad", "kl"), torch.stack([*sums, norm, kl]).tolist()))
+    return dict(zip(("entropy", "behind", "fate", "bonus", "grad", "kl"), torch.stack([*sums, norm, kl]).tolist()))
 
 
 @torch.no_grad()
@@ -457,7 +562,9 @@ def main() -> None:
             estimate = kept["estimate"].cpu().numpy()
     net = Net(shape).to(device)
     # The average of its weights plays the measured games.
-    average, opt = copy.deepcopy(net).requires_grad_(False), Optimizer(net, plan.lr, momentum=plan.momentum)
+    average = copy.deepcopy(net).requires_grad_(False)
+    later = zip((net.item, net.world), plan.known.split(","), plan.eager.split(","), strict=True) if plan.known else ()
+    opt = Optimizer(net, plan.lr, momentum=plan.momentum, fresh=[(part[0].weight, int(first), float(times)) for part, first, times in later])
     parts = {"net": net, "net_average": average, "net_opt": opt}
     for k, v in parts.items():
         if k in kept:
@@ -534,10 +641,13 @@ def main() -> None:
         drift = max(plan.drift_end, plan.drift * math.exp(-u / plan.drift_fall))
         done["lr"] = min(max(done["lr"] * min(max((drift / max(stats["kl"], 1e-6)) ** 0.25, 0.8), 1.15), plan.least), 2e-3)
         t3 = time.time()
-        over = ends["over"]
-        won, place = ends["won"][over], ends["place"][over]
+        over, left, safe = (ends[k] for k in ("over", "left", "safe"))
+        real = over & ~left
+        won, place = ends["won"][real], ends["place"][real]
+        runs, worth = int(over.sum()), float(d["hope"][d["left"]].sum())
         done["update"], engine = u + 1, ENGINE
-        done["games"] += int(over.sum())
+        # Runs that are left make room for others: training is then told by how much was played, in runs as long as whole ones.
+        done["games"] += runs if plan.leave >= 1 else round(len(d["action"]) / plan.whole)
         done["decisions"] += len(d["action"])
         if learner and u % plan.odds_every == 0:
             made.clear()
@@ -548,7 +658,8 @@ def main() -> None:
         if not stop.is_set():
             play_on(u + 2)
         note(
-            "update", **done, drift=drift, ended=len(won), win=float(won.mean()) if len(won) else 0.0, blinds=float(place.mean()) if len(won) else 0.0,
+            "update", **done, drift=drift, ended=len(won), win=(float(won.sum()) + worth) / max(runs, 1), blinds=float(place.mean()) if len(won) else 0.0,
+            runs=runs, won=int(won.sum()), left=int(left.sum()), safe=int((safe & real).sum()), safe_won=int(ends["won"][safe & real].sum()),
             forecast=float(sum(v.forecast for v in lessons) / len(lessons)),
             play=played, wait=t1 - t0, prepare=t2 - t1, learn=t3 - t2, estimate=time.time() - t3, **stats,
         )
