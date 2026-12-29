@@ -7,14 +7,14 @@ use std::sync::LazyLock;
 
 use sim::actions::forced_mask;
 use sim::card::{AnyCard, Card, CardLike, Forced, SuitTest};
-use sim::data::{Back, BlindKind, Edition, Enhancement, HandType, HandType as H, Joker, Rank, Seal, Suit};
+use sim::data::{Back, BlindKind, Edition, Enhancement, HandSet, HandType, HandType as H, Joker, Rank, Seal, Suit};
 use sim::game::{Phase, Scratch};
-use sim::hand_eval::{self, EvalFlags};
+use sim::hand_eval::{self, EvalFlags, PokerHands};
 use sim::rng::{PseudoRandom, Xorshift, splitmix64};
 use sim::{Action, ActionError, CardMask, Game, PlayingCard};
 
 use crate::search::Effort;
-use crate::scoring::{Numbers, Slate, Table};
+use crate::scoring::{Effect, Numbers, Shell, Slate, Table, black};
 use crate::spoils::Spoils;
 use crate::strategy::{PLACES, place, turn};
 
@@ -100,52 +100,78 @@ pub struct Typical {
 	dry: f32,
 }
 
-/// The chips a card of rank id `r` adds.
-fn chips_of(r: usize) -> f32 {
-	match r {
-		14 => 11.0,
-		11..=13 => 10.0,
-		_ => r as f32,
-	}
-}
-
 /// Whether money counts for the score of a play.
 fn rich(g: &Game) -> bool {
 	g.areas.jokers.iter().any(|c| c.is_active_joker(Joker::Bull) || c.is_active_joker(Joker::Bootstraps))
 }
 
-/// By rank id, which of the jokers held that look at a scoring card's rank count it: ranks marked alike score alike
-/// but for their chips.
-fn marks(g: &Game) -> [u32; 15] {
+/// Jokers that look at the suit of a scoring card.
+const COUNT_SUITS: [Joker; 11] = {
 	use Joker as J;
-	let any = |jokers: &[Joker]| g.areas.jokers.iter().any(|c| jokers.iter().any(|&j| c.is_active_joker(j)));
-	let ranks = |ids: &[usize]| ids.iter().fold(0u32, |m, r| m | 1 << r);
-	let faces = [J::SockAndBuskin, J::ScaryFace, J::Smiley, J::Photograph, J::RideTheBus, J::MidasMask];
-	let sets = [
-		(any(&faces) || rich(g) && any(&[J::Business]), ranks(&[11, 12, 13])),
-		(any(&[J::Fibonacci]), ranks(&[14, 2, 3, 5, 8])),
-		(any(&[J::EvenSteven]), ranks(&[2, 4, 6, 8, 10])),
-		(any(&[J::OddTodd]), ranks(&[14, 3, 5, 7, 9])),
-		(any(&[J::Scholar]), ranks(&[14])),
-		(any(&[J::WalkieTalkie]), ranks(&[4, 10])),
-		(any(&[J::Hack]), ranks(&[2, 3, 4, 5])),
-		(any(&[J::Triboulet]), ranks(&[12, 13])),
-		(any(&[J::Wee]), ranks(&[2])),
-		(any(&[J::Idol]), ranks(&[usize::from(g.round.idol_card.rank.id())])),
-	];
-	std::array::from_fn(|r| {
-		let seen = sets.iter().enumerate().filter(|(_, (held, set))| *held && set >> r & 1 == 1);
-		seen.fold(0, |m, (k, _)| m | 1 << k)
-	})
+	[
+		J::GreedyJoker,
+		J::LustyJoker,
+		J::WrathfulJoker,
+		J::GluttenousJoker,
+		J::OnyxAgate,
+		J::Arrowhead,
+		J::Bloodstone,
+		J::Ancient,
+		J::Idol,
+		J::FlowerPot,
+		J::SeeingDouble,
+	]
+};
+
+/// Turns that give every card of a straight its due where its ranks have up to six cards each, and nearly so where they have more.
+const TURNS: usize = 60;
+
+/// The least number that both `a` and `b` divide.
+fn multiple(a: usize, b: usize) -> usize {
+	let (mut x, mut y) = (a, b);
+	while y > 0 {
+		(x, y) = (y, x % y);
+	}
+	a / x * b
 }
 
-/// The value at `x` of the line or parabola through `points`.
-fn through(points: &[(f32, f32)], x: f32) -> f32 {
-	let part = |i: usize| {
-		let others = points.iter().enumerate().filter(|&(j, _)| j != i);
-		others.fold(points[i].1, |y, (_, p)| y * (x - p.0) / (points[i].0 - p.0))
-	};
-	(0..points.len()).map(part).sum()
+/// What a card is to the plays it can be part of.
+struct Part {
+	/// Whether it multiplies, so that it is played late, and what else tells it from others of its rank where it scores.
+	late: (bool, u64),
+	/// The suits it can be of for a flush, a bit each.
+	suits: u8,
+	face: bool,
+	/// What it does as it scores, and the money it pays: as the first card, as the first face card, a bit each.
+	does: [(Effect, f64); 4],
+}
+
+/// The cards that a build is made of, by all that the player can tell them by.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Cards {
+	deck: Vec<u64>,
+	held: Vec<u64>,
+}
+
+impl Cards {
+	/// Has it be those of `g`, as they lie.
+	pub fn set(&mut self, g: &Game) {
+		// The last bits are the number the game knows a card by.
+		let look = |c: &PlayingCard| looks(c) >> 24;
+		self.deck.clear();
+		self.deck.extend(g.areas.deck.iter().map(look));
+		self.held.clear();
+		self.held.extend(g.areas.hand.cards.iter().map(look));
+	}
+}
+
+/// What is known of a game like another.
+#[derive(Clone, Copy)]
+pub enum Near<'k> {
+	/// The scores, if all is the same that they count.
+	Same(&'k Typical),
+	/// Those before the level of this hand changed, and nothing else.
+	Level(&'k Typical, HandType),
 }
 
 impl Typical {
@@ -154,38 +180,78 @@ impl Typical {
 		Typical::work_out(g, luck, scratch, None)
 	}
 
-	/// The same from what is `known`: the scores before the level of a hand changed, and nothing else that they count.
-	pub fn work_out(
-		g: &Game,
+	/// The same from what is `known` of a game like it.
+	///
+	/// Cards of a rank or a suit that differ in more than that all count alike: what is told of a card must not hang on where it
+	/// lies among them. Chance effects bring what they do on average, and so do the cards held where no round is at play yet.
+	pub fn work_out<'g>(
+		g: &'g Game,
 		luck: &PseudoRandom,
 		scratch: &mut Scratch,
-		known: Option<(&Typical, HandType)>,
+		known: Option<Near<'_>>,
 	) -> Typical {
+		if let Some(Near::Same(t)) = known {
+			return *t;
+		}
 		let flags = g.areas.eval_flags();
+		let between = !g.round.facing_blind;
 		// By rank and looks, so that the draw order plays no part; stones come first.
-		let mut pool: Vec<&PlayingCard> = undrawn(g).chain(&g.areas.hand.cards).collect();
-		pool.sort_unstable_by_key(|c| (c.effective_rank(), looks(c)));
+		let drawn = &g.areas.hand.cards;
+		let mut keyed: Vec<_> = undrawn(g).chain(drawn).map(|c| (c.effective_rank(), looks(c), c)).collect();
+		keyed.sort_unstable_by_key(|k| (k.0, k.1));
+		let pool: Vec<&'g PlayingCard> = keyed.into_iter().map(|k| k.2).collect();
 		let held_any = |jokers: &[Joker]| g.areas.jokers.iter().any(|c| jokers.iter().any(|&j| c.is_active_joker(j)));
 		let fill = g.blind.active(BlindKind::Psychic) || held_any(&[Joker::Splash]);
-		// What stays in hand is the same whichever cards score, so that ranks compare: none of them is a scored card.
-		let mut rest = g.areas.hand.cards.clone();
-		for c in &mut rest {
-			c.core.id += 1 << 20;
-		}
-		let table = Table::new(g, &[], luck, true);
+		let table = Table::new(g, &[], luck, true).on_average(!between).for_later();
 		let mut slate = Slate::default();
+		let size = if between { g.areas.hand.limit.limit.max(0.0) as usize } else { drawn.len() };
+		// The Hook takes two of the cards held before a hand scores.
+		let hook = g.blind.active(BlindKind::Hook);
 		// The chips and the mult a play of `cards` comes to.
 		let mut play = |cards: &[&PlayingCard], hands: f64, discards: f64| -> (f64, f64) {
-			let hand = cards.iter().copied().chain(&rest[..rest.len().saturating_sub(cards.len())]);
-			let n = if fill { LONGEST.min(cards.len().max(rest.len())) } else { cards.len() };
-			let told = table.play(hand.clone().take(n), hand.clone().skip(n), hands, discards, &mut slate);
-			told.map(|made| (made.chips, made.mult)).unwrap_or_else(|| {
+			if between && cards.len() > size {
+				return (0.0, 0.0);
+			}
+			let left = drawn.len().saturating_sub(cards.len());
+			let n = if fill { LONGEST.min(cards.len().max(size)) } else { cards.len() };
+			let hand = |apart: bool| {
+				// Each of them takes one card that looks like it from the hand, the first there is, whichever of the two it is.
+				let mut taken = 0u32;
+				let other = move |c: &&PlayingCard| {
+					let like = |i: &usize| taken >> i & 1 == 0 && looks(cards[*i]) >> 24 == looks(c) >> 24;
+					let one = if apart { (0..cards.len()).find(like) } else { None };
+					taken |= one.map_or(0, |i| 1 << i);
+					one.is_none()
+				};
+				cards.iter().copied().chain(drawn.iter().filter(other).take(left))
+			};
+			// What stays in hand is the same whichever cards score, so that ranks compare. Only what fills up a play is none of them.
+			let (played, held) = (hand(fill).take(n), hand(fill).skip(n));
+			let told = if hook {
+				table.hooked(played, &held.collect::<Vec<_>>(), hands, discards, &mut slate)
+			} else {
+				table.play(played, held, hands, discards, &mut slate).map(|made| (made.chips, made.mult))
+			};
+			told.unwrap_or_else(|| {
 				let copy = scratch.copy(g, luck);
 				copy.round.hands_left = hands;
 				copy.round.discards_left = discards;
-				copy.areas.hand.cards.clear();
-				let free = |c: &PlayingCard| PlayingCard { forced: Forced::No, ..*c };
-				copy.areas.hand.cards.extend(hand.map(free));
+				let mut shown: Vec<PlayingCard> = hand(true).copied().collect();
+				// The jokers count all cards there are, and each is in one place.
+				let areas = &mut copy.areas;
+				areas.deck.append(&mut areas.hand.cards);
+				for c in &shown {
+					let like = |other: &PlayingCard| looks(other) >> 24 == looks(c) >> 24;
+					if let Some(i) = areas.deck.iter().position(like) {
+						areas.deck.swap_remove(i);
+					} else if let Some(i) = areas.discard.iter().position(like) {
+						areas.discard.swap_remove(i);
+					}
+				}
+				for (k, c) in shown.iter_mut().enumerate() {
+					(c.forced, c.core.id) = (Forced::No, 1 << 20 | k as u32);
+				}
+				areas.hand.cards.extend(shown);
 				by_place(copy);
 				match copy.preview_play(CardMask::first(n)) {
 					Ok(_) => (copy.run.last_hand_chips, copy.run.last_hand_mult),
@@ -197,8 +263,10 @@ impl Typical {
 		let (hands, discards) = (g.round.hands_left, g.round.discards_left);
 		// What the level of another hand leaves as it was: all sets that make none of `hands`. With four cards to a flush or
 		// cards that fill up the play, a set can turn out another hand than it stands for.
-		let known = known.filter(|_| !fill && !flags.four_fingers);
-		let stays = |hands: &[HandType]| known.filter(|(_, hand)| !hands.contains(hand)).map(|(t, _)| t);
+		let stays = |hands: &[HandType]| match known {
+			Some(Near::Level(t, hand)) if !fill && !flags.four_fingers && !hands.contains(&hand) => Some(t),
+			_ => None,
+		};
 		let mut start = [0usize; 16];
 		for r in pool.iter().filter_map(|c| c.effective_rank()) {
 			start[usize::from(r.id()) + 1] += 1;
@@ -207,33 +275,134 @@ impl Typical {
 		for r in 1..start.len() {
 			start[r] += start[r - 1];
 		}
-		let by_rank = |r: usize| &pool[start[r]..start[r + 1]];
-		// Plain cards score along a line in their chips, on the Plasma Deck along a parabola: a few ranks tell what the
-		// others marked alike score. One does where every card counts once: the chips of its rank go times the mult.
-		let few = if g.setup.back == Back::Plasma { 3 } else { 2 };
-		let again = [Joker::Hack, Joker::SockAndBuskin, Joker::HangingChad, Joker::Dusk, Joker::Selzer];
-		let once = few == 2 && !held_any(&again);
-		let marks = marks(g);
-		let suits_count = held_any(&{
-			use Joker as J;
-			[
-				J::GreedyJoker,
-				J::LustyJoker,
-				J::WrathfulJoker,
-				J::GluttenousJoker,
-				J::OnyxAgate,
-				J::Arrowhead,
-				J::Bloodstone,
-				J::Ancient,
-				J::Idol,
-				J::FlowerPot,
-				J::SeeingDouble,
-			]
-		}) || rich(g) && held_any(&[Joker::RoughGem]);
-		// What a card adds beyond the chips of its rank: nothing if it is plain, all told by its suit and debuff.
-		let plain = |c: &PlayingCard| {
-			let bare = c.enhancement == Enhancement::Base && c.seal.is_none() && c.core.edition.is_none() && c.perma_bonus == 0.0;
-			bare.then(|| u32::from(c.core.debuff) << 2 | if suits_count { c.suit as u32 } else { 0 })
+		let by_rank = |r: usize| start[r]..start[r + 1];
+		let suits_count = held_any(&COUNT_SUITS) || rich(g) && held_any(&[Joker::RoughGem]);
+		// Every card scores for itself where no joker looks at several together; else the plays are worked out as a whole.
+		let mut shells: Vec<((usize, PokerHands, (u8, u64)), Option<Shell>)> = Vec::with_capacity(12);
+		let mut desk = Slate::default();
+		let in_parts = table.in_parts();
+		let (asks_first, tells_apart) = (table.asks_first(), table.tells_apart());
+		let ways = if asks_first { 4 } else { 1 };
+		// Then what lies in a place can be told by what the cards that can lie there do on average.
+		let simple = in_parts && !asks_first && !tells_apart && g.setup.back != Back::Plasma;
+		let mut parts: Vec<Part> = Vec::with_capacity(pool.len());
+		for (i, c) in pool.iter().enumerate() {
+			// Cards that fill up a play can make a flush of it.
+			let suit = if suits_count || fill { c.suit as u64 } else { 0 };
+			let kind = (c.enhancement as u64) << 8 | c.seal.map_or(0, |s| 1 + s as u64) << 5 | c.core.edition.map_or(0, |e| e as u64) << 2;
+			let sort = (c.perma_bonus.clamp(0.0, 32767.0) as u64) << 16 | (kind | suit) << 1 | u64::from(c.core.debuff);
+			// What multiplies is played last.
+			let late = (c.enhancement == Enhancement::Glass || c.core.edition == Some(Edition::Polychrome), sort);
+			let like = (0..i).rev().take_while(|&j| pool[j].effective_rank() == c.effective_rank()).find(|&j| parts[j].late.1 == sort);
+			let mut does = [(Effect::default(), 0.0); 4];
+			match like {
+				_ if !in_parts => {}
+				Some(j) => does = parts[j].does,
+				None => {
+					for (way, does) in does.iter_mut().enumerate().take(ways) {
+						*does = table.effect(c, way & 1 == 1, way & 2 == 2, hands, &mut desk).unwrap_or_default();
+					}
+				}
+			}
+			let suits = match c.enhancement {
+				_ if flags.smeared => Face::of(c, true).suits,
+				Enhancement::Stone => 0,
+				Enhancement::Wild if !c.core.debuff => 15,
+				_ => 1 << c.suit as u8,
+			};
+			parts.push(Part { late, suits, face: table.face(c), does });
+		}
+		let mixed = |all: &mut dyn Iterator<Item = usize>| {
+			let mut sorts = all.map(|i| parts[i].late.1);
+			sorts.next().is_some_and(|first| sorts.any(|s| s != first))
+		};
+		// As many cards of one suit are a flush, whatever else there is to them.
+		let need = if flags.four_fingers { 4 } else { 5 };
+		let is_flush = |cards: &[usize]| {
+			if cards.len() == need {
+				return cards.iter().fold(15, |all, &i| all & parts[i].suits) != 0;
+			}
+			(0..4).any(|s| cards.iter().filter(|&&i| parts[i].suits >> s & 1 == 1).count() >= need)
+		};
+		// What `k` cards score on average over so many turns: `of` gives the card in every place of a turn, all cards as often as any
+		// other. Where they have to lie `apart` no turn counts that is a flush. All those that are none, or all that are, make the
+		// same hands if they are `alike`. The cards of a single turn can stand for others that do `each` on average.
+		let mut mean = |turns: usize, k: usize, apart: bool, alike: bool, each: Option<[Effect; LONGEST]>, of: &dyn Fn(usize, usize) -> usize| -> f32 {
+			if between && k > size {
+				return 0.0;
+			}
+			let (mut sum, mut count) = (0.0, 0.0);
+			let mut shapes: [Option<PokerHands>; 2] = [None; 2];
+			// Where they make the same hands and nothing sets them apart, they have one shell.
+			let mut shared: [Option<Option<Shell>>; 2] = [None; 2];
+			// The same cards but for what makes no difference are played once.
+			let mut sets: Vec<([u64; LONGEST], [usize; LONGEST], f64)> = Vec::new();
+			for t in 0..turns {
+				let mut at: [usize; LONGEST] = std::array::from_fn(|i| of(t, i.min(k - 1)));
+				// The order makes a difference only where one multiplies, or is asked for as the first.
+				if turns > 1 && (!in_parts || asks_first || at[..k].iter().any(|&i| parts[i].does[0].0.multiplies())) {
+					at[..k].sort_by_key(|&i| parts[i].late);
+				}
+				let at = &at[..k];
+				let flush = k >= need && is_flush(at);
+				if apart && flush && (t + 1 < turns || count > 0.0) {
+					continue;
+				}
+				count += 1.0;
+				if !in_parts {
+					let card = |i: usize| at.get(i).map_or(0, |&i| parts[i].late.1 << 4 | u64::from(pool[i].rank.id()));
+					let mut kinds: [u64; LONGEST] = std::array::from_fn(card);
+					// It can be another hand then.
+					kinds[0] |= u64::from(flush) << 63;
+					match sets.iter_mut().find(|x| x.0 == kinds) {
+						Some(known) => known.2 += 1.0,
+						None => sets.push((kinds, std::array::from_fn(|i| at[i.min(k - 1)]), 1.0)),
+					}
+					continue;
+				}
+				if let Some(shell) = shared[usize::from(flush)] {
+					let each: [Effect; LONGEST] = std::array::from_fn(|i| parts[at[i.min(k - 1)]].does[0].0);
+					let (chips, mult) = shell.map_or((0.0, 0.0), |s| table.within(&s, &each[..k]));
+					sum += (chips * mult).floor();
+					continue;
+				}
+				let cards: [&PlayingCard; LONGEST] = std::array::from_fn(|i| pool[at[i.min(k - 1)]]);
+				let evaluate = || hand_eval::evaluate(&cards[..k], flags);
+				let made = if alike { *shapes[usize::from(flush)].get_or_insert_with(evaluate) } else { evaluate() };
+				let scoring = made.top.map_or(0, |top| u32::from(top.mask));
+				let (mut n, mut faces, mut paid) = (k, false, 0.0);
+				// A score is rounded down, an average is not.
+				let whole = each.is_none();
+				let each = each.unwrap_or_else(|| {
+					let mut each = [Effect::default(); LONGEST];
+					n = 0;
+					for &i in at.iter().enumerate().filter(|(place, _)| scoring >> place & 1 == 1).map(|x| x.1) {
+						let part = &parts[i];
+						let way = if ways == 1 { 0 } else { usize::from(n == 0) | usize::from(part.face && !faces) << 1 };
+						(each[n], n, faces, paid) = (part.does[way].0, n + 1, faces || part.face, paid + part.does[way].1);
+					}
+					each
+				});
+				let key = (k, made, if tells_apart { table.apart(&cards[..k], scoring, faces, paid) } else { (0, 0) });
+				let known = shells.iter().find(|s| s.0 == key).map(|s| s.1);
+				let shell = known.unwrap_or_else(|| {
+					let held = &drawn[..drawn.len().saturating_sub(k)];
+					let cards = at.iter().map(|&i| pool[i]);
+					let shell = table.shell(cards, made, scoring, paid, held.iter(), hands, discards, &mut desk);
+					shells.push((key, shell));
+					shell
+				});
+				if alike && whole && !asks_first && !tells_apart && scoring == (1 << k) - 1 {
+					shared[usize::from(flush)] = Some(shell);
+				}
+				let (chips, mult) = shell.map_or((0.0, 0.0), |s| table.within(&s, &each[..n]));
+				sum += if whole { (chips * mult).floor() } else { chips * mult };
+			}
+			for (_, at, times) in sets {
+				let cards: [&PlayingCard; LONGEST] = at.map(|i| pool[i]);
+				sum += times * f64::from(value(play(&cards[..k], hands, discards)));
+			}
+			(sum / count) as f32
 		};
 		let mut of_kind = [[0.0f32; 15]; 4];
 		for (n, scores) in (1..).zip(&mut of_kind) {
@@ -241,104 +410,90 @@ impl Typical {
 				*scores = t.of_kind[n - 1];
 				continue;
 			}
-			let mut left: u32 = (2..15).filter(|&r| by_rank(r).len() >= n).fold(0, |m, r| m | 1 << r);
-			while left != 0 {
-				// The cards that fill up a hand can make it a better one with some ranks.
-				let like = |r: usize| {
-					let kinds = by_rank(r)[..n].iter().try_fold(0, |m, c| plain(c).map(|k| m << 3 | k));
-					kinds.filter(|_| !fill).map(|k| (marks[r], k))
-				};
-				let first = left.trailing_zeros() as usize;
-				let group = match like(first) {
-					None => 1 << first,
-					kind => (first..15).filter(|&r| left >> r & 1 == 1 && like(r) == kind).fold(0u32, |m, r| m | 1 << r),
-				};
-				left &= !group;
-				let ranks = || (first..15).filter(|r| group >> r & 1 == 1);
-				let (count, last) = (group.count_ones() as usize, 31 - group.leading_zeros() as usize);
-				if once {
-					let cards = &by_rank(first)[..n];
-					let (chips, mult) = play(cards, hands, discards);
-					let count = cards.iter().filter(|c| !c.core.debuff).count() as f32;
-					for r in ranks() {
-						scores[r] = value((chips + f64::from(count * (chips_of(r) - chips_of(first))), mult));
-					}
-					continue;
-				}
-				let mut score = |cards: &[&PlayingCard]| value(play(cards, hands, discards));
-				if count <= few || chips_of(first) == chips_of(last) {
-					let mut known: Option<f32> = None;
-					for r in ranks() {
-						scores[r] = match known {
-							Some(score) if count > few => score,
-							_ => *known.insert(score(&by_rank(r)[..n])),
-						};
-					}
-					continue;
-				}
-				let middle = ranks().nth(count / 2).expect("more than two ranks");
-				let mut points = [(0.0, 0.0); 3];
-				for (point, r) in points.iter_mut().zip([first, last, middle]).take(few) {
-					*point = (chips_of(r), score(&by_rank(r)[..n]));
-				}
-				// Face cards and tens add as many chips: a parabola needs three points apart.
-				let apart = few == 3 && points[2].0 != points[0].0 && points[2].0 != points[1].0;
-				let points = &points[..if apart { 3 } else { 2 }];
-				for r in ranks() {
-					scores[r] = through(points, chips_of(r));
-				}
+			for r in (2..15).filter(|&r| by_rank(r).len() >= n) {
+				let all = by_rank(r);
+				let turns = if n >= need || mixed(&mut by_rank(r)) { all.len() } else { 1 };
+				scores[r] = mean(turns, n, false, true, None, &|t, i| all.start + (t + i) % all.len());
 			}
 		}
-		let mut score = |cards: &[&PlayingCard]| value(play(cards, hands, discards));
-		let need = if flags.four_fingers { 4 } else { 5 };
-		let mut flush_of = |s: Suit| {
-			let of_suit = |c: &&PlayingCard| c.is_suit(s, SuitTest::Flush, flags.smeared);
-			let mut suited: Vec<&PlayingCard> = pool.iter().copied().filter(of_suit).collect();
-			if suited.len() < need {
+		let mut suited: Vec<usize> = Vec::with_capacity(pool.len());
+		let mut flush_of = |s: usize| {
+			suited.clear();
+			suited.extend((2..15).rev().flat_map(by_rank).filter(|&i| parts[i].suits >> s & 1 == 1));
+			let (m, k) = (suited.len(), suited.len().min(LONGEST));
+			if m < need {
 				return 0.0;
 			}
-			suited.sort_by_key(|c| std::cmp::Reverse(c.effective_rank()));
-			let k = suited.len().min(LONGEST);
-			let spread: [&PlayingCard; LONGEST] =
-				std::array::from_fn(|i| suited[(2 * i.min(k - 1) + 1) * suited.len() / (2 * k)]);
-			score(&spread[..k])
+			// Seven or more cards of other ranks each, and never five in a row: they are a flush and nothing else.
+			let bare = need == 5 && !flags.shortcut && m >= 7 && suited.windows(2).all(|w| pool[w[0]].rank != pool[w[1]].rank);
+			if simple && bare
+				&& let Some(one) = Effect::even(suited.iter().map(|&i| parts[i].does[0].0))
+			{
+				return mean(1, k, false, true, Some([one; LONGEST]), &|_, i| suited[i * m / k]);
+			}
+			mean(m, k, false, bare, None, &|t, i| suited[(t + i * m / k) % m])
 		};
-		let flush = match stays(&[H::Flush, H::StraightFlush, H::FlushHouse, H::FlushFive]) {
+		// Four cards of a rank and a suit score as those of a kind.
+		let flush = match stays(&[H::Flush, H::StraightFlush, H::FlushHouse, H::FlushFive, H::FourOfAKind]) {
 			Some(t) => t.flush,
-			None => Suit::ALL.map(&mut flush_of),
+			None => std::array::from_fn(&mut flush_of),
 		};
+		// Of all straights the one that can be made in the most ways.
 		let window = |low: usize| (0..LONGEST).map(move |i| if low + i == 1 { 14 } else { low + i });
 		let straight = (1..=10)
 			.max_by_key(|&low| window(low).map(|r| by_rank(r).len()).product::<usize>())
-			.map(|low| {
+			.filter(|&low| window(low).all(|r| !by_rank(r).is_empty()))
+			.map_or(0.0, |low| {
+				if let Some(t) = stays(&[H::Straight, H::StraightFlush]) {
+					return t.straight;
+				}
+				let turns = window(low).fold(1, |n, r| multiple(n, by_rank(r).len())).min(TURNS);
 				// Cards of different suits, or it would score as a straight flush.
-				let card = |(i, r): (usize, usize)| by_rank(r).get(i % by_rank(r).len().max(1)).copied();
-				window(low).enumerate().filter_map(card).collect::<Vec<_>>()
-			})
-			.filter(|run| run.len() == LONGEST)
-			.map_or(0.0, |run| stays(&[H::Straight, H::StraightFlush]).map_or_else(|| score(&run), |t| t.straight));
-		let mut common: Vec<usize> = (2..15).filter(|&r| by_rank(r).len() >= 2).collect();
-		common.sort_by_key(|&r| std::cmp::Reverse((by_rank(r).len(), r)));
+				let card = |t: usize, i: usize| {
+					let all = by_rank(if low + i == 1 { 14 } else { low + i });
+					all.start + (t + i) % all.len()
+				};
+				if window(low).any(|r| mixed(&mut by_rank(r))) {
+					return mean(turns, LONGEST, true, true, None, &card);
+				}
+				let first = (0..turns).find(|&t| !is_flush(&std::array::from_fn::<_, LONGEST, _>(|i| card(t, i)))).unwrap_or(0);
+				mean(1, LONGEST, true, true, None, &|_, i| card(first, i))
+			});
+		// The two ranks with the most cards of those that have a pair, the higher ones first.
+		let mut most = [None; 2];
+		for r in (2..15).rev().filter(|&r| by_rank(r).len() >= 2) {
+			let more = |than: Option<usize>| than.is_none_or(|t| by_rank(r).len() > by_rank(t).len());
+			if more(most[0]) {
+				most = [Some(r), most[0]];
+			} else if more(most[1]) {
+				most[1] = Some(r);
+			}
+		}
 		let (mut two_pair, mut full_house) = (0.0, 0.0);
-		if let [a, b, ..] = common[..] {
+		if let [Some(a), Some(b)] = most {
 			let (a, b) = (by_rank(a), by_rank(b));
-			two_pair = stays(&[H::TwoPair]).map_or_else(|| score(&[a[0], a[1], b[0], b[1]]), |t| t.two_pair);
+			let special = mixed(&mut a.clone()) || mixed(&mut b.clone());
+			let mut with = |n: usize| {
+				// Some sets of the same ranks can be flushes and others not.
+				let turns = if special || n + 2 >= need { multiple(a.len(), b.len()) } else { 1 };
+				let card = |t: usize, i: usize| if i < n { a.start + (t + i) % a.len() } else { b.start + (t + i - n) % b.len() };
+				mean(turns, n + 2, false, true, None, &card)
+			};
+			two_pair = stays(&[H::TwoPair]).map_or_else(|| with(2), |t| t.two_pair);
 			if a.len() >= 3 {
-				let same = stays(&[H::FullHouse, H::FlushHouse]);
-				full_house = same.map_or_else(|| score(&[a[0], a[1], a[2], b[0], b[1]]), |t| t.full_house);
+				full_house = stays(&[H::FullHouse, H::FlushHouse]).map_or_else(|| with(3), |t| t.full_house);
 			}
 		}
 		let (mut last, mut dry) = (0.0, 0.0);
 		if let Some(t) = stays(&[H::Pair]) {
 			(last, dry) = (t.last, t.dry);
-		} else if let Some(&r) = common.first() {
-			let pair = &by_rank(r)[..2];
-			let now = of_kind[1][r].max(1.0);
+		} else if let Some(r) = most[0] {
+			let mut pair = |hands: f64, discards: f64| value(play(&pool[by_rank(r)][..2], hands, discards)).max(1.0).log2();
 			if held_any(&[Joker::Dusk, Joker::Acrobat]) {
-				last = (value(play(pair, 1.0, discards)).max(1.0) / now).log2();
+				last = pair(1.0, discards) - pair(hands, discards);
 			}
 			if held_any(&[Joker::MysticSummit, Joker::Banner]) {
-				dry = (value(play(pair, hands, 0.0)).max(1.0) / now).log2();
+				dry = pair(hands, 0.0) - pair(hands, discards);
 			}
 		}
 		Typical {
@@ -351,6 +506,16 @@ impl Typical {
 			last,
 			dry,
 		}
+	}
+
+	/// The scores, all of them so many `times` as high.
+	fn multiplied(&self, times: f32) -> Typical {
+		let mut t = *self;
+		t.of_kind.iter_mut().flatten().chain(&mut t.flush).for_each(|s| *s *= times);
+		for s in [&mut t.straight, &mut t.two_pair, &mut t.full_house] {
+			*s *= times;
+		}
+		t
 	}
 
 	/// Cards a straight or a flush takes.
@@ -743,8 +908,10 @@ impl Position<'_> {
 			sharp: {
 				// On the Plasma Deck chips and mult are evened out: three times the mult is less than three times the score.
 				let each: f32 = if g.setup.back == Back::Plasma { 2.3 } else { 3.0 };
-				let sharps = g.areas.jokers.iter().filter(|c| c.is_active_joker(Joker::CardSharp));
-				each.powi(sharps.count() as i32)
+				let held = g.areas.jokers.iter().any(|c| c.is_active_joker(Joker::CardSharp));
+				// Those that copy it count as well.
+				let sharps = if held { Table::new(g, &[], &g.rng, false).at_work(Joker::CardSharp) } else { 0 };
+				each.powi(sharps as i32)
 			},
 			played: {
 				let played = HandType::ALL.iter().filter(|&&h| g.hands[h].played_this_round > 0.0);
@@ -777,6 +944,13 @@ impl Position<'_> {
 	/// Whether `hand` scores more once it has been played.
 	fn arms(&self, hand: usize) -> bool {
 		self.sharp > 1.0 && hand < KINDS && self.played >> hand & 1 == 0
+	}
+
+	/// What Card Sharp makes, on the whole, of a hand that is played again and again in a blind with so many `hands`: the
+	/// first time it adds nothing. Once one has been played, the typical scores say for each hand what it counts for.
+	fn repeated(&self, hands: usize) -> f32 {
+		let again = if self.played > 0 { 0 } else { hands.saturating_sub(1) };
+		1.0 + (self.sharp - 1.0) * again as f32 / hands.max(1) as f32
 	}
 
 	/// The position once `hand` has been played: The Eye then bars that hand, The Mouth all others, and Card Sharp makes
@@ -1035,8 +1209,98 @@ struct Core {
 	/// The engine's score, for the best few, and the money it makes.
 	score: f32,
 	paid: f32,
+	/// What it scores in a later hand, with other cards beside it.
+	made: f32,
 	/// What the jokers are put in for it (see [`copying`]), counted from 1; 0 if they stay as they are.
 	order: u8,
+}
+
+/// What the cards that go along with a play, and those that stay in hand, change of its score: as long as all of that is the
+/// same, so is the score.
+struct Along<'g> {
+	hand: &'g [PlayingCard],
+	/// Cards that count one by one while they are held.
+	each: u32,
+	/// Those that Blackboard minds.
+	minds: u32,
+	/// Those that Raised Fist can find to be the lowest, in the order it does.
+	lowest: Vec<u32>,
+	/// Whether it counts how many cards are played.
+	many: bool,
+	/// Where four cards make a flush or a straight, a fifth can make another hand with them: how hands are told then.
+	fingers: Option<EvalFlags>,
+}
+
+/// All that counts of a play beside the cards that score: those held no more that count one by one, whether Blackboard is content,
+/// the lowest card held, how many are played and the poker hands among them.
+type Way = (u32, bool, u32, u32, HandSet);
+
+impl<'g> Along<'g> {
+	/// Nothing if none of that is there, or not all cards held can be seen.
+	fn new(g: &'g Game) -> Option<Along<'g>> {
+		let hand = &g.areas.hand.cards;
+		if hand.iter().any(|c| c.core.face_down) {
+			return None;
+		}
+		let any = |j: Joker| g.areas.jokers.iter().any(|c| c.is_active_joker(j));
+		let cards = || hand.iter().take(POSITIONS).enumerate();
+		let which = |is: &dyn Fn(&PlayingCard) -> bool| cards().filter(|(_, c)| is(c)).fold(0u32, |m, (i, _)| m | 1 << i);
+		let (kings, queens, smeared) = (any(Joker::Baron), any(Joker::ShootTheMoon), g.areas.eval_flags().smeared);
+		let counts = |c: &PlayingCard| {
+			c.enhancement == Enhancement::Steel || kings && c.has_rank(Rank::King) || queens && c.has_rank(Rank::Queen)
+		};
+		let mut lowest: Vec<_> = cards().filter(|(_, c)| any(Joker::RaisedFist) && !c.is_stone()).map(|(i, c)| (c.rank, i)).collect();
+		lowest.sort_unstable_by_key(|&(rank, i)| (rank, std::cmp::Reverse(i)));
+		// The Tooth takes a dollar for every card, and DNA lays a copy of a lone one to those held.
+		let copies = any(Joker::Dna) && g.round.hands_played <= 0.0;
+		let many = any(Joker::Half) || any(Joker::Square) || copies || g.blind.active(BlindKind::Tooth);
+		let along = Along {
+			hand,
+			each: which(&|c| !c.core.debuff && counts(c)),
+			minds: if any(Joker::Blackboard) { which(&|c| !black(c, smeared)) } else { 0 },
+			lowest: lowest.into_iter().map(|(_, i)| 1 << i).collect(),
+			// The Hook leaves the fewer of those that count, the fewer are held.
+			many: many || g.blind.active(BlindKind::Hook),
+			fingers: Some(g.areas.eval_flags()).filter(|flags| flags.four_fingers),
+		};
+		(along.each | along.minds > 0 || many || !along.lowest.is_empty() || along.fingers.is_some()).then_some(along)
+	}
+
+	/// Whether nothing that Blackboard minds is left with the play `mask`.
+	fn clears_board(&self, mask: u32) -> bool {
+		self.minds & !mask == 0
+	}
+
+	fn of(&self, mask: u32) -> Way {
+		let lowest = self.lowest.iter().find(|&&c| mask & c == 0).copied().unwrap_or(0);
+		let many = if self.many { mask.count_ones() } else { 0 };
+		let made = self.fingers.map_or_else(HandSet::default, |flags| {
+			let played = self.hand.iter().take(POSITIONS).enumerate().filter(|(i, _)| mask >> i & 1 == 1);
+			hand_eval::evaluate(&played.map(|(_, c)| c).collect::<Vec<_>>(), flags).present
+		});
+		(mask & self.each, self.clears_board(mask), lowest, many, made)
+	}
+
+	/// The `plays` of the cards of a core by what they come to, which `told` finds out of one of them.
+	fn ways(&self, plays: impl Iterator<Item = u32>, mut told: impl FnMut(u32) -> Core) -> Vec<(Core, Vec<u32>)> {
+		let mut known: Vec<(Way, usize)> = Vec::new();
+		let mut ways: Vec<(Core, Vec<u32>)> = Vec::new();
+		for mask in plays {
+			let counts = self.of(mask);
+			let at = known.iter().find(|k| k.0 == counts).map(|k| k.1).unwrap_or_else(|| {
+				let core = told(mask);
+				let all = |c: &Core| (c.score, c.paid, c.order);
+				let at = ways.iter().position(|w| all(&w.0) == all(&core)).unwrap_or(ways.len());
+				if at == ways.len() {
+					ways.push((core, Vec::new()));
+				}
+				known.push((counts, at));
+				at
+			});
+			ways[at].1.push(mask);
+		}
+		ways
+	}
 }
 
 #[derive(Default)]
@@ -1069,6 +1333,19 @@ pub struct Move {
 	pub(crate) made: f32,
 	/// The order of the jokers a play wants, as [`Core::order`].
 	pub(crate) order: u8,
+	/// The hands expected to be left over in the end.
+	pub(crate) left: f32,
+	/// The chances that the next hand scores the first few of [`SHARES`] of what is then needed: with the next draw, and with
+	/// every draw the discards left allow.
+	pub(crate) reach: [f32; REACHED],
+}
+
+/// How many of these chances a move keeps.
+pub(crate) const REACHED: usize = 8;
+
+/// These chances among the inputs of its estimate.
+fn reached(row: &Row) -> [f32; REACHED] {
+	std::array::from_fn(|k| row[15 + 8 * (k / 4) + k % 4])
 }
 
 impl Move {
@@ -1358,7 +1635,23 @@ fn multiplies(g: &Game, c: &PlayingCard) -> bool {
 pub(crate) fn lay_out(g: &mut Game) {
 	let hand = &g.areas.hand.cards;
 	if hand.len() > WIDTH {
-		// The last cards of a hand this long are never played.
+		// The last cards of a hand this long are never played, but for those that Cerulean Bell holds: nothing goes without them. As
+		// many of the others before them make room, the last ones.
+		let (near, far) = hand.split_at(WIDTH);
+		let far: Vec<&PlayingCard> = far.iter().filter(|c| c.forced.is_locked()).collect();
+		let mut others = near.iter().filter(|c| !c.forced.is_locked()).count();
+		let stay = others.saturating_sub(far.len());
+		if !far.is_empty() {
+			let near = near.iter().rev().filter(|c| {
+				let goes = !c.forced.is_locked() && others > stay;
+				others -= usize::from(goes);
+				!goes
+			});
+			let mut order: Vec<u32> = near.map(|c| c.core.id).collect();
+			order.reverse();
+			order.extend(far.iter().map(|c| c.core.id));
+			put_cards_in_order(g, &order);
+		}
 		return;
 	}
 	let chad = g.areas.jokers.iter().any(|c| c.is_active_joker(Joker::HangingChad));
@@ -1388,17 +1681,6 @@ fn put_first(hand: &mut Vec<PlayingCard>, ids: impl Iterator<Item = u32>) {
 		let c = hand.remove(from);
 		hand.insert(to, c);
 	}
-}
-
-/// Whether the cards held count for the score of a play of `g`, or how many are played.
-fn weighs(g: &Game) -> bool {
-	let hand = &g.areas.hand.cards;
-	let steel = |c: &PlayingCard| c.enhancement == Enhancement::Steel && !c.core.debuff;
-	let holding = |c: &Card| {
-		use Joker as J;
-		[J::Baron, J::ShootTheMoon, J::RaisedFist, J::Blackboard, J::Half].into_iter().any(|j| c.is_active_joker(j))
-	};
-	!hand.iter().any(|c| c.core.face_down) && (hand.iter().any(steel) || g.areas.jokers.iter().any(holding))
 }
 
 /// The positions in hand that lie face down.
@@ -1506,7 +1788,8 @@ impl Player {
 		cores.sort_by_cached_key(|c| std::mem::replace(&mut seen[c.hand], true));
 		cores.truncate(SCORED);
 		// Where the cards held count for the score, or how many are played, cards thrown along with a play matter to it.
-		let weighs = weighs(g);
+		let along = Along::new(g);
+		let weighs = along.is_some();
 		// Jokers that copy others can be put before every play where they bring the most for it. Where they lie face down the
 		// streams differ in their order.
 		let set_out = |copy: &mut Game, order: u8, stream: usize| {
@@ -1597,11 +1880,8 @@ impl Player {
 			let mut mask = seat(copy, mask, cards);
 			if hook {
 				let hand = &mut copy.areas.hand.cards;
-				let mut at = 0;
-				hand.retain(|_| {
-					at += 1;
-					mask.bits() >> (at - 1) & 1 == 1
-				});
+				let mut places = 0..;
+				hand.retain(|_| places.next().is_some_and(|i| mask.contains(i)));
 				mask = CardMask::first(hand.len());
 			}
 			copy.preview_play(mask).is_ok_and(|score| score as f32 >= p.need)
@@ -1611,9 +1891,12 @@ impl Player {
 			c.score = score;
 			c.paid = money + spoils.play(c.mask);
 		}
+		// Cores that score as much are tried in every order of the jokers.
+		let mut tried = f32::INFINITY;
 		if !orders.is_empty() {
 			let mut strongest: Vec<&mut Core> = cores.iter_mut().collect();
 			strongest.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
+			tried = strongest.iter().take(REORDERED).map(|c| c.score).fold(tried, f32::min);
 			for c in strongest.into_iter().take(REORDERED) {
 				for order in 1..=orders.len() as u8 {
 					let (score, money) = sure(scratch, c.play, &[], order);
@@ -1622,6 +1905,12 @@ impl Player {
 					}
 				}
 			}
+		}
+		// Blackboard may find other cards then than it does now.
+		let later = any(Joker::Blackboard).then(|| Table::new(low, &[], luck.first(), false).on_average(true).for_later());
+		for c in cores.iter_mut() {
+			let made = later.as_ref().and_then(|t| t.positions(c.play, &[], &mut Slate::default()));
+			c.made = made.map_or(c.score, |made| (made.chips * made.mult) as f32);
 		}
 		let best = cores.iter().max_by(|a, b| a.score.total_cmp(&b.score)).copied();
 		let won = 1.0 + dollar * spoils.hand * (p.hands as f32 - 1.0);
@@ -1636,6 +1925,8 @@ impl Player {
 			hand: c.hand,
 			made: 0.0,
 			order: c.order,
+			left: clear * (p.hands as f32 - 1.0),
+			reach: [0.0; REACHED],
 		};
 		let mut at_once = None;
 		if !unsure && best.is_some_and(|b| b.score >= p.need) {
@@ -1656,7 +1947,7 @@ impl Player {
 		}
 		let made = |thrown: u32, counts: &dyn Fn(usize) -> f32| {
 			let left = cores.iter().filter(|c| c.mask & thrown == 0);
-			left.map(|c| c.score * counts(c.hand)).fold(0.0, f32::max)
+			left.map(|c| c.made * counts(c.hand)).fold(0.0, f32::max)
 		};
 		// An estimate is never certain, and against The Hook nothing is.
 		let most = if hook { 0.995 } else { 0.9999f32 };
@@ -1675,7 +1966,8 @@ impl Player {
 				let paid = spoils.discard(mask);
 				let bonus = paid + spoils.held(mask) + spoils.draw * after.1 as f32;
 				let row = p.row(&frame, after, made, &mut draws);
-				let (clear, worth) = value(self.estimate.of(&shared, &row), bonus);
+				let out = self.estimate.of(&shared, &row);
+				let (clear, worth) = value(out, bonus);
 				Move {
 					play: false,
 					mask,
@@ -1687,6 +1979,8 @@ impl Player {
 					hand: KINDS,
 					made,
 					order: 0,
+					left: out[1],
+					reach: reached(&row),
 				}
 			}));
 		}
@@ -1700,7 +1994,9 @@ impl Player {
 			});
 			let after = q.after(mask, true);
 			let bonus = c.paid + spoils.held(mask) + spoils.draw * after.1 as f32;
-			let (clear, worth) = value(self.estimate.of(shared, &q.row(frame, after, made, draws)), bonus);
+			let row = q.row(frame, after, made, draws);
+			let out = self.estimate.of(shared, &row);
+			let (clear, worth) = value(out, bonus);
 			Move {
 				play: true,
 				mask,
@@ -1712,12 +2008,39 @@ impl Player {
 				hand: c.hand,
 				made,
 				order: c.order,
+				left: out[1],
+				reach: reached(&row),
 			}
+		};
+		// All plays of the cards of `c`, by what they score with what goes along.
+		let with = |c: &Core| {
+			let mask = c.mask;
+			picks.iter().filter(move |p| p.1 == mask && (!five || p.0.count_ones() as usize == LONGEST)).map(|p| p.0)
+		};
+		let ways = |c: &Core, along: &Along, scratch: &mut Scratch| {
+			along.ways(with(c), |mask| {
+				// With the board clear another joker may be the one to copy.
+				let anew = c.score >= tried && along.clears_board(mask) && !along.clears_board(c.play);
+				let orders = if anew { 0..=orders.len() as u8 } else { c.order..=c.order };
+				let told = orders.map(|order| (sure(scratch, mask, &[], order), order));
+				let ((score, money), order) = told.min_by(|a, b| b.0.0.total_cmp(&a.0.0)).expect("an order");
+				Core { score, paid: money + spoils.play(c.mask), order, ..*c }
+			})
 		};
 		let mut draws = Draws::default();
 		if p.hands > 1 {
 			let clears = |c: &Core| at_once.is_some() && c.score >= p.need;
-			for c in cores.iter().filter(|c| (c.score > 0.0 || p.discards == 0) && !clears(c)) {
+			let mut follow = |c: &Core, plays: &mut dyn Iterator<Item = u32>| {
+				if c.score >= p.need && !unsure {
+					// What goes along is enough for it.
+					let sure = |mask: u32| Move {
+						mask,
+						score: c.score,
+						..done(c, 1.0, won + dollar * (c.paid + spoils.held(mask)))
+					};
+					moves.extend(plays.map(sure));
+					return;
+				}
 				let mut changed = None;
 				let q = p.barred(c.hand, &mut changed);
 				draws.aim();
@@ -1728,23 +2051,24 @@ impl Player {
 					&mut draws,
 				);
 				let shared = self.estimate.shared(&frame);
-				let with = picks
-					.iter()
-					.filter(|p| p.1 == c.mask && (!five || p.0.count_ones() as usize == LONGEST));
-				moves.extend(with.map(|&(mask, _)| after_play(mask, c, &q, &frame, &shared, &mut draws)));
+				moves.extend(plays.map(|mask| after_play(mask, c, &q, &frame, &shared, &mut draws)));
+			};
+			for c in cores.iter().filter(|c| (c.score > 0.0 || p.discards == 0) && !clears(c)) {
+				match &along {
+					Some(along) => ways(c, along, scratch).iter().for_each(|(c, plays)| follow(c, &mut plays.iter().copied())),
+					None => follow(c, &mut with(c)),
+				}
 			}
 		} else if at_once.is_none() && (chancy || weighs || chad) {
+			let last = |c: &Core, mask: u32| Move {
+				mask,
+				score: c.score,
+				..done(c, 0.0, 0.0)
+			};
 			for c in cores.iter() {
-				let last = |mask: u32| Move {
-					mask,
-					score: c.score,
-					..done(c, 0.0, 0.0)
-				};
-				if weighs {
-					let with = picks.iter().filter(|p| p.1 == c.mask && (!five || p.0.count_ones() as usize == LONGEST));
-					moves.extend(with.map(|p| last(p.0)));
-				} else {
-					moves.push(last(c.play));
+				match &along {
+					Some(along) => moves.extend(ways(c, along, scratch).iter().flat_map(|(c, plays)| plays.iter().map(|&mask| last(c, mask)))),
+					None => moves.push(last(c, c.play)),
 				}
 			}
 		}
@@ -1765,13 +2089,8 @@ impl Player {
 		// at the best plays again as they are.
 		moves.sort_unstable_by(|a, b| b.worth.total_cmp(&a.worth).then(b.score.total_cmp(&a.score)));
 		// Where they do matter that takes more looks: until nothing is left that could be a better way to play the same scoring
-		// cards. What is thrown along can make these two score more than their cards alone let on.
-		let settles = weighs && !any(Joker::Blackboard) && !any(Joker::RaisedFist);
-		let mut looks = match (weighs, chancy) {
-			(false, _) => CHECKED,
-			(true, true) => 4 * CHECKED,
-			(true, false) => 12 * CHECKED,
-		};
+		// cards.
+		let mut looks = if weighs { 4 * CHECKED } else { CHECKED };
 		if guess || chad || weighs && p.hands == 1 {
 			// Which jokers or cards come first tells more than any estimate; and on the last hand one play has to clear the blind.
 			looks *= 2;
@@ -1782,7 +2101,7 @@ impl Player {
 			if looks == 0 {
 				break;
 			}
-			if settles && found.iter().any(|&(core, worth)| core == v.core && worth > 0.0 && worth >= v.worth) {
+			if weighs && found.iter().any(|&(core, worth)| core == v.core && worth > 0.0 && worth >= v.worth) {
 				continue;
 			}
 			looks -= 1;
@@ -1815,6 +2134,7 @@ impl Player {
 			let cleared = won + dollar * (paid + spoils.held(v.mask));
 			if score >= p.need && !unsure {
 				(v.score, v.clear, v.worth, v.paid) = (score, 1.0, cleared, paid);
+				(v.left, v.reach) = (p.hands as f32 - 1.0, [0.0; REACHED]);
 				at_once = at_once.or(Some(*v));
 				if !stay {
 					return at_once;
@@ -1846,6 +2166,10 @@ impl Player {
 					hit -= 0.5 / luck.0.len() as f32;
 				}
 				v.clear = if always && !hook { 1.0 } else { most.min(hit + (1.0 - hit) * v.clear) };
+				v.left = hit * (p.hands as f32 - 1.0) + (1.0 - hit) * v.left;
+				if v.clear >= 1.0 {
+					v.reach = [0.0; REACHED];
+				}
 				v.worth = hit * cleared + (1.0 - hit) * v.worth;
 			}
 			found.push((v.core, v.worth));
@@ -1882,6 +2206,7 @@ impl Player {
 		let mut worthwhile: Vec<(f32, u32)> = idle.map(|m| (gain(m.0), m.0)).filter(|m| m.0 >= LEAST_GAIN).collect();
 		worthwhile.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
 		let old: Vec<_> = g.areas.hand.cards.iter().map(|c| c.core.id).collect();
+		let played: Vec<_> = old.iter().take(POSITIONS).enumerate().filter(|(k, _)| core.play >> k & 1 == 1).map(|x| *x.1).collect();
 		let at = |c: &PlayingCard| old.iter().position(|&id| id == c.core.id).unwrap_or(old.len());
 		let mut still_clears = |mask: u32| {
 			let copy = scratch.copy(g, luck.first());
@@ -1897,7 +2222,7 @@ impl Player {
 			a.discard.extend(a.hand.cards.drain(kept..));
 			let mut again = CardMask::EMPTY;
 			for (i, c) in copy.areas.hand.cards.iter().enumerate() {
-				if (0..old.len()).any(|k| core.play >> k & 1 == 1 && old[k] == c.core.id) {
+				if played.contains(&c.core.id) {
 					again.insert(i);
 				}
 			}
@@ -1917,6 +2242,8 @@ impl Player {
 			hand: KINDS,
 			made: core.score,
 			order: 0,
+			left: p.hands as f32 - 1.0,
+			reach: [1.0; REACHED],
 		})
 	}
 
@@ -1946,6 +2273,8 @@ impl Player {
 	/// the build's typical scores (see [`Typical::levels`]). `g` holds the whole deck and no hand.
 	pub fn ahead(&self, g: &Game, typical: &Typical, blinds: &[Ahead], out: &mut [f32]) -> [f32; LEVELS] {
 		let mut p = Position::new(g, typical);
+		let (levels, usual) = (p.levels, p.repeated(p.hands));
+		let raised = |by: f32| levels.map(|l| l + by.log2());
 		for (b, out) in blinds.iter().zip(out) {
 			if b.chips <= 0.0 {
 				continue;
@@ -1953,10 +2282,13 @@ impl Player {
 			p.need = b.chips;
 			(p.hands, p.discards, p.size) = (b.hands, b.discards, b.size);
 			p.boss = traits(|k| b.boss == Some(k));
-			let (shared, x) = p.start();
+			// The Eye has no hand count twice.
+			let by = if b.boss == Some(BlindKind::Eye) { 1.0 } else { p.repeated(b.hands) };
+			let t = typical.multiplied(by);
+			let (shared, x) = Position { typical: &t, levels: raised(by), ..p }.start();
 			*out = 1.0 / (1.0 + (-self.estimate.of(&self.estimate.shared(&shared), &x)[0]).exp());
 		}
-		p.levels
+		raised(usual)
 	}
 
 	/// The move the player makes in `g`, a round. `turn` tells the decisions of a blind apart.
@@ -2036,6 +2368,48 @@ pub(crate) fn copies(order: &[u32], id: u32, brainstorm: bool) -> impl Iterator<
 		}
 		order
 	})
+}
+
+/// Has every joker of `g` that copies others copy the first there is of `acts`, those that act as something is about to happen.
+/// Returns how the jokers stood, if that moved any. Not while one lies face down: nobody knows which is which.
+pub(crate) fn pose(g: &mut Game, acts: &[Joker]) -> Option<Vec<u32>> {
+	let jokers = &g.areas.jokers;
+	if jokers.iter().any(|c| c.core.face_down) {
+		return None;
+	}
+	let target = acts.iter().find_map(|&j| jokers.iter().find(|c| c.is_active_joker(j)))?.core.id;
+	let before: Vec<u32> = jokers.iter().map(|c| c.core.id).collect();
+	let mut order = before.clone();
+	// One that copies the leftmost, too, copies what that one does.
+	for (copier, brainstorm) in [(Joker::Brainstorm, true), (Joker::Blueprint, false)] {
+		for id in jokers.iter().filter(|c| c.is_active_joker(copier)).map(|c| c.core.id) {
+			let at = order.iter().filter(|&&o| o != id).position(|&o| o == target)?;
+			order = copies(&order, id, brainstorm).nth(at)?;
+		}
+	}
+	spare(g, &mut order);
+	(order != before).then(|| {
+		put_in_order(g, &order);
+		before
+	})
+}
+
+/// Puts Ceremonial Dagger last in the `order` of the jokers of `g`, where it has no neighbour to destroy.
+pub(crate) fn spare(g: &Game, order: &mut [u32]) {
+	let dagger = |id: &u32| g.areas.jokers.iter().any(|c| c.core.id == *id && c.is_joker(Joker::Ceremonial));
+	order.sort_by_key(dagger);
+}
+
+/// The jokers that act as the cards at the positions `mask` are discarded, as far as the player sees it; what brings the most first.
+fn tossing(g: &Game, mask: u32) -> Vec<Joker> {
+	let pareidolia = g.areas.jokers.iter().any(|c| c.is_active_joker(Joker::Pareidolia));
+	let hand = g.areas.hand.cards.iter().take(POSITIONS).enumerate();
+	let thrown = || hand.clone().filter(|(i, c)| mask >> i & 1 == 1 && !c.core.face_down && !c.core.debuff).map(|(_, c)| c);
+	let mailed = thrown().any(|c| c.effective_rank() == Some(g.round.mail_rank.rank));
+	let faces = thrown().filter(|c| c.is_face(pareidolia)).count() >= 3;
+	let first = g.round.discards_used <= 0.0;
+	let all = [(mailed, Joker::Mail), (faces, Joker::Faceless), (first, Joker::Burnt)];
+	all.into_iter().filter(|x| x.0).map(|x| x.1).collect()
 }
 
 /// The orders in which one of the jokers of `g` that copy others copies another one than now. None while a joker lies face
@@ -2163,6 +2537,218 @@ fn grows(j: Joker) -> bool {
 	)
 }
 
+/// Plays worth a look of the same cards that score, with other cards thrown along, at most.
+const ALONG: usize = 5;
+
+/// How many moves of a kind to show, of the first `of` as they are rated: the `best` ones, with no more than `alike` plays of the same
+/// cards that score, and `more` drawn from the others.
+#[derive(Clone, Copy)]
+pub struct Shown {
+	pub best: usize,
+	pub alike: usize,
+	pub more: usize,
+	pub of: usize,
+}
+
+impl Shown {
+	fn half(self) -> Shown {
+		Shown { best: self.best / 2, more: self.more / 2, of: self.of / 2, ..self }
+	}
+
+	/// Adds those of `all`, the best-rated first, that are to be shown.
+	fn pick(self, all: &[Move], r: &mut Xorshift, out: &mut Vec<Move>) {
+		let (first, mut next) = (out.len(), Vec::with_capacity(all.len()));
+		for m in all {
+			let alike = || out[first..].iter().filter(|o| m.play && o.core == m.core).count();
+			if out.len() - first < self.best && alike() < self.alike {
+				out.push(*m);
+			} else {
+				next.push(*m);
+			}
+		}
+		let (mut more, mut left) = (self.more, next.len());
+		for m in next {
+			if r.below(left) < more {
+				out.push(m);
+				more -= 1;
+			}
+			left -= 1;
+		}
+	}
+}
+
+impl From<usize> for Shown {
+	fn from(n: usize) -> Shown {
+		Shown { best: n, alike: 3, more: 0, of: usize::MAX }
+	}
+}
+
+/// How far a move may be behind the best-rated one to be shown for the jokers it has grow, and what a step of theirs counts for
+/// when one such move is picked.
+const BEHIND: f32 = 0.05;
+const STEP: f32 = 0.01;
+
+/// How much a move brings of something that the chance to clear the blind says nothing of, in steps.
+type Rule<'g> = Box<dyn Fn(&Move) -> f32 + 'g>;
+
+/// What moves in `g` bring beside clearing the blind: a rule for every joker that grows, makes cards or changes them by what is
+/// played or discarded, and two for the money, of plays and of discards, that is made beyond what the `best`-rated one makes.
+fn growers<'g>(g: &'g Game, best: &Move, spoils: &'g Spoils) -> Vec<Rule<'g>> {
+	use Joker as J;
+	let (hand, r) = (&g.areas.hand.cards, &g.round);
+	let any = |j: J| g.areas.jokers.iter().any(|c| c.is_active_joker(j));
+	let which = |is: &dyn Fn(&PlayingCard) -> bool| {
+		let all = hand.iter().take(WIDTH).enumerate().filter(|(_, c)| !c.core.face_down && !c.core.debuff && is(c));
+		all.fold(0u32, |m, (i, _)| m | 1 << i)
+	};
+	let of = |r: Rank| which(&|c| c.effective_rank() == Some(r));
+	let all_faces = any(J::Pareidolia);
+	let faces = || which(&|c| c.is_face(all_faces));
+	let count = |x: u32| x.count_ones() as f32;
+	let one = |yes: bool| f32::from(u8::from(yes));
+	let lone = |m: &Move| m.mask.count_ones() == 1;
+	let straights = [H::Straight.index(), H::StraightFlush.index()];
+	let room = g.areas.consumable_room();
+	let mut out: Vec<Rule> = Vec::new();
+	let mut add = |yes: bool, rule: Rule<'g>| {
+		if yes {
+			out.push(rule);
+		}
+	};
+	// So many of the cards score, or are thrown away.
+	let scores = |cards: u32| -> Rule<'g> { Box::new(move |m| if m.play { count(m.core & cards) } else { 0.0 }) };
+	let goes = |cards: u32| -> Rule<'g> { Box::new(move |m| if m.play { 0.0 } else { count(m.mask & cards) }) };
+	let hands = |some: &'static [H]| -> Rule<'g> { Box::new(move |m| one(m.play && some.iter().any(|h| h.index() == m.hand))) };
+
+	add(any(J::Square), Box::new(move |m| one(m.play && m.mask.count_ones() == 4)));
+	if any(J::Blackboard) {
+		// Nothing of what it minds is to be left in the end, and it minds what a boss has debuffed as well.
+		let smeared = g.areas.eval_flags().smeared;
+		let minds = hand.iter().take(WIDTH).enumerate().filter(|(_, c)| !c.core.face_down && !black(c, smeared));
+		add(true, goes(minds.fold(0, |m, (i, _)| m | 1 << i)));
+	}
+	if any(J::RideTheBus) {
+		// Any face that scores takes away all it has.
+		let faces = faces();
+		add(true, Box::new(move |m| one(m.play && m.core & faces == 0)));
+	}
+	add(any(J::Runner), hands(&[H::Straight, H::StraightFlush]));
+	add(any(J::Trousers), hands(&[H::TwoPair, H::FullHouse, H::FlushHouse]));
+	add(any(J::Wee), scores(of(Rank::Two)));
+	add(any(J::Hiker), scores(which(&|_| true)));
+	add(any(J::LuckyCat), scores(which(&|c| c.enhancement == Enhancement::Lucky)));
+	add(any(J::HitTheRoad), goes(of(Rank::Jack)));
+	add(any(J::Yorick), goes(u32::MAX));
+	if any(J::Castle) {
+		let smeared = g.areas.eval_flags().smeared;
+		add(true, goes(which(&|c| c.is_suit(r.castle_suit, SuitTest::Flush, smeared))));
+	}
+	// Midas Mask gilds what Vampire then takes.
+	let gilds = any(J::MidasMask);
+	if any(J::Vampire) {
+		add(true, scores(which(&|c| c.enhancement != Enhancement::Base) | if gilds { faces() } else { 0 }));
+	} else if gilds {
+		add(true, scores(faces() & which(&|c| c.enhancement != Enhancement::Gold)));
+	}
+	let played: [f64; KINDS] = std::array::from_fn(|k| g.hands[HandType::ALL[k]].played);
+	add(any(J::Obelisk), Box::new(move |m| one(m.play && m.hand < KINDS && (0..KINDS).any(|h| h != m.hand && played[h] > played[m.hand]))));
+	let most = played.iter().copied().fold(1.0, f64::max);
+	add(any(J::Supernova) || any(J::Space), Box::new(move |m| one(m.play && m.hand < KINDS && played[m.hand] >= most)));
+
+	// What makes other cards, as long as there is room for them.
+	add(room && any(J::J8Ball), scores(of(Rank::Eight)));
+	let aces = of(Rank::Ace);
+	add(room && any(J::Superposition), Box::new(move |m| one(m.play && m.core & aces != 0 && straights.contains(&m.hand))));
+	add(room && any(J::Seance), hands(&[H::StraightFlush]));
+	// How much more than a plain low card the lone one of a move is, which is copied or destroyed. One that the boss forces can
+	// lie beyond the first [`WIDTH`].
+	let good = move |m: &Move| {
+		let c = &hand[m.mask.trailing_zeros() as usize];
+		if c.core.face_down {
+			return 0.0;
+		}
+		let more = 2.0 * one(c.enhancement != Enhancement::Base) + 2.0 * one(c.core.edition.is_some()) + one(c.seal.is_some());
+		more + c.effective_rank().map_or(0.0, |r| f32::from(r.id()) / 14.0)
+	};
+	let first = r.hands_played <= 0.0;
+	add(first && any(J::Dna), Box::new(move |m| if m.play && lone(m) { 1.0 + good(m) } else { 0.0 }));
+	let sixes = of(Rank::Six);
+	add(first && room && any(J::SixthSense), Box::new(move |m| one(m.play && lone(m) && m.mask & sixes != 0)));
+	let first = r.discards_used <= 0.0;
+	add(first && any(J::Trading), Box::new(move |m| if !m.play && lone(m) { f32::max(2.0 - good(m), 0.5) } else { 0.0 }));
+	if first && any(J::Burnt) {
+		// The hand it raises counts by how often it is played.
+		let (total, flags) = (played.iter().sum::<f64>().max(1.0), g.areas.eval_flags());
+		add(true, Box::new(move |m| {
+			if m.play {
+				return 0.0;
+			}
+			let cards: Vec<&PlayingCard> = hand.iter().take(POSITIONS).enumerate().filter(|(i, _)| m.mask >> i & 1 == 1).map(|x| x.1).collect();
+			hand_eval::evaluate(&cards, flags).top.map_or(0.0, |top| 2.0 * (played[top.hand.index()] / total) as f32)
+		}));
+	}
+	let least = best.paid + spoils.held(best.mask) + 1.0;
+	for play in [true, false] {
+		add(true, Box::new(move |m| {
+			let pays = m.paid + spoils.held(m.mask);
+			if m.play == play && pays >= least { (pays - least + 1.0) / 2.0 } else { 0.0 }
+		}));
+	}
+	out
+}
+
+/// Adds to the options `out` of `view`, for everything that [`growers`] has a rule for, the best-rated move that brings it, unless
+/// one is there that is no worse and brings as much; where a play clears the blind for certain, also one that does so and brings
+/// it. Not for cards that cannot be seen.
+fn grow(view: &Game, player: &Player, luck: &Luck, w: &Work, out: &mut Vec<Move>) {
+	let (Some(best), false) = (out.first().copied(), face_down(view) != 0) else { return };
+	let spoils = Spoils::new(view);
+	let need = (view.blind.chips - view.round.chips) as f32;
+	// What clears the blind for certain and has other cards thrown along may score less for that.
+	let table = Table::new(view, &[], luck.first(), false);
+	let dollar = player.worth_of_a_dollar(view);
+	let won = 1.0 + dollar * spoils.hand * (view.round.hands_left as f32 - 1.0);
+	for of in growers(view, &best, &spoils) {
+		let rated = |m: &Move| m.worth + STEP * of(m);
+		let mut found: Vec<Move> = Vec::with_capacity(2);
+		let near = w.moves.iter().filter(|m| m.worth >= best.worth - BEHIND && of(m) > 0.0);
+		found.extend(near.max_by(|a, b| rated(a).total_cmp(&rated(b))));
+		if best.clear >= 1.0 {
+			let sure = w.cores.iter().filter(|c| c.score >= need && c.order == 0);
+			let all = sure.flat_map(|c| w.picks.iter().filter(|p| p.1 == c.mask).map(move |&(mask, _)| (c, mask)));
+			let all = all.map(|(c, mask)| Move {
+				play: true,
+				mask,
+				core: c.mask,
+				clear: 1.0,
+				worth: won + dollar * (c.paid + spoils.held(mask)),
+				score: c.score,
+				paid: c.paid,
+				hand: c.hand,
+				made: 0.0,
+				order: 0,
+				left: view.round.hands_left as f32 - 1.0,
+				reach: [0.0; REACHED],
+			});
+			// As it scores and pays with all its cards, if it clears the blind so.
+			let whole = |m: Move| {
+				let made = table.positions(m.mask, &[], &mut Slate::default())?;
+				let (score, paid) = (made.score() as f32, made.money as f32 + spoils.play(m.core));
+				(score >= need).then(|| Move { score, paid, worth: won + dollar * (paid + spoils.held(m.mask)), ..m })
+			};
+			let mut some: Vec<Move> = all.filter(|m| of(m) > 0.0).collect();
+			some.sort_unstable_by(|a, b| rated(b).total_cmp(&rated(a)));
+			found.extend(some.into_iter().take(CHECKED).find_map(whole));
+		}
+		for m in found {
+			let as_good = |o: &Move| o.play == m.play && (o.mask == m.mask || o.worth >= m.worth && o.clear >= m.clear && of(o) >= of(&m));
+			if !out.iter().any(as_good) {
+				out.push(m);
+			}
+		}
+	}
+}
+
 /// A move worth a look, and what it adds to the numbers on the jokers (see [`counters`]), Supernova's among them.
 pub struct Choice {
 	pub m: Move,
@@ -2223,11 +2809,10 @@ impl InRound {
 		// others fill up.
 		let fill = fist || view.blind.active(BlindKind::Psychic);
 		let smeared = view.areas.eval_flags().smeared;
-		let black = |c: &PlayingCard| [Suit::Spades, Suit::Clubs].iter().any(|&s| c.is_suit(s, SuitTest::Flush, smeared));
 		let rank = |c: &PlayingCard| c.effective_rank().map_or(u8::MAX, |r| r.id());
 		let idle = |board: bool| {
 			let known = hand.iter().take(WIDTH).enumerate().filter(|(_, c)| !c.core.face_down);
-			let all = known.map(|(i, c)| (!board || black(c), rank(c), 1u32 << i));
+			let all = known.map(|(i, c)| (!board || black(c, smeared), rank(c), 1u32 << i));
 			let mut cards: Vec<_> = all.filter(|x| fill || !x.0).collect();
 			cards.sort_unstable();
 			cards
@@ -2262,6 +2847,28 @@ impl InRound {
 		})
 	}
 
+	/// The most any play scores for certain in `view`, the round after something other than a move has changed it, but for what
+	/// cards thrown along would add; and the poker hand it is, by its number.
+	pub fn strongest(&self, view: &Game, w: &mut Work) -> (f64, usize) {
+		let luck = Luck::new(self.seed);
+		let Work { scratch, picks, cores, .. } = w;
+		selections(view, picks, cores);
+		let table = Table::new(view, &[], luck.first(), false);
+		let mut score = |mask: u32| {
+			if let Some(made) = table.positions(mask, &[], &mut Slate::default()) {
+				return made.score();
+			}
+			let copy = scratch.copy(view, luck.first());
+			by_place(copy);
+			copy.run.probabilities = 0.0;
+			copy.preview_hand(CardMask::from_bits(mask)).unwrap_or(0.0)
+		};
+		let mut seen = [false; KINDS];
+		cores.sort_by_cached_key(|c| std::mem::replace(&mut seen[c.hand], true));
+		let all = cores.iter().take(SCORED).map(|c| (score(c.play), c.hand));
+		all.fold((0.0, 0), |most, x| if x.0 > most.0 { x } else { most })
+	}
+
 	/// The chance to clear the blind by the best-rated move in `view`, the round after something other than a move has
 	/// changed it.
 	pub fn chance(&self, view: &Game, player: &Player, w: &mut Work) -> f32 {
@@ -2272,9 +2879,9 @@ impl InRound {
 		sure.or_else(best).map_or(0.0, |m| m.clear)
 	}
 
-	/// The moves worth a look in `view`, a round as the player may assume it (see [`assumed`]), the best-rated first: at
-	/// most `plays` that score different cards and as many `discards`. Where a play clears the blind for certain, all that
-	/// do, up to `plays` more, and half as many of the others: jokers may grow and money come in by what is played and
+	/// The moves worth a look in `view`, a round as the player may assume it (see [`assumed`]), the best-rated first: so many
+	/// `plays`, some that score the same cards among them, and `discards`. Where a play clears the blind for certain, so many `plays`
+	/// that do, and half as many of the others: jokers may grow and money come in by what is played and
 	/// discarded before. With `deals`, they are rated by what can follow on up to that many (see [`Player::foresee`]).
 	/// Also the chance to clear the blind by the best of them as rated at once.
 	pub fn options(
@@ -2282,14 +2889,16 @@ impl InRound {
 		view: &Game,
 		player: &Player,
 		w: &mut Work,
-		plays: usize,
-		discards: usize,
+		plays: impl Into<Shown>,
+		discards: impl Into<Shown>,
 		deals: usize,
 	) -> (Vec<Choice>, f32) {
+		let (mut plays, mut discards): (Shown, Shown) = (plays.into(), discards.into());
+		// What is drawn is another draw every turn, and the same however often the turn is looked at.
+		let mut r = Xorshift::new(splitmix64(self.seed ^ splitmix64(u64::from(self.turn))));
 		let luck = Luck::new(self.seed);
 		let t = self.typical.get_or_insert_with(|| Typical::new(view, luck.first(), &mut w.scratch));
-		let mut out: Vec<Move> = Vec::with_capacity(2 * plays + discards);
-		let (mut p, mut d) = (plays, discards);
+		let mut out: Vec<Move> = Vec::with_capacity(2 * (plays.best + plays.more) + discards.best + discards.more);
 		let sure = player.rate(view, t, &luck, w, true, &copying(view));
 		if let Some(mut best) = sure {
 			// Where one play clears the blind for certain, all others that do.
@@ -2300,7 +2909,7 @@ impl InRound {
 			let (spoils, dollar) = (Spoils::new(view), player.worth_of_a_dollar(view));
 			let won = 1.0 + dollar * spoils.hand * (view.round.hands_left as f32 - 1.0);
 			let others = w.cores.iter().filter(|c| best.clear >= 1.0 && c.score >= need && !(best.play && c.play == best.mask));
-			out.extend(others.take(plays).map(|c| Move {
+			let others = others.take(plays.of).map(|c| Move {
 				play: true,
 				mask: c.play,
 				core: c.mask,
@@ -2311,20 +2920,38 @@ impl InRound {
 				hand: c.hand,
 				made: 0.0,
 				order: c.order,
-			}));
-			(p, d) = (plays / 2, discards / 2);
+				left: view.round.hands_left as f32 - 1.0,
+				reach: [0.0; REACHED],
+			});
+			plays.pick(&others.collect::<Vec<_>>(), &mut r, &mut out);
+			(plays, discards) = (plays.half(), discards.half());
 		}
-		w.moves.sort_unstable_by(|a, b| b.worth.total_cmp(&a.worth).then(b.score.total_cmp(&a.score)));
+		let by_worth = |a: &Move, b: &Move| b.worth.total_cmp(&a.worth).then(b.score.total_cmp(&a.score));
+		w.moves.sort_unstable_by(by_worth);
+		let (mut play, mut discard): (Vec<Move>, Vec<Move>) = (Vec::with_capacity(64), Vec::with_capacity(64));
 		for m in &w.moves {
-			let left = if m.play { &mut p } else { &mut d };
-			let same = |o: &Move| o.play == m.play && if m.play { o.core == m.core } else { o.mask == m.mask };
-			if *left > 0 && !out.iter().any(same) {
-				*left -= 1;
-				out.push(*m);
+			if out.iter().any(|o| o.play == m.play && o.mask == m.mask) {
+				// What clears the blind for certain is rated among the others, too, if that was found out late.
+				continue;
 			}
-			if p + d == 0 {
+			let (list, most, alike) = if m.play { (&mut play, plays.of, ALONG) } else { (&mut discard, discards.of, 1) };
+			let same = |o: &&Move| o.play == m.play && if m.play { o.core == m.core } else { o.mask == m.mask };
+			if list.len() < most && out.iter().chain(&*list).filter(same).count() < alike {
+				list.push(*m);
+			}
+			if play.len() == plays.of && discard.len() == discards.of {
 				break;
 			}
+		}
+		let first = out.len();
+		plays.pick(&play, &mut r, &mut out);
+		discards.pick(&discard, &mut r, &mut out);
+		out[first..].sort_by(by_worth);
+		grow(view, player, &luck, w, &mut out);
+		// The play that scores most is among them, unless one clears the blind.
+		let most = w.moves.iter().filter(|m| m.play).max_by(|a, b| a.score.total_cmp(&b.score).then(a.worth.total_cmp(&b.worth)));
+		if let Some(m) = most.filter(|m| !out.iter().any(|o| o.play && (o.clear >= 1.0 || o.score >= m.score))) {
+			out.push(*m);
 		}
 		if view.areas.jokers.iter().any(|c| c.is_active_joker(Joker::HangingChad)) {
 			// What clears the blind for certain as it lies is played in the order that scores most all the same.
@@ -2379,6 +3006,10 @@ impl InRound {
 			let orders = copying(g);
 			put_in_order(g, &orders[k]);
 		}
+		let posed = !m.play && {
+			let acts = tossing(g, m.mask);
+			pose(g, &acts).is_some()
+		};
 		let mut copy = None;
 		let view = assumed(g, &mut copy, "look");
 		let mut position = None;
@@ -2397,13 +3028,15 @@ impl InRound {
 			None => g.step(action).map(|()| None),
 		};
 		let Ok(row) = done else { return false };
-		if m.order > 0 {
+		if m.order > 0 || posed {
 			put_in_order(g, &before);
 		}
 		if let Some(rows) = &mut self.rows {
 			rows.extend(row);
 		}
-		if m.play {
+		// Burnt Joker raises the hand thrown away first.
+		let raised = || g.round.discards_used == 1.0 && g.areas.jokers.iter().any(|c| c.is_active_joker(Joker::Burnt));
+		if m.play || raised() {
 			self.typical = None;
 		}
 		true
@@ -2445,12 +3078,12 @@ mod tests {
 		g
 	}
 
-	/// What is worked out for one rank from another is what the engine gives it, and so is all that a raised level leaves
-	/// alone.
+	/// What cards of a rank typically score is what the engine gives them, all of them as often as any other, and what a raised
+	/// level leaves alone is what it would be anew.
 	#[test]
 	fn typical_scores_are_what_the_engine_gives() {
 		let (luck, mut scratch, mut r) = (PseudoRandom::new_untraced("look"), Scratch::default(), Xorshift::new(11));
-		let (mut exact, mut near) = (0, 0);
+		let mut n_told = 0;
 		for seed in 0..150 {
 			let back = Back::simulated().nth(seed % 15).unwrap();
 			let mut g = Game::new_run(&format!("TYPICAL{seed}"), back, Stake::Gold);
@@ -2459,7 +3092,7 @@ mod tests {
 			}
 			// What a card pays counts for the score with these.
 			if seed % 10 == 0 {
-				for joker in [Joker::RoughGem, Joker::Business, [Joker::Bull, Joker::Bootstraps][seed / 10 % 2]] {
+				for joker in [Joker::RoughGem, [Joker::Bull, Joker::Bootstraps][seed / 10 % 2]] {
 					g.inject(Inject::joker(joker));
 				}
 			}
@@ -2474,46 +3107,303 @@ mod tests {
 			g.step(Action::SelectBlind).unwrap();
 			let t = Typical::new(&g, &luck, &mut scratch);
 			let any = |jokers: &[Joker]| g.areas.jokers.iter().any(|c| jokers.iter().any(|&j| c.is_active_joker(j)));
-			let again = [Joker::Hack, Joker::SockAndBuskin, Joker::HangingChad, Joker::Dusk, Joker::Selzer];
-			let once = back != Back::Plasma && !any(&again);
+			// What luck brings on average is no score of the engine's.
+			let luckless = !any(&[Joker::Misprint, Joker::Bloodstone, Joker::Space, Joker::Business, Joker::ReservedParking]);
 			let held = g.areas.hand.cards.clone();
 			let mut pool: Vec<PlayingCard> = g.areas.deck.iter().chain(&held).copied().collect();
 			pool.sort_by_key(looks);
 			for n in 1..=4 {
 				for rank in 2..15 {
 					let same = |c: &&PlayingCard| c.effective_rank().is_some_and(|r| usize::from(r.id()) == rank);
-					let mut hand: Vec<PlayingCard> = pool.iter().filter(same).copied().take(n).collect();
-					if hand.len() < n {
+					let all: Vec<PlayingCard> = pool.iter().filter(same).copied().collect();
+					if all.len() < n {
 						assert_eq!(t.of_kind[n - 1][rank], 0.0);
 						continue;
 					}
-					hand.extend(held[..held.len() - n].iter().map(|c| {
-						let mut c = *c;
-						c.core.id += 1 << 20;
-						c
-					}));
-					let copy = scratch.copy(&g, &luck);
-					copy.areas.hand.cards = hand;
-					let played = if any(&[Joker::Splash]) { LONGEST } else { n };
-					let score = copy.preview_play(CardMask::first(played)).unwrap() as f32;
-					let told = t.of_kind[n - 1][rank];
-					if once {
-						let jokers = g.areas.jokers.iter().map(|c| c.kind).collect::<Vec<_>>();
-						assert_eq!(told, score, "{n} of {rank} with {jokers:?}");
-						exact += 1;
-					} else {
-						near += usize::from((told - score).abs() <= 1.0 + 0.1 * score);
+					if !luckless {
+						continue;
 					}
+					let score = |k: usize| {
+						let mut hand: Vec<PlayingCard> = (0..n).map(|i| all[(k + i) % all.len()]).collect();
+						hand.sort_by_key(|c| {
+							(c.enhancement == Enhancement::Glass, c.enhancement as u8, c.seal.is_some(), c.suit as u8, c.core.debuff)
+						});
+						// What fills up a play is none of the cards it is made of.
+						let splash = any(&[Joker::Splash]);
+						let made = hand.clone();
+						let others = held.iter().filter(|c| !splash || made.iter().all(|m| m.core.id != c.core.id));
+						hand.extend(others.take(held.len() - n).map(|c| {
+							let mut c = *c;
+							c.core.id += 1 << 20;
+							c
+						}));
+						let copy = scratch.copy(&g, &luck);
+						copy.areas.hand.cards = hand;
+						let played = if splash { LONGEST } else { n };
+						copy.preview_play(CardMask::first(played)).unwrap() as f32
+					};
+					let score = (0..all.len()).map(score).sum::<f32>() / all.len() as f32;
+					let told = t.of_kind[n - 1][rank];
+					let jokers = g.areas.jokers.iter().map(|c| c.kind).collect::<Vec<_>>();
+					assert!((told - score).abs() <= 1e-4 * score, "{seed}: {n} of {rank} with {jokers:?}: {told}, not {score}");
+					n_told += 1;
 				}
 			}
 			for hand in HandType::ALL {
 				let mut higher = g.clone();
 				higher.hands.level_up(hand, 2.0);
-				let raised = Typical::work_out(&higher, &luck, &mut scratch, Some((&t, hand)));
+				let raised = Typical::work_out(&higher, &luck, &mut scratch, Some(Near::Level(&t, hand)));
 				assert_eq!(raised, Typical::new(&higher, &luck, &mut scratch), "{hand:?}");
 			}
 		}
-		assert!(exact > 3000 && near > 500, "{exact} {near}");
+		assert!(n_told > 4000, "{n_told}");
+	}
+
+	/// What the engine gives for `cards` played from `g`, whose other cards held stay as they are.
+	fn engine(g: &Game, scratch: &mut Scratch, luck: &PseudoRandom, mut cards: Vec<PlayingCard>) -> f32 {
+		let (n, held) = (cards.len(), &g.areas.hand.cards);
+		cards.sort_by_key(|c| c.enhancement == Enhancement::Glass);
+		cards.extend(held[..held.len() - n].iter().map(|c| {
+			let mut c = *c;
+			c.core.id += 1 << 20;
+			c
+		}));
+		let copy = scratch.copy(g, luck);
+		copy.areas.hand.cards = cards;
+		copy.preview_play(CardMask::first(n)).unwrap() as f32
+	}
+
+	/// What stands for a two pair, a full house and a flush is the mean of what the engine gives, set by set: another suit can
+	/// make another hand of the same ranks, and a boss or a joker can look at the rank of a card.
+	#[test]
+	fn typical_hands_are_means_of_the_engines_scores() {
+		let (luck, mut scratch, mut r) = (PseudoRandom::new_untraced("look"), Scratch::default(), Xorshift::new(23));
+		let (mut pairs, mut flushes) = (0, 0);
+		for seed in 0..60 {
+			let looks_at = [&[][..], &[Joker::Idol], &[Joker::EvenSteven], &[Joker::Triboulet], &[Joker::FourFingers]][seed % 5];
+			let mut g = against([BlindKind::Plant, BlindKind::Wall][seed % 2], looks_at);
+			let a = &mut g.areas;
+			for c in a.deck.iter_mut().chain(&mut a.hand.cards) {
+				match r.below(9) {
+					0 => c.enhancement = Enhancement::Glass,
+					1 => c.enhancement = Enhancement::Bonus,
+					2 => c.seal = Some(Seal::Red),
+					3 => c.core.edition = Some(Edition::Foil),
+					// Kings and queens nearly all of a suit: some of the full houses are flushes, too.
+					4..7 if matches!(c.rank, Rank::King | Rank::Queen) => c.suit = Suit::Clubs,
+					_ => {}
+				}
+			}
+			// The two ranks with the most cards.
+			a.deck.retain(|c| !matches!(c.rank, Rank::Ace));
+			let t = Typical::new(&g, &luck, &mut scratch);
+			let mut pool: Vec<PlayingCard> = g.areas.deck.iter().chain(&g.areas.hand.cards).copied().collect();
+			pool.sort_by_key(|c| (c.effective_rank(), looks(c)));
+			let of = |rank: Rank| pool.iter().filter(|c| c.effective_rank() == Some(rank)).copied().collect::<Vec<_>>();
+			let (a, b) = (of(Rank::King), of(Rank::Queen));
+			let turns = multiple(a.len(), b.len());
+			for (n, told) in [(2, t.two_pair), (3, t.full_house)] {
+				let set = |t: usize| (0..n).map(|i| a[(t + i) % a.len()]).chain((0..2).map(|i| b[(t + i) % b.len()])).collect::<Vec<_>>();
+				let mean = (0..turns).map(|t| engine(&g, &mut scratch, &luck, set(t))).sum::<f32>() / turns as f32;
+				assert!((told - mean).abs() <= 2e-3 * mean, "{seed} {n}: {told}, not {mean}");
+				pairs += 1;
+			}
+			if matches!(looks_at, [] | [Joker::FourFingers]) && seed % 2 == 1 {
+				continue;
+			}
+			for (k, suit) in Suit::ALL.into_iter().enumerate() {
+				let mut suited: Vec<PlayingCard> = pool.iter().filter(|c| c.is_suit(suit, SuitTest::Flush, false)).copied().collect();
+				suited.sort_by_key(|c| std::cmp::Reverse(c.effective_rank()));
+				let m = suited.len();
+				let mean = (0..m).map(|t| engine(&g, &mut scratch, &luck, (0..5).map(|i| suited[(t + i * m / 5) % m]).collect())).sum::<f32>() / m as f32;
+				assert!((t.flush[k] - mean).abs() <= 2e-3 * mean, "{seed} {suit:?}: {}, not {mean}", t.flush[k]);
+				flushes += 1;
+			}
+		}
+		assert!(pairs > 100 && flushes > 150, "{pairs} {flushes}");
+
+		// The Hook leaves one of three cards held, and four of six; what it takes is in the deck all the same.
+		let held = |jokers: &[Joker], change: &dyn Fn(usize, &mut PlayingCard)| {
+			[BlindKind::Hook, BlindKind::Wall].map(|boss| {
+				let mut g = against(boss, jokers);
+				g.areas.hand.cards.iter_mut().enumerate().for_each(|(k, c)| change(k, c));
+				Typical::new(&g, &luck, &mut Scratch::default())
+			})
+		};
+		let [hook, wall] = held(&[], &|_, c| c.enhancement = Enhancement::Steel);
+		for (a, b) in [(hook.straight, wall.straight), (hook.of_kind[1][9], wall.of_kind[1][9])] {
+			assert!((b / a - 1.5 * 1.5).abs() < 2e-2, "{a} {b}");
+		}
+		let [hook, wall] = held(&[Joker::Erosion], &|_, _| {});
+		assert_eq!(hook, wall);
+		// What Blackboard minds goes along with the plays to come: which cards are held now tells nothing of what they score.
+		let dealt = |jokers: &[Joker], first: Suit| {
+			let mut g = against(BlindKind::Wall, jokers);
+			let a = &mut g.areas;
+			a.deck.append(&mut a.hand.cards);
+			a.deck.sort_by_key(|c| (c.suit != first, c.rank));
+			a.hand.cards.extend(a.deck.drain(..8));
+			Typical::new(&g, &luck, &mut Scratch::default())
+		};
+		let (red, none) = (dealt(&[Joker::Blackboard], Suit::Hearts), dealt(&[], Suit::Hearts));
+		assert_eq!(red, dealt(&[Joker::Blackboard], Suit::Spades));
+		assert!(red.two_pair > 1.1 * none.two_pair && red.of_kind[1][9] > 2.0 * none.of_kind[1][9] && red.of_kind[1][9] < 3.0 * none.of_kind[1][9]);
+		// A straight is none of a flush while its cards can be of two suits, however few are.
+		let mut g = against(BlindKind::Wall, &[]);
+		g.areas.deck.iter_mut().chain(&mut g.areas.hand.cards).for_each(|c| {
+			if c.rank != Rank::Queen {
+				c.suit = Suit::Spades;
+			}
+		});
+		assert_eq!(Typical::new(&g, &luck, &mut scratch).straight, (4.0 * (30.0 + 51.0)) as f32);
+		// A straight is the mean of its turns that are no flush, each with the cards that multiply last, and a joker that does
+		// nothing for it changes nothing.
+		for seed in 0..24 {
+			let straight = |jokers: &[Joker], scratch: &mut Scratch| {
+				let mut g = against(BlindKind::Wall, jokers);
+				g.run.dollars = 0.0;
+				let a = &mut g.areas;
+				let mut one = |rank: Rank, suit: usize, enhancement: Enhancement| {
+					let card = a.deck.iter_mut().chain(&mut a.hand.cards).find(|c| c.rank == rank && c.suit == Suit::ALL[suit % 4]);
+					card.unwrap().enhancement = enhancement;
+				};
+				one(Rank::Ten, seed, Enhancement::Glass);
+				one(Rank::Ten, seed + 1, Enhancement::Mult);
+				one(Rank::Queen, seed / 4, Enhancement::Glass);
+				one(Rank::Queen, seed / 4 + 1 + seed % 3, Enhancement::Mult);
+				if seed % 2 == 0 {
+					// Most of the cards of one suit, so that many turns are flushes.
+					a.deck.iter_mut().chain(&mut a.hand.cards).filter(|c| c.suit == Suit::Hearts).for_each(|c| c.suit = Suit::Clubs);
+				}
+				(Typical::new(&g, &luck, scratch).straight, g)
+			};
+			let (told, g) = straight(&[], &mut scratch);
+			let mut pool: Vec<PlayingCard> = g.areas.deck.iter().chain(&g.areas.hand.cards).copied().collect();
+			pool.sort_by_key(looks);
+			let of = |rank: Rank| pool.iter().filter(|c| c.rank == rank).copied().collect::<Vec<_>>();
+			let cards = [Rank::Ten, Rank::Jack, Rank::Queen, Rank::King, Rank::Ace].map(of);
+			let sets = (0..4).map(|t| (0..5).map(|i| cards[i][(t + i) % 4]).collect::<Vec<PlayingCard>>());
+			let bare: Vec<f32> = sets
+				.filter(|set| set.iter().any(|c| c.suit != set[0].suit))
+				.map(|set| engine(&g, &mut scratch, &luck, set))
+				.collect();
+			let mean = bare.iter().sum::<f32>() / bare.len() as f32;
+			assert!((told - mean).abs() < 1e-3 * mean, "{seed}: {told}, not {mean}");
+			for joker in [Joker::Bull, Joker::Splash] {
+				assert_eq!(straight(&[joker], &mut scratch).0, told, "{seed} {joker:?}");
+			}
+		}
+		// The only six that makes no flush is a plain one.
+		let mut g = against(BlindKind::Wall, &[]);
+		let a = &mut g.areas;
+		a.deck.append(&mut a.hand.cards);
+		let low = [Rank::Two, Rank::Three, Rank::Four, Rank::Five];
+		a.deck.retain(|c| low.contains(&c.rank) && c.suit == Suit::Spades || c.rank == Rank::Six && matches!(c.suit, Suit::Spades | Suit::Hearts));
+		a.deck.iter_mut().filter(|c| c.rank == Rank::Six && c.suit == Suit::Spades).for_each(|c| c.enhancement = Enhancement::Glass);
+		assert_eq!(a.deck.len(), 6);
+		assert_eq!(Typical::new(&g, &luck, &mut scratch).straight, (4 * (30 + 20)) as f32);
+		// A flush can hold four of a kind.
+		let mut g = against(BlindKind::Wall, &[Joker::Triboulet]);
+		let a = &mut g.areas;
+		a.deck.append(&mut a.hand.cards);
+		for (k, c) in a.deck.iter_mut().enumerate() {
+			if k < 6 {
+				(c.suit, c.rank) = (Suit::Clubs, [Rank::Ace, Rank::King, Rank::King, Rank::King, Rank::King, Rank::Queen][k]);
+				c.core.edition = (k == 1).then_some(Edition::Foil);
+			} else if c.suit == Suit::Clubs {
+				c.suit = Suit::Hearts;
+			}
+		}
+		let rest = a.deck.split_off(a.deck.len() - 8);
+		a.hand.cards.extend(rest);
+		let t = Typical::new(&g, &luck, &mut scratch);
+		let mut higher = g.clone();
+		higher.hands.level_up(HandType::FourOfAKind, 3.0);
+		let raised = Typical::new(&higher, &luck, &mut scratch);
+		assert!(raised.flush[Suit::Clubs as usize] > t.flush[Suit::Clubs as usize]);
+		assert_eq!(Typical::work_out(&higher, &luck, &mut scratch, Some(Near::Level(&t, HandType::FourOfAKind))), raised);
+		// Where the engine has to tell, no card is in two places: Driver's License wants sixteen enhanced ones. One is the ace of
+		// hearts, which is held; the others are of other suits and in the deck.
+		let licence = |enhanced: usize| {
+			let mut g = against(BlindKind::Flint, &[Joker::Matador, Joker::Bull, Joker::DriversLicense]);
+			let a = &mut g.areas;
+			a.deck.append(&mut a.hand.cards);
+			a.deck.sort_by_key(|c| (c.suit != Suit::Hearts, c.rank != Rank::Ace));
+			a.deck[0].enhancement = Enhancement::Bonus;
+			a.deck.iter_mut().rev().take(enhanced - 1).for_each(|c| c.enhancement = Enhancement::Gold);
+			a.hand.cards.extend(a.deck.drain(..8));
+			Typical::new(&g, &luck, &mut Scratch::default())
+		};
+		let (few, enough) = (licence(15), licence(16));
+		let hearts = Suit::Hearts as usize;
+		for (a, b) in [(few.flush[hearts], enough.flush[hearts]), (few.of_kind[0][14], enough.of_kind[0][14])] {
+			assert!((b / a - 3.0).abs() < 2e-2, "{a} {b}");
+		}
+		// What fills up The Psychic's five is one card less for each that is played, not less for all that look like it, whatever
+		// numbers they have.
+		let queens = |turn: usize| {
+			let mut g = against(BlindKind::Psychic, &[]);
+			let a = &mut g.areas;
+			for c in a.hand.cards.iter_mut().take(5).chain(a.deck.iter_mut().take(2)) {
+				(c.rank, c.suit, c.orig_suit) = (Rank::Queen, Suit::Clubs, Suit::Clubs);
+			}
+			let mut ids: Vec<u32> = a.hand.cards.iter().chain(&a.deck).map(|c| c.core.id).collect();
+			ids.rotate_left(turn);
+			a.hand.cards.iter_mut().chain(&mut a.deck).zip(ids).for_each(|(c, id)| c.core.id = id);
+			Typical::new(&g, &luck, &mut Scratch::default())
+		};
+		assert!(queens(0).of_kind[0][12] > 0.0);
+		assert!((1..12).all(|turn| queens(turn) == queens(0)));
+		// Bull counts what Matador has just been paid.
+		let g = against(BlindKind::Flint, &[Joker::Matador, Joker::Bull]);
+		let nines = g.areas.deck.iter().chain(&g.areas.hand.cards).filter(|c| c.rank == Rank::Nine).take(2).copied().collect();
+		assert_eq!(Typical::new(&g, &luck, &mut scratch).of_kind[1][9], engine(&g, &mut scratch, &luck, nines));
+	}
+
+	/// Every card has its part in what its rank and its suit score, wherever it lies among them, and luck has none.
+	#[test]
+	fn typical_scores_weigh_all_cards_alike() {
+		let (luck, mut scratch) = (PseudoRandom::new_untraced("look"), Scratch::default());
+		let mut g = Game::new_run("WEIGH", Back::Red, Stake::Gold);
+		let nine = *g.areas.deck.iter().find(|c| c.rank == Rank::Nine).unwrap();
+		for k in 0..5 {
+			let mut c = nine;
+			(c.core.id, c.suit) = (900 + k, Suit::ALL[k as usize % 4]);
+			g.areas.deck.push(c);
+		}
+		let nines: Vec<usize> = (0..g.areas.deck.len()).filter(|&i| g.areas.deck[i].rank == Rank::Nine).collect();
+		assert_eq!(nines.len(), 9);
+		let mut told = |at: Option<usize>| {
+			let mut g = g.clone();
+			if let Some(at) = at {
+				g.areas.deck[at].core.edition = Some(Edition::Foil);
+			}
+			g.step(Action::SelectBlind).unwrap();
+			Typical::new(&g, &luck, &mut scratch)
+		};
+		let bare = told(None);
+		let mut with = |at: usize| told(Some(at));
+		// One of nine adds its fifty chips to a high card once in nine times, twice as often to a pair.
+		for &at in &nines {
+			let t = with(at);
+			assert!((t.of_kind[0][9] - bare.of_kind[0][9] - 50.0 / 9.0).abs() < 1e-2, "{at}");
+			assert!((t.of_kind[1][9] - bare.of_kind[1][9] - 2.0 * 100.0 / 9.0).abs() < 1e-2, "{at}");
+		}
+		// One of the hearts to a flush, five times in as many as there are.
+		let hearts: Vec<usize> = (0..g.areas.deck.len()).filter(|&i| g.areas.deck[i].suit == Suit::Hearts).collect();
+		let told: Vec<f32> = hearts.iter().map(|&at| with(at).flush[Suit::Hearts as usize]).collect();
+		let due = 5.0 / hearts.len() as f32 * 50.0 * 4.0;
+		assert!(told.iter().all(|t| (t - bare.flush[Suit::Hearts as usize] - due).abs() < 1e-1), "{told:?} {due}");
+
+		// Not even where the engine would have to draw.
+		for jokers in [&[Joker::Misprint][..], &[Joker::Bloodstone, Joker::Bull, Joker::Business, Joker::ReservedParking]] {
+			for boss in [BlindKind::Hook, BlindKind::Wall] {
+				let g = against(boss, jokers);
+				let mut told = |seed: &str| Typical::new(&g, &PseudoRandom::new_untraced(seed), &mut scratch);
+				let first = told("a");
+				assert!((0..8).all(|k| told(&format!("b{k}")) == first), "{boss:?} {jokers:?}");
+			}
+		}
 	}
 
 	#[test]
@@ -2563,20 +3453,23 @@ mod tests {
 	#[test]
 	fn a_card_discarded_unseen_stays_unseen() {
 		let mut w = Work::default();
-		let mut g = against(BlindKind::House, &[Joker::Joker]);
-		while let Some(down) = (0..g.areas.hand.cards.len()).rposition(|i| g.areas.hand.cards[i].core.face_down) {
-			let first = down.saturating_sub(LONGEST - 1);
-			let mask = (first..=down).fold(0u32, |m, i| m | 1 << i);
-			g.step(Action::Discard(CardMask::from_bits(mask))).unwrap();
-		}
-		assert!(g.areas.discard.iter().filter(|c| c.wheel_flipped).count() >= 8);
-		for effort in [None, Some(Effort { moves: 6, deals: 8 })] {
-			let player = Player { effort, ..player() };
-			let own = player.decide(&g, 7, 0, &mut w);
-			for k in 0..6 {
-				let mut other = g.clone();
-				other.resample_hidden(&format!("other{k}"));
-				assert_eq!(player.decide(&other, 7, 0, &mut w), own, "{effort:?}");
+		// Blackboard asks for the color of all that may still be drawn.
+		for joker in [Joker::Joker, Joker::Blackboard] {
+			let mut g = against(BlindKind::House, &[joker]);
+			while let Some(down) = (0..g.areas.hand.cards.len()).rposition(|i| g.areas.hand.cards[i].core.face_down) {
+				let first = down.saturating_sub(LONGEST - 1);
+				let mask = (first..=down).fold(0u32, |m, i| m | 1 << i);
+				g.step(Action::Discard(CardMask::from_bits(mask))).unwrap();
+			}
+			assert!(g.areas.discard.iter().filter(|c| c.wheel_flipped).count() >= 8);
+			for effort in [None, Some(Effort { moves: 6, deals: 8 })] {
+				let player = Player { effort, ..player() };
+				let own = player.decide(&g, 7, 0, &mut w);
+				for k in 0..6 {
+					let mut other = g.clone();
+					other.resample_hidden(&format!("other{k}"));
+					assert_eq!(player.decide(&other, 7, 0, &mut w), own, "{joker:?} {effort:?}");
+				}
 			}
 		}
 	}
@@ -2907,6 +3800,10 @@ mod tests {
 			moves[0]
 		};
 		assert!((0..40).all(|seed| told(&other, seed) == told(&g, seed)));
+		// Nor on what the strongest play scores.
+		let mut most = |g: &Game, seed: u64| InRound::new(seed, false).strongest(g, &mut w);
+		assert!((0..40).all(|seed| most(&other, seed) == most(&g, seed)));
+		assert!((0..40).any(|seed| most(&g, seed) != most(&g, 0)));
 	}
 
 	/// Numbers handed out anew do not hang on those before, not even between cards that look the same, nor on how the deck lies.
@@ -3021,6 +3918,183 @@ mod tests {
 		assert_eq!((grown(&all, 1.0), grown(&[Joker::SixthSense, Joker::Caino], 0.0)), ([0.0; 3], [0.0; 3]));
 	}
 
+	/// Single cards for DNA and Trading Card, eights for 8 Ball, the hand most played for Burnt Joker: there is a move for each.
+	#[test]
+	fn what_else_a_move_brings_is_offered() {
+		use Rank::{Eight, Five, Jack, King, Six, Three, Two};
+		let (player, mut w) = (player(), Work::default());
+		let mut offered = |jokers: &[Joker]| {
+			let mut g = against(BlindKind::Wall, jokers);
+			hold(&mut g, [King, King, Two, Three, Five, Six, Eight, Jack], &[2, 4]);
+			// The jack is a card of glass: that is the one to copy.
+			g.areas.hand.cards[7].enhancement = Enhancement::Glass;
+			g.hands[H::Pair].played = 9.0;
+			g.blind.chips = 1e9;
+			let (all, _) = InRound::new(1, false).options(&g, &player, &mut w, 4, 4, 0);
+			all.into_iter().map(|c| c.m).collect::<Vec<_>>()
+		};
+		assert!(offered(&[Joker::Dna]).iter().any(|m| m.play && m.mask == 1 << 7));
+		assert!(offered(&[Joker::Trading]).iter().any(|m| !m.play && [1 << 2, 1 << 3].contains(&m.mask)));
+		assert!(offered(&[Joker::J8Ball]).iter().any(|m| m.play && m.core >> 6 & 1 == 1));
+		assert!(offered(&[Joker::Burnt]).iter().any(|m| !m.play && m.mask & 0b11 == 0b11));
+		assert!(offered(&[Joker::Hiker]).iter().any(|m| m.play && m.core.count_ones() >= 2));
+	}
+
+	/// Beside the moves rated best there is one that has each joker grow, where a play clears the blind for certain one that does so,
+	/// too; without such a joker there are no more moves than before.
+	#[test]
+	fn what_grows_is_fed() {
+		use Rank::{Eight, Five, Jack, King, Six, Three, Two};
+		let (player, mut w) = (player(), Work::default());
+		let mut offered = |jokers: &[Joker], need: f64| {
+			let mut g = against(BlindKind::Wall, jokers);
+			hold(&mut g, [King, King, Two, Three, Five, Six, Eight, Jack], &[2, 4]);
+			g.round.castle_suit = Suit::Hearts;
+			g.blind.chips = need;
+			let (all, _) = InRound::new(1, false).options(&g, &player, &mut w, 8, 16, 0);
+			all.into_iter().map(|c| (c.m, c.grown)).collect::<Vec<_>>()
+		};
+		let (plain, sure) = (offered(&[], 1e9), offered(&[], 50.0));
+		for (joker, step) in [(Joker::Square, 4.0), (Joker::Wee, 8.0), (Joker::Castle, 6.0)] {
+			let open = offered(&[joker], 1e9);
+			assert!(open.iter().any(|(_, grown)| grown[1] == step), "{joker:?}");
+			assert!(open.len() <= plain.len() + 1 && offered(&[joker], 50.0).len() <= sure.len() + 2, "{joker:?}");
+		}
+		// The pair with two cards along, which score nothing.
+		let square = offered(&[Joker::Square], 50.0);
+		assert!(square.iter().any(|(m, _)| m.play && m.clear >= 1.0 && m.mask.count_ones() == 4 && m.core == 0b11));
+
+		// With the only red card thrown along Blackboard counts, too: (10 + 20 + 4) x 2 x 3, which is said of that play.
+		let mut g = against(BlindKind::Wall, &[Joker::Square, Joker::Blackboard]);
+		hold(&mut g, [King, King, Jack, Five, Two, Three, Six, Eight], &[2]);
+		g.areas.hand.cards.truncate(4);
+		g.blind.chips = 50.0;
+		let (all, _) = InRound::new(1, false).options(&g, &player, &mut w, 8, 16, 0);
+		let four = all.iter().map(|c| c.m).find(|m| m.play && m.mask == 0b1111 && m.core == 0b11).expect("all four can be played");
+		assert_eq!(f64::from(four.score), g.clone().preview_play(CardMask::from_bits(0b1111)).unwrap());
+		assert_eq!((four.clear, four.score), (1.0, 204.0));
+	}
+
+	/// A play found late to clear the blind for certain is not among the others as well.
+	#[test]
+	fn no_move_is_offered_twice() {
+		use Rank::{Eight, Five, Jack, King, Seven, Six, Three, Two};
+		let (player, mut w) = (player(), Work::default());
+		let mut g = against(BlindKind::Wall, &[Joker::Blackboard]);
+		hold(&mut g, [King, King, Jack, Seven, Two, Three, Five, Six], &[2]);
+		g.areas.hand.cards.truncate(4);
+		(g.round.hands_left, g.round.discards_left, g.blind.chips) = (1.0, 0.0, 100.0);
+		let mut twice = |g: &Game| {
+			let (all, _) = InRound::new(1, false).options(g, &player, &mut w, 32, 32, 0);
+			let moves: Vec<_> = all.iter().map(|c| (c.m.play, c.m.mask)).collect();
+			let sure = all.iter().any(|c| c.m.play && c.m.clear >= 1.0);
+			(sure, (1..moves.len()).any(|i| moves[..i].contains(&moves[i])))
+		};
+		// Only with the jack along does Blackboard count.
+		assert_eq!(twice(&g), (true, false));
+		let mut g = against(BlindKind::Wall, &[Joker::Square, Joker::Blackboard]);
+		hold(&mut g, [King, King, Jack, Seven, Two, Three, Five, Eight], &[2, 4]);
+		for chips in [50.0, 150.0, 1e9] {
+			g.blind.chips = chips;
+			assert!(!twice(&g).1, "{chips}");
+		}
+	}
+
+	/// Cerulean Bell can force a card that lies further back than plays are made of: there are moves of it alone, and what they do
+	/// for DNA and Trading Card is told.
+	#[test]
+	fn a_forced_card_can_lie_far_back() {
+		use Rank::{Eight, Five, Jack, King, Six, Three, Two};
+		let (player, mut w) = (player(), Work::default());
+		let mut g = against(BlindKind::FinalBell, &[Joker::Dna, Joker::Trading, Joker::Burnt]);
+		hold(&mut g, [King, King, Two, Three, Five, Six, Eight, Jack], &[]);
+		let more: Vec<PlayingCard> = g.areas.deck.drain(..7).collect();
+		g.areas.hand.cards.extend(more);
+		for c in &mut g.areas.hand.cards {
+			c.forced = Forced::No;
+		}
+		g.areas.hand.cards[14].forced = Forced::Locked { place: 0 };
+		g.blind.chips = 1e9;
+		let (all, _) = InRound::new(1, false).options(&g, &player, &mut w, 32, 32, 0);
+		assert!(all.iter().all(|c| c.m.mask >> 14 & 1 == 1));
+		assert!(w.moves.iter().any(|m| !m.play && m.mask == 1 << 14) && w.moves.iter().any(|m| m.play && m.mask == 1 << 14));
+		let spoils = Spoils::new(&g);
+		let rules = growers(&g, &all[0].m, &spoils);
+		for m in w.moves.iter().filter(|m| m.mask == 1 << 14) {
+			assert!(rules.iter().any(|of| of(m) >= 0.5), "{}", m.play);
+		}
+	}
+
+	/// With more cards in hand than a selection has places for, a discard that pays is made before a play that clears the blind for
+	/// certain, as with fewer.
+	#[test]
+	fn a_discard_can_pay_in_a_huge_hand() {
+		use Rank::{Eight, Five, King, Nine, Queen, Six, Three, Two};
+		let (player, mut w) = (player(), Work::default());
+		let mut g = against(BlindKind::Wall, &[Joker::Mail]);
+		// Before the last blind money is still of use.
+		g.run.ante = 7;
+		hold(&mut g, [King, Queen, Nine, Five, Three, Two, Six, Eight], &[5, 6, 7]);
+		g.areas.hand.cards.iter_mut().take(5).for_each(|c| c.suit = Suit::Spades);
+		let more: Vec<PlayingCard> = g.areas.deck.drain(..CardMask::CAPACITY).collect();
+		g.areas.hand.cards.extend(more);
+		g.round.mail_rank.rank = Two;
+		// The flush: (35 + 37) x 4.
+		g.blind.chips = 288.0;
+		let (all, _) = InRound::new(1, false).options(&g, &player, &mut w, 4, 4, 0);
+		let first = all[0].m;
+		assert!(!first.play && first.clear == 1.0 && first.mask >> 5 & 1 == 1, "{first:?}");
+	}
+
+	/// A hand can have more cards than a selection has places for. Those that Cerulean Bell holds beyond them are brought to where they
+	/// can be played, whatever else they are played with; against The Hook the cards beyond them take nothing from a play; and a gold
+	/// one there pays as any other that is held.
+	#[test]
+	fn a_huge_hand_is_played_as_any_other() {
+		use Rank::{Eight, Five, King, Nine, Queen, Six, Three, Two};
+		let (player, mut w) = (player(), Work::default());
+		let huge = |boss: BlindKind| {
+			let mut g = against(boss, &[]);
+			hold(&mut g, [King, Queen, Nine, Five, Three, Two, Six, Eight], &[5, 6, 7]);
+			g.areas.hand.cards.iter_mut().take(5).for_each(|c| c.suit = Suit::Spades);
+			let more: Vec<PlayingCard> = g.areas.deck.drain(..CardMask::CAPACITY).collect();
+			g.areas.hand.cards.extend(more);
+			g.areas.hand.cards.iter_mut().for_each(|c| (c.forced, c.core.face_down) = (Forced::No, false));
+			g
+		};
+		// Death makes a second one of a card that is held. Those that lie near enough stay there.
+		for held in [&[35][..], &[12, 35], &[33, 38]] {
+			let mut g = huge(BlindKind::FinalBell);
+			held.iter().for_each(|&i| g.areas.hand.cards[i].forced = Forced::Locked { place: 0 });
+			g.blind.chips = 1e9;
+			let before: Vec<u32> = g.areas.hand.cards.iter().map(|c| c.core.id).collect();
+			lay_out(&mut g);
+			let hand = &g.areas.hand.cards;
+			assert_eq!(hand[..WIDTH].iter().filter(|c| c.forced.is_locked()).count(), held.len());
+			// The others stay in the order they were in.
+			let others: Vec<u32> = hand.iter().filter(|c| !c.forced.is_locked()).map(|c| c.core.id).collect();
+			assert!(others.is_sorted_by_key(|id| before.iter().position(|b| b == id)), "{held:?}");
+			let (all, _) = InRound::new(1, false).options(&g, &player, &mut w, 32, 32, 0);
+			assert!(all.iter().any(|c| c.m.play && c.m.mask.count_ones() as usize > held.len()) && all.iter().any(|c| !c.m.play));
+			assert!(all.iter().all(|c| g.check(c.m.action()).is_ok()));
+		}
+
+		// With the last hand, that asks for a flush.
+		let mut g = huge(BlindKind::Hook);
+		(g.round.hands_left, g.round.discards_left, g.blind.chips) = (1.0, 0.0, 200.0);
+		let plays = |g: &Game, w: &mut Work| -> Vec<(u32, f32)> {
+			let (all, _) = InRound::new(1, false).options(g, &player, w, 32, 32, 0);
+			all.iter().map(|c| (c.m.mask, c.m.clear)).collect()
+		};
+		let all = plays(&g, &mut w);
+		assert!(all.iter().any(|x| x.1 > 0.9));
+		let pays = Spoils::new(&g).held(0b1_1111);
+		g.areas.hand.cards[CardMask::CAPACITY + 2].enhancement = Enhancement::Gold;
+		assert_eq!(Spoils::new(&g).held(0b1_1111), pays + 3.0);
+		g.areas.hand.cards.truncate(WIDTH);
+		assert_eq!(all, plays(&g, &mut w));
+	}
+
 	/// A joker that copies others copies for every play the one that helps it most, and goes back to where it was.
 	#[test]
 	fn a_copying_joker_follows_the_play() {
@@ -3123,6 +4197,103 @@ mod tests {
 			assert_eq!((round.clears(&g, None, &mut w), m.clear == 1.0), (enough, enough), "{m:?}");
 			assert!(!enough || m.score == 3080.0, "{m:?}");
 		}
+	}
+
+	/// Every play offered is rated by what it scores with all that goes along, and the one that scores most is among them unless
+	/// one clears the blind. That is said of all that do, and of no other.
+	#[test]
+	fn what_goes_along_counts_for_every_play() {
+		use BlindKind as B;
+		use Joker as J;
+		let (player, mut w, mut r) = (player(), Work::default(), Xorshift::new(61));
+		let first = [J::Blackboard, J::RaisedFist, J::Baron, J::ShootTheMoon, J::Half, J::Square, J::Bull];
+		let others = [
+			J::Mime, J::Joker, J::EvenSteven, J::ScaryFace, J::Blueprint, J::Brainstorm, J::Blackboard, J::RaisedFist, J::FourFingers, J::Jolly, J::Dna,
+			J::Splash, J::Bull, J::Square,
+		];
+		let bosses = [B::Wall, B::Tooth, B::Psychic, B::Head, B::Plant, B::Flint];
+		let (mut along, mut sure) = (0, 0);
+		for seed in 0..600 {
+			let jokers = [first[seed % 7], others[r.below(14)], others[r.below(14)]];
+			let boss = bosses[r.below(6)];
+			let mut g = against(boss, &jokers);
+			for c in &mut g.areas.hand.cards {
+				match r.below(10) {
+					0 => c.enhancement = Enhancement::Steel,
+					1 => c.enhancement = Enhancement::Glass,
+					2 => c.seal = Some(Seal::Red),
+					// Pairs and flushes are likelier so.
+					3 => c.rank = Rank::Queen,
+					4 | 5 => c.suit = Suit::Diamonds,
+					_ => {}
+				}
+			}
+			(g.run.dollars, g.blind.chips) = (12.0, 1e9);
+			g.round.hands_left = [1.0, 3.0][seed % 2];
+			lay_out(&mut g);
+			let (offered, _) = InRound::new(seed as u64, false).options(&g, &player, &mut w, 12, 10, 0);
+			if seed % 2 == 0 && !offered.iter().any(|c| c.m.play) {
+				// The last hand cannot clear it: all that is left is to discard.
+				continue;
+			}
+			let (plain, orders) = (g.clone(), copying(&g));
+			let score = |mask: u32, order: u8| {
+				let mut posed = plain.clone();
+				put_in_order(&mut posed, standing(&orders, order));
+				posed.step(Action::Play(CardMask::from_bits(mask))).unwrap();
+				(posed.run.last_hand_chips * posed.run.last_hand_mult).floor() as f32
+			};
+			let told = || format!("{seed}: {boss:?} {jokers:?}");
+			let mut most = 0.0f32;
+			for m in offered.iter().map(|c| c.m).filter(|m| m.play) {
+				assert_eq!(m.score, score(m.mask, m.order), "{} {m:?}", told());
+				most = most.max(m.score);
+				along += usize::from(m.mask != m.core);
+			}
+			// Every high card and every pair is looked at, of the other hands only the three with the most chips; but with Splash
+			// all cards score, and there are more sets of them.
+			let hand = &plain.areas.hand.cards;
+			let small = |mask: &u32| {
+				let cards: Vec<&PlayingCard> = hand.iter().enumerate().filter(|(i, _)| mask >> i & 1 == 1).map(|x| x.1).collect();
+				hand_eval::evaluate(&cards, plain.areas.eval_flags()).top.is_some_and(|top| matches!(top.hand, H::HighCard | H::Pair))
+			};
+			let plays = (1u32..1 << hand.len()).filter(|m| m.count_ones() as usize <= LONGEST).filter(small);
+			let mut scores: Vec<f32> = plays.map(|m| score(m, 0)).collect();
+			scores.sort_unstable_by(|a, b| b.total_cmp(a));
+			let all = !jokers.contains(&J::Splash);
+			assert!(!all || scores[0] <= most, "{} {} is there, the most offered is {most}", told(), scores[0]);
+			for need in [1.001 * most + 1.0, most, scores[0], scores[scores.len() / 8], scores[scores.len() / 3]] {
+				g.blind.chips = f64::from(need).max(1.0);
+				let (offered, _) = InRound::new(seed as u64, false).options(&g, &player, &mut w, 12, 10, 0);
+				let clears = || offered.iter().map(|c| c.m).filter(|m| m.play && m.clear >= 1.0);
+				assert!(!all || (clears().count() > 0) == (need <= most), "{} {need} needed of {most}", told());
+				for m in clears() {
+					assert!(score(m.mask, m.order) >= need, "{} {need} needed, {m:?} scores {}", told(), score(m.mask, m.order));
+					sure += 1;
+				}
+			}
+		}
+		assert!(along > 1500 && sure > 5000, "{along} {sure}");
+
+		// A fifth card that makes a pair with one of a flush of four adds what Jolly Joker does: (35 + 25) x (4 + 8).
+		use Rank::{Ace, Eight, Five, Jack, King, Queen, Six, Ten, Three, Two};
+		let mut g = against(B::Wall, &[J::FourFingers, J::Jolly]);
+		hold(&mut g, [Two, Five, Eight, Jack, Five, Queen, King, Ace], &[4, 5, 6, 7]);
+		g.areas.hand.cards.iter_mut().take(4).for_each(|c| c.suit = Suit::Clubs);
+		(g.round.hands_left, g.round.discards_left) = (1.0, 0.0);
+		for (need, enough) in [(720.0, true), (721.0, false)] {
+			g.blind.chips = need;
+			let m = player.decide(&g, 3, 0, &mut w);
+			assert_eq!(m.clear == 1.0, enough, "{m:?}");
+		}
+		// The Psychic wants five cards, and a pair that is held on to is still one of them.
+		let mut g = against(B::Psychic, &[J::Blackboard]);
+		hold(&mut g, [King, King, Two, Three, Five, Six, Eight, Ten], &[2, 5]);
+		g.blind.chips = 1e6;
+		let (offered, _) = InRound::new(1, false).options(&g, &player, &mut w, 12, 250, 0);
+		// (10 + 20) x 2, and up to three times that by how often nothing red is left.
+		let made: Vec<f32> = offered.iter().map(|c| c.m).filter(|m| !m.play && m.mask & 0b11 == 0).map(|m| m.made).collect();
+		assert!(!made.is_empty() && made.iter().all(|&made| made > 60.0 && made < 180.0), "{made:?}");
 	}
 
 	/// Cards that multiply go behind those that add, unless Hanging Chad has the first one score again. Plays are rated in the

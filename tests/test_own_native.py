@@ -24,7 +24,7 @@ def test_a_batch_with_an_action_nobody_offers_changes_nothing(weights):
     twin = J.Table(4, weights, 1000, DECKS)
     before = table.observe()
     good = before["offered"].argmax(1)
-    for wrong in (-1, int((~before["offered"][3]).argmax()), J.ACTIONS + 5):
+    for wrong in (J.LEAVE - 1, int((~before["offered"][3]).argmax()), J.ACTIONS + 5):
         with pytest.raises(ValueError, match="seat 3"):
             table.step(np.array([*good[:3], wrong]))
         assert same(table.observe(), before) and table.dealt() == twin.dealt()

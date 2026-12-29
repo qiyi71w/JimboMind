@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "jimbomind-native"
 version = "0.1.0"
-description = "JimboMind's own agent core: in-round play by exact scoring and sampled futures"
+description = "The core of JimboMind's agent: in-round play by exact scoring and sampled futures"
 license = "MIT"
 requires-python = ">=3.12"
 dependencies = ["numpy>=2.0"]

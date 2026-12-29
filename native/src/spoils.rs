@@ -22,8 +22,13 @@ pub struct Spoils {
 	/// How often more the first card that scores does.
 	first: f32,
 	faces: u32,
-	/// What discarding three faces at once pays.
+	/// The hand positions of the rank that Mail-In Rebate pays for this round, and how many of these jokers there are.
+	mailed: u32,
+	mail: f32,
+	/// How many jokers pay for three faces discarded at once.
 	faceless: f32,
+	/// How many copy others: all of them are put where they copy one that pays, Mail-In Rebate if it does.
+	copiers: f32,
 	/// What discarding a single card pays.
 	single: f32,
 	/// What any discard costs.
@@ -32,6 +37,8 @@ pub struct Spoils {
 	pub draw: f32,
 	/// What a hand left over pays.
 	pub hand: f32,
+	/// How often more cards held for the end of the round do what they do.
+	pub mimes: f32,
 }
 
 fn bits(mask: u32) -> impl Iterator<Item = usize> {
@@ -71,7 +78,8 @@ impl Spoils {
 		let own = |j: Joker| held.iter().filter(|c| c.is_active_joker(j)).count() as f32;
 		let made = if g.areas.consumable_room() { CONSUMABLE } else { 0.0 };
 		let odds = g.run.probabilities as f32;
-		let (mimes, mail, business) = (jokers(Joker::Mime), jokers(Joker::Mail), jokers(Joker::Business));
+		let copiers = if held.iter().any(|c| c.core.face_down) { 0.0 } else { own(Joker::Blueprint) + own(Joker::Brainstorm) };
+		let (mimes, business) = (jokers(Joker::Mime), jokers(Joker::Business));
 		let pareidolia = jokers(Joker::Pareidolia) > 0.0;
 		let red = |c: &PlayingCard| f32::from(u8::from(c.seal == Some(Seal::Red)));
 		let keep = |c: &PlayingCard| {
@@ -94,7 +102,10 @@ impl Spoils {
 			chance: [(0.0, 1.0); POSITIONS],
 			first: 2.0 * jokers(Joker::HangingChad),
 			faces: 0,
-			faceless: 5.0 * jokers(Joker::Faceless),
+			mailed: 0,
+			mail: own(Joker::Mail),
+			faceless: own(Joker::Faceless),
+			copiers,
 			single: if first { 3.0 * own(Joker::Trading) } else { 0.0 },
 			discard: g.setup.modifiers.money_per_discard.unwrap_or(0.0) as f32
 				+ if first {
@@ -104,17 +115,18 @@ impl Spoils {
 				},
 			draw: 0.0,
 			hand: g.setup.modifiers.money_per_hand.unwrap_or(1.0) as f32,
+			mimes,
 		};
-		let mut unseen = (0.0, 0.0);
+		let (mut unseen, mut beyond) = ((0.0, 0.0), 0.0);
 		for (i, c) in g.areas.hand.cards.iter().enumerate() {
 			if c.core.face_down {
 				unseen = (unseen.0 + keep(c), unseen.1 + 1.0);
 			} else if i < POSITIONS && !c.core.debuff {
-				let purple = if c.seal == Some(Seal::Purple) { made } else { 0.0 };
 				let mailed = c.effective_rank() == Some(g.round.mail_rank.rank);
 				let face = c.is_face(pareidolia);
 				s.keep[i] = keep(c);
-				s.toss[i] = purple + if mailed { 5.0 * mail } else { 0.0 };
+				s.toss[i] = if c.seal == Some(Seal::Purple) { made } else { 0.0 };
+				s.mailed |= u32::from(mailed) << i;
 				s.faces |= u32::from(face) << i;
 				let lucky = if c.enhancement == Enhancement::Lucky {
 					20.0 / 15.0
@@ -124,11 +136,14 @@ impl Spoils {
 				let low = c.effective_rank().is_some_and(|r| r.id() <= 5);
 				let again = red(c) + every + if face { socks } else { 0.0 } + if low { hacks } else { 0.0 };
 				s.chance[i] = (odds * (lucky + if face { business } else { 0.0 }), 1.0 + again);
+			} else if i >= POSITIONS {
+				// No move takes it.
+				beyond += keep(c);
 			}
 		}
 		let (sum, n) = undrawn(g).fold(unseen, |(sum, n), c| (sum + keep(c), n + 1.0));
 		s.draw = sum / f32::max(n, 1.0);
-		s.all = s.keep.iter().sum();
+		s.all = s.keep.iter().sum::<f32>() + beyond;
 		s
 	}
 
@@ -140,13 +155,11 @@ impl Spoils {
 	/// What discarding the positions `mask` pays at once.
 	pub fn discard(&self, mask: u32) -> f32 {
 		let cards: f32 = bits(mask).map(|i| self.toss[i]).sum();
-		let faceless = if (mask & self.faces).count_ones() >= 3 {
-			self.faceless
-		} else {
-			0.0
-		};
+		let mail = if self.mail > 0.0 { 5.0 * (mask & self.mailed).count_ones() as f32 } else { 0.0 };
+		let faceless = if self.faceless > 0.0 && (mask & self.faces).count_ones() >= 3 { 5.0 } else { 0.0 };
+		let copied = if mail > 0.0 { mail } else { faceless };
 		let single = if mask.count_ones() == 1 { self.single } else { 0.0 };
-		cards + faceless + single - self.discard
+		cards + mail * self.mail + faceless * self.faceless + copied * self.copiers + single - self.discard
 	}
 
 	/// What the positions `scoring` pay by chance, on average, when they score.

@@ -1,10 +1,18 @@
 //! Many runs side by side for a policy network: observations out, actions in. Games are training seeds only.
+//!
+//! Every seat is a task of its own: some take a hundred times as long as others, and a thread that had taken on many at once
+//! would leave the rest with nothing to do. And every table has threads of its own: where two share them, one that waits for the
+//! last seats of a table takes on some of the other in the meantime, and both are done only when the later one is.
+
+use std::cell::RefCell;
+use std::sync::Arc;
 
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods, ToPyArray};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rayon::prelude::*;
+use rayon::{ThreadPool, ThreadPoolBuilder};
 use sim::balatro::seed_from_index;
 use sim::data::Back;
 use sim::rng::splitmix64;
@@ -13,6 +21,14 @@ use sim::{Game, Stake};
 use crate::blinds::estimate;
 use crate::odds::{FEATURES, Player, Row};
 use crate::strategy::{ACTIONS, Again, Desk, GLOBAL, Glimpse, ITEM, PLACES, Run, TOLD, View, place};
+
+/// In place of an action: the run is left there and then, neither won nor lost, and its seat starts the next game.
+pub const LEAVE: i64 = -1;
+
+thread_local! {
+	/// Where a thread works, one task after another. A library loaded late has little room of its own in a thread: it lies on the heap.
+	static DESK: RefCell<Box<Desk>> = RefCell::default();
+}
 
 /// A finished game.
 #[derive(Clone, Copy, Default)]
@@ -75,6 +91,7 @@ pub struct Table {
 	pause: bool,
 	/// On how many deals the moves of a round are followed up (see [`Run::deals`]).
 	deals: usize,
+	threads: Arc<ThreadPool>,
 }
 
 impl Table {
@@ -128,9 +145,9 @@ impl<'a> Sight<'a> {
 	}
 }
 
-/// The decisions `all` as arrays. `global` and `offered` have one row for each; their tokens follow each other, `counts` of
-/// them for each, with their first `width` inputs. Where there is no decision nothing is offered.
-fn show<'py>(py: Python<'py>, all: &[Option<Sight>], width: usize) -> PyResult<Bound<'py, PyDict>> {
+/// The decisions `all` as arrays, written by `threads`. `global` and `offered` have one row for each; their tokens follow each
+/// other, `counts` of them for each, with their first `width` inputs. Where there is no decision nothing is offered.
+fn show<'py>(py: Python<'py>, threads: &ThreadPool, all: &[Option<Sight>], width: usize) -> PyResult<Bound<'py, PyDict>> {
 	let n = all.len();
 	let counts: Vec<i32> = all.iter().map(|s| s.map_or(0, |s| s.view.tokens.len() as i32)).collect();
 	let total = counts.iter().sum::<i32>() as usize;
@@ -159,13 +176,15 @@ fn show<'py>(py: Python<'py>, all: &[Option<Sight>], width: usize) -> PyResult<B
 			areas = rest;
 			parts.push((x, i, a));
 		}
+		let rows = all
+			.par_iter()
+			.zip(global.par_chunks_mut(GLOBAL))
+			.zip(offered.par_chunks_mut(ACTIONS))
+			.zip(places.par_iter_mut().zip(came.par_chunks_mut(2)))
+			.zip(parts);
 		py.detach(|| {
-			all.par_iter()
-				.zip(global.par_chunks_mut(GLOBAL))
-				.zip(offered.par_chunks_mut(ACTIONS))
-				.zip(places.par_iter_mut().zip(came.par_chunks_mut(2)))
-				.zip(parts)
-				.for_each(|((((sight, global), offered), (at, came)), (x, ids, areas))| {
+			threads.install(|| {
+				rows.for_each(|((((sight, global), offered), (at, came)), (x, ids, areas))| {
 					let Some(s) = sight else { return };
 					global.copy_from_slice(&s.view.global);
 					for i in s.view.offered() {
@@ -179,6 +198,7 @@ fn show<'py>(py: Python<'py>, all: &[Option<Sight>], width: usize) -> PyResult<B
 						areas[k] = i64::from(t.area);
 					}
 				});
+			});
 		});
 	}
 	let d = PyDict::new(py);
@@ -242,12 +262,12 @@ impl Table {
 			record,
 			pause,
 			deals,
+			threads: Arc::new(ThreadPoolBuilder::new().build().map_err(|e| PyRuntimeError::new_err(e.to_string()))?),
 		};
 		table.seats = py.detach(|| {
-			(0..seats)
-				.into_par_iter()
-				.map_init(Desk::default, |desk, k| table.deal(k as u64, desk))
-				.collect()
+			let seats = (0..seats).into_par_iter().with_max_len(1);
+			let deal = seats.map(|k| DESK.with_borrow_mut(|desk| table.deal(k as u64, desk)));
+			table.threads.install(|| deal.collect())
 		});
 		Ok(table)
 	}
@@ -267,7 +287,7 @@ impl Table {
 	/// The decisions at hand, one per seat (see [`show`]).
 	fn observe<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
 		let all: Vec<Option<Sight>> = self.seats.iter().map(|s| (!s.idle).then(|| Sight::of(&s.run))).collect();
-		show(py, &all, ITEM)
+		show(py, &self.threads, &all, ITEM)
 	}
 
 	/// The decisions the last step would have led to where what chance brought was dealt again (see [`show`]), told plainly,
@@ -275,7 +295,7 @@ impl Table {
 	fn others<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
 		let others = || self.seats.iter().enumerate().flat_map(|(i, s)| s.run.others.iter().map(move |g| (i as i64, g)));
 		let all: Vec<Option<Sight>> = others().map(|(_, g)| Sight::from(g)).collect();
-		let d = show(py, &all, TOLD)?;
+		let d = show(py, &self.threads, &all, TOLD)?;
 		d.set_item("seat", others().map(|(i, _)| i).collect::<Vec<_>>().to_pyarray(py))?;
 		d.set_item("share", others().map(|(_, g)| g.share).collect::<Vec<_>>().to_pyarray(py))?;
 		d.set_item("over", others().map(|(_, g)| g.over.is_some()).collect::<Vec<_>>().to_pyarray(py))?;
@@ -285,8 +305,9 @@ impl Table {
 		Ok(d)
 	}
 
-	/// Takes each seat's action and plays on to its next decision. A game that ends is reported and the seat starts
-	/// the next one. What chance brings is dealt `again`, by seat the cards of a round so often and shops and packs so often.
+	/// Takes each seat's action and plays on to its next decision. A game that ends, or is left by [`LEAVE`], is reported and the
+	/// seat starts the next one. What chance brings is dealt `again`, by seat the cards of a round so often and shops and packs so
+	/// often.
 	#[pyo3(signature = (actions, again=None))]
 	fn step<'py>(
 		&mut self,
@@ -304,27 +325,32 @@ impl Table {
 		let again = again.as_ref().map(|a| a.as_slice()).transpose()?;
 		let again = |i: usize| again.map_or_else(Again::default, |a| Again { cards: a[i] as usize, shops: a[n + i] as usize });
 		// A run that ended before its first decision has none to take.
-		let takes = |s: &Seat, a: i64| s.done() || s.run.over.is_some() || s.run.view.offered().any(|i| i as i64 == a);
+		let takes = |s: &Seat, a: i64| a == LEAVE || s.done() || s.run.over.is_some() || s.run.view.offered().any(|i| i as i64 == a);
 		if let Some(i) = (0..actions.len()).find(|&i| !takes(&self.seats[i], actions[i])) {
 			return Err(PyValueError::new_err(format!("seat {i}: action {} is not offered", actions[i])));
 		}
 		let mut seats = std::mem::take(&mut self.seats);
 		let table = &*self;
 		let ends: Vec<End> = py.detach(|| {
-			seats
-				.par_iter_mut()
-				.zip(actions)
-				.enumerate()
-				.map_init(Desk::default, |desk, (i, (seat, &action))| {
-					if seat.done() {
-						seat.idle = true;
-						seat.run.others.clear();
-						return End::default();
-					}
-					seat.run.act(action as usize, again(i), &table.player, desk);
-					seat.end()
-				})
-				.collect()
+			let ends = seats.par_iter_mut().zip(actions).enumerate().with_max_len(1).map(|(i, (seat, &action))| {
+				if seat.done() {
+					seat.idle = true;
+					seat.run.others.clear();
+					return End::default();
+				}
+				if action == LEAVE {
+					seat.run.others.clear();
+					return End {
+						over: true,
+						place: place(&seat.run.game) as i32,
+						game: seat.game,
+						..End::default()
+					};
+				}
+				DESK.with_borrow_mut(|desk| seat.run.act(action as usize, again(i), &table.player, desk));
+				seat.end()
+			});
+			table.threads.install(|| ends.collect())
 		});
 		// Free seats take the next games in turn, whichever finished first.
 		let first = self.next;
@@ -332,16 +358,17 @@ impl Table {
 		let dealt = free.len() as u64;
 		let table = &*self;
 		py.detach(|| {
-			free.into_par_iter().for_each_init(Desk::default, |desk, (k, seat)| {
+			let next = |(k, seat): (u64, &mut Seat)| {
 				if table.games.is_some_and(|n| k >= n) {
 					seat.idle = true;
 					return;
 				}
 				let (rounds, others) = (std::mem::take(&mut seat.run.rounds), std::mem::take(&mut seat.run.others));
-				*seat = table.deal(k, desk);
+				*seat = DESK.with_borrow_mut(|desk| table.deal(k, desk));
 				seat.run.rounds.splice(0..0, rounds);
 				seat.run.others = others;
-			});
+			};
+			table.threads.install(|| free.into_par_iter().with_max_len(1).for_each(next));
 		});
 		self.next += dealt;
 		self.seats = seats;
@@ -371,17 +398,16 @@ impl Table {
 			return Err(PyValueError::new_err(format!("seat {i}: action {a} is not offered")));
 		}
 		let copies: Vec<Seat> = py.detach(|| {
-			(seats.par_iter().zip(actions).zip(deals))
-				.map_init(Desk::default, |desk, ((&i, &action), &deal)| {
-					let seat = &self.seats[i as usize];
-					let run = seat.run.branch(action as usize, deal as u64, &self.player, desk);
-					Seat {
-						idle: run.over.is_some(),
-						run,
-						game: seat.game,
-					}
-				})
-				.collect()
+			let copies = seats.par_iter().zip(actions).zip(deals).with_max_len(1).map(|((&i, &action), &deal)| {
+				let seat = &self.seats[i as usize];
+				let run = DESK.with_borrow_mut(|desk| seat.run.branch(action as usize, deal as u64, &self.player, desk));
+				Seat {
+					idle: run.over.is_some(),
+					run,
+					game: seat.game,
+				}
+			});
+			self.threads.install(|| copies.collect())
 		});
 		let ends: Vec<End> = copies.iter().map(Seat::end).collect();
 		let table = Table {
@@ -394,6 +420,7 @@ impl Table {
 			record: 0.0,
 			pause: true,
 			deals: 0,
+			threads: Arc::clone(&self.threads),
 		};
 		Ok((table, tell(py, &ends)?))
 	}
@@ -455,6 +482,7 @@ mod tests {
 				record: 0.0,
 				pause: true,
 				deals: 0,
+				threads: Arc::new(ThreadPoolBuilder::new().build().unwrap()),
 			};
 			table.deal(3, &mut Desk::default()).run
 		};

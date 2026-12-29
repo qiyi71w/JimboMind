@@ -2,6 +2,7 @@
 //! so that the numbers are the same to the last bit, but it takes neither a copy of the game nor the events of a play. Where
 //! a rule that is not told here has a say there is no answer: the engine has to play it.
 
+use std::borrow::Borrow;
 use std::cell::RefCell;
 
 use sim::card::{Card, Kind, SuitTest};
@@ -10,6 +11,8 @@ use sim::game::{HandLevel, Phase};
 use sim::hand_eval::{self, EvalFlags, PokerHands};
 use sim::rng::{Key, PseudoRandom, lua_mod};
 use sim::{Action, CardMask, Game, PlayingCard};
+
+use crate::odds::undrawn;
 
 const LONGEST: usize = 5;
 
@@ -55,6 +58,55 @@ impl Made {
 	pub fn score(&self) -> f64 {
 		(self.chips * self.mult).floor()
 	}
+}
+
+/// What a card that scores, or what comes after all cards, does to a play: so many chips more, the mult so many times as much and
+/// then so much more.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Effect {
+	chips: f64,
+	times: f64,
+	mult: f64,
+}
+
+/// So large a mult that nothing added to it leaves a trace, and a power of two: what comes of it is what it was multiplied by, to
+/// the last bit.
+const LARGE: f64 = f64::from_bits((1023 + 200) << 52);
+
+impl Effect {
+	/// What does this to a mult of nothing, and that to a [`LARGE`] one.
+	fn told(none: &Sum, large: &Sum) -> Effect {
+		Effect {
+			chips: none.chips,
+			times: large.mult / LARGE,
+			mult: none.mult,
+		}
+	}
+
+	pub fn multiplies(&self) -> bool {
+		self.times != 1.0
+	}
+
+	/// The same with the average of the chips that `all` add, if they all do the same to the mult.
+	pub fn even(all: impl Iterator<Item = Effect>) -> Option<Effect> {
+		let (mut chips, mut n, mut first) = (0.0, 0.0, None);
+		for e in all {
+			let first = first.get_or_insert(e);
+			if (e.times, e.mult) != (first.times, first.mult) {
+				return None;
+			}
+			(chips, n) = (chips + e.chips, n + 1.0);
+		}
+		first.map(|e| Effect { chips: chips / n, ..e })
+	}
+}
+
+/// What plays have in common that make the same of as many cards: what they begin with, and what comes after their cards.
+#[derive(Clone, Copy, Debug)]
+pub struct Shell {
+	chips: f64,
+	mult: f64,
+	after: Effect,
 }
 
 /// Room to work in, and the numbers on the jokers after the last play worked out.
@@ -141,6 +193,22 @@ struct Turn<'t, H> {
 	money: f64,
 }
 
+/// What the cards that stay in hand do on average, where nobody can know yet which those will be.
+#[derive(Clone, Copy)]
+struct Stay {
+	/// What they multiply the mult by, what they add to it, and what of the first comes after a card that adds.
+	times: f64,
+	mult: f64,
+	after: f64,
+	/// The money they pay.
+	paid: f64,
+}
+
+/// Whether Blackboard takes `c` for a black card.
+pub fn black(c: &PlayingCard, smeared: bool) -> bool {
+	[Suit::Clubs, Suit::Spades].iter().any(|&s| c.is_suit(s, SuitTest::Flush, smeared))
+}
+
 /// A game to work out plays in.
 pub struct Table<'a> {
 	g: &'a Game,
@@ -153,13 +221,19 @@ pub struct Table<'a> {
 	luck: Luck<'a>,
 	/// What the odds of chance effects are multiplied by; 0 if they all fail.
 	odds: f64,
+	/// Whether every chance effect brings what it does on average, and nothing is drawn.
+	average: bool,
+	/// Where it is not known which cards are held, what those do by how many are played.
+	stays: Option<[Stay; LONGEST + 1]>,
+	/// For plays to come with Blackboard, how likely all cards held are black by how many score.
+	blacks: Option<[f64; LONGEST + 1]>,
 	/// Whether money counts for the score.
 	rich: bool,
 	/// Whether a joker looks at the cards held.
 	looks: bool,
 	/// The boss, unless its effect is off.
 	boss: Option<BlindKind>,
-	/// Steel, stone and all enhanced cards that are not in hand, if a joker counts them.
+	/// Steel, stone and all enhanced cards that are not in hand, if a joker counts them; on average those of the whole deck.
 	tallies: Option<[f64; 3]>,
 	told: bool,
 }
@@ -255,6 +329,9 @@ impl<'a> Table<'a> {
 				made: RefCell::default(),
 			},
 			odds: if chances { g.run.probabilities } else { 0.0 },
+			average: false,
+			stays: None,
+			blacks: None,
 			rich: works(&[J::Bull, J::Bootstraps]),
 			looks: works(&[J::ShootTheMoon, J::Baron, J::RaisedFist, J::ReservedParking]),
 			boss,
@@ -266,7 +343,319 @@ impl<'a> Table<'a> {
 		}
 	}
 
-	fn face(&self, c: &PlayingCard) -> bool {
+	/// The same for what plays come to on average: so does every chance effect. Where the cards held are not `known`, any of the
+	/// deck are as likely as others. What The Hook takes from the hand is up to whoever gives the cards held.
+	pub fn on_average(self, known: bool) -> Table<'a> {
+		let areas = &self.g.areas;
+		// Whatever cards a play is made of come from the deck, and are not there twice.
+		let all = areas.deck.iter().chain(&areas.play).chain(&areas.discard).chain(&areas.hand.cards);
+		let tallies = self.tallies.map(|_| tally(all.clone()));
+		// What Matador is paid counts for the jokers that look at the money.
+		let told = self.g.flow.phase == Phase::Round && !(self.rich && self.at_work(Joker::Matador) > 0);
+		let steel = |c: &PlayingCard| c.enhancement == Enhancement::Steel && !c.core.debuff;
+		let counts = self.looks || all.clone().any(steel);
+		let nothing = Stay { times: 1.0, mult: 0.0, after: 1.0, paid: 0.0 };
+		let stays = (!known).then(|| std::array::from_fn(|played| if counts { self.stay(played) } else { nothing }));
+		Table { average: true, stays, tallies, told, ..self }
+	}
+
+	/// The same for plays to come: whatever is held by then, what Blackboard minds of it goes along with them if there is room.
+	pub fn for_later(self) -> Table<'a> {
+		let minds = self.at_work(Joker::Blackboard) > 0;
+		let blacks = minds.then(|| std::array::from_fn(|played| self.all_black(played)));
+		Table { blacks, ..self }
+	}
+
+	/// How likely all cards that stay in hand with so many `played` are black, any that can be there as often as others, once as
+	/// many of the rest as there is room for went along with the play.
+	fn all_black(&self, played: usize) -> f64 {
+		let areas = &self.g.areas;
+		let all = || undrawn(self.g).chain(&areas.hand.cards);
+		let (cards, black) = (all().count(), all().filter(|c| black(c, self.flags.smeared)).count());
+		let held = (areas.hand.limit.limit.max(0.0) as usize).min(cards).saturating_sub(played);
+		// How often so many of the cards held are not black, drawn one after another.
+		let mut often = [0.0; LONGEST + 1];
+		often[0] = 1.0;
+		let room = LONGEST - played;
+		for i in 0..held {
+			for others in (0..=room).rev() {
+				let one = if others > 0 { often[others - 1] * (cards - black + 1).saturating_sub(others) as f64 } else { 0.0 };
+				let none = often[others] * (black + others).saturating_sub(i) as f64;
+				often[others] = (one + none) / (cards - i) as f64;
+			}
+		}
+		often[..=room].iter().sum()
+	}
+
+	/// What the cards that stay in hand do on average with so many `played`, any cards of the deck as often as others.
+	fn stay(&self, played: usize) -> Stay {
+		use Joker as J;
+		let areas = &self.g.areas;
+		let all = || areas.deck.iter().chain(&areas.hand.cards);
+		let cards = all().count();
+		let held = (areas.hand.limit.limit.max(0.0) as usize).min(cards).saturating_sub(played);
+		let share = held as f64 / cards.max(1) as f64;
+		let work = [J::Mime, J::Baron, J::ShootTheMoon, J::ReservedParking, J::RaisedFist].map(|j| self.at_work(j) as i32);
+		let [mimes, barons, moons, parks, fists] = work;
+		let mut stay = Stay { times: 0.0, mult: 0.0, after: 0.0, paid: 0.0 };
+		// What sets of so many cards add to a product, all sets there are together: the mean over all hands is made of them.
+		let mut sets = [0.0; 16];
+		sets[0] = 1.0;
+		let most = held.min(sets.len() - 1);
+		let again = |c: &PlayingCard| 1 + mimes + i32::from(c.seal == Some(Seal::Red));
+		let steel = |c: &PlayingCard| if c.enhancement == Enhancement::Steel { c.enhancement.h_x_mult() } else { 1.0 };
+		// How likely one more is among those held, where so many are taken already.
+		let held_too = |taken: usize| held.saturating_sub(taken) as f64 / cards.saturating_sub(taken).max(1) as f64;
+		// How often what a card adds counts: where it is steel, every time it is counted again multiplies what it added before. It
+		// is none of the cards that can lie after it.
+		let adds = |c: &PlayingCard| {
+			let sum: f64 = (0..again(c)).map(|k| steel(c).powi(k)).sum();
+			sum / (1.0 + (steel(c).powi(again(c)) - 1.0) * held_too(1) / 2.0)
+		};
+		for c in all().filter(|c| !c.core.debuff) {
+			let king = if c.has_rank(Rank::King) { 1.5f64.powi(barons) } else { 1.0 };
+			let more = (steel(c) * king).powi(again(c)) - 1.0;
+			if more > 0.0 {
+				(1..=most).rev().for_each(|k| sets[k] += sets[k - 1] * more);
+			}
+			if c.has_rank(Rank::Queen) {
+				stay.mult += share * 13.0 * f64::from(moons) * adds(c);
+			}
+			if self.rich && self.face(c) {
+				stay.paid += share * self.once_in(2.0) * f64::from(parks * again(c));
+			}
+		}
+		// A set is held as often as each of its cards is, one after another; so it is beside a card that adds, and lies after that
+		// as often as at any other place among them.
+		let (mut often, mut beside) = (1.0, 1.0);
+		for (k, set) in sets.iter().enumerate().take(most + 1) {
+			stay.times += set * often;
+			stay.after += set * beside / (k + 1) as f64;
+			(often, beside) = (often * held_too(k), beside * held_too(k + 1));
+		}
+		if fists > 0 {
+			// The cards of every rank, and how often they count.
+			let mut of = [(0, 0.0); 15];
+			for c in all().filter(|c| !c.is_stone()) {
+				let (n, times) = &mut of[usize::from(c.rank.id())];
+				(*n, *times) = (*n + 1, *times + if c.core.debuff { 0.0 } else { adds(c) });
+			}
+			let none_of = |n: usize| (0..held).map(|i| cards.saturating_sub(n + i) as f64 / (cards - i) as f64).product::<f64>();
+			// The lowest card is of a rank whenever none below it is held and one of it is.
+			let (mut lower, mut free) = (0, 1.0);
+			for rank in Rank::ALL {
+				let (n, times) = of[usize::from(rank.id())];
+				if n > 0 {
+					lower += n;
+					let rest = none_of(lower);
+					stay.mult += (free - rest) * times / n as f64 * 2.0 * rank.nominal() * f64::from(fists);
+					free = rest;
+				}
+			}
+		}
+		stay
+	}
+
+	/// The chips and the mult the cards `played` come to on average once The Hook has taken two of the cards `held`, any two as
+	/// often as any others.
+	pub fn hooked<'c>(
+		&self,
+		played: impl Iterator<Item = &'c PlayingCard> + Clone,
+		held: &[&'c PlayingCard],
+		hands: f64,
+		discards: f64,
+		slate: &mut Slate,
+	) -> Option<(f64, f64)> {
+		let steel = |c: &&PlayingCard| c.enhancement == Enhancement::Steel && !c.core.debuff;
+		let counts = self.looks || self.at_work(Joker::Blackboard) > 0 || held.iter().any(steel);
+		// Two that are gone make no difference where nothing looks at them, and no more are there to choose from.
+		let choices = if counts { held.len().max(2) } else { 2 };
+		let (mut chips, mut mult, mut all) = (0.0, 0.0, 0.0);
+		for a in 0..choices {
+			for b in a + 1..choices {
+				let left = held.iter().enumerate().filter(|&(i, _)| i != a && i != b).map(|(_, c)| *c);
+				let made = self.play(played.clone(), left, hands, discards, slate)?;
+				(chips, mult, all) = (chips + made.chips, mult + made.mult, all + 1.0);
+			}
+		}
+		Some((chips / all, mult / all))
+	}
+
+	/// Whether a play is on average what its cards do one after another within its [`Shell`]: no joker changes them, and none
+	/// looks at several of them together but as [`Table::apart`] tells.
+	pub fn in_parts(&self) -> bool {
+		use Joker as J;
+		let together = |w: &Worker| matches!(w.joker, J::MidasMask | J::Vampire);
+		let taken = matches!(self.boss, Some(BlindKind::Hook | BlindKind::Psychic));
+		self.average && self.told && !self.splash && !taken && !self.workers.iter().flatten().any(together)
+	}
+
+	/// Whether it counts which card scores first, or which face card.
+	pub fn asks_first(&self) -> bool {
+		self.at_work(Joker::HangingChad) + self.at_work(Joker::Photograph) > 0
+	}
+
+	/// Whether anything can set plays apart that make the same of as many cards.
+	pub fn tells_apart(&self) -> bool {
+		self.rich || self.at_work(Joker::RideTheBus) + self.at_work(Joker::FlowerPot) + self.at_work(Joker::SeeingDouble) > 0
+	}
+
+	/// What sets such plays apart: whether one has `faces`, which suits its `cards` have together as they score, and what they have
+	/// `paid`.
+	pub fn apart(&self, cards: &[&PlayingCard], scoring: u32, faces: bool, paid: f64) -> (u8, u64) {
+		let bus = faces && self.at_work(Joker::RideTheBus) > 0;
+		let pot = self.at_work(Joker::FlowerPot) > 0 && self.all_suits(cards, scoring);
+		let double = self.at_work(Joker::SeeingDouble) > 0 && self.club_and_other(cards, scoring);
+		let told = u8::from(bus) | u8::from(pot) << 1 | u8::from(double) << 2;
+		(told, if self.rich { paid.to_bits() } else { 0 })
+	}
+
+	fn sum(&self, chips: f64, mult: f64, paid: f64) -> Sum {
+		Sum {
+			chips,
+			mult,
+			paid,
+			drawn: [0; STREAMS.len()],
+			steamodded: self.g.setup.steamodded,
+		}
+	}
+
+	/// What `c` does as it scores with so many hands left before the play, and the money it pays: as the `first` card, as the
+	/// first `face` card.
+	pub fn effect(&self, c: &PlayingCard, first: bool, face: bool, hands: f64, slate: &mut Slate) -> Option<(Effect, f64)> {
+		if c.core.debuff {
+			return Some((Effect { times: 1.0, ..Effect::default() }, 0.0));
+		}
+		use Joker as J;
+		let numbers = &mut slate.numbers;
+		numbers.clear();
+		numbers.extend_from_slice(&self.numbers);
+		let mut none = self.sum(0.0, 0.0, 0.0);
+		self.count_one(&mut { *c }, first, face, hands - 1.0, numbers, &mut none)?;
+		// What Wee Joker gains by it counts at once, for a copy of it as well; one that multiplies does only that.
+		let wee = self.workers.iter().flatten().filter(|w| w.joker == J::Wee && self.numbers[w.at].x_mult <= 1.0);
+		none.chips += wee.map(|w| numbers[w.at].chips - self.numbers[w.at].chips).sum::<f64>();
+		// Few cards multiply.
+		let times = |w: &Worker| matches!(w.joker, J::Idol | J::Triboulet | J::Bloodstone | J::Ancient | J::Photograph);
+		let mut large = self.sum(0.0, LARGE, 0.0);
+		if c.enhancement.x_mult() > 1.0 || c.core.edition == Some(Edition::Polychrome) || self.workers.iter().flatten().any(times) {
+			self.count_one(&mut { *c }, first, face, hands - 1.0, numbers, &mut large)?;
+		}
+		Some((Effect::told(&none, &large), none.paid))
+	}
+
+	/// The shell of plays like that of `cards`, which make `made`, score as `scoring` tells and have `paid` so much, with the cards
+	/// `held` besides; nothing if a boss bars them.
+	#[allow(clippy::too_many_arguments)]
+	pub fn shell<'c>(
+		&self,
+		cards: impl Iterator<Item = &'c PlayingCard>,
+		made: PokerHands,
+		scoring: u32,
+		paid: f64,
+		held: impl Iterator<Item = &'c PlayingCard> + Clone,
+		hands: f64,
+		discards: f64,
+		slate: &mut Slate,
+	) -> Option<Shell> {
+		let hand = made.top?.hand;
+		let Slate { cards: copies, numbers } = slate;
+		copies.clear();
+		copies.extend(cards);
+		numbers.clear();
+		numbers.extend_from_slice(&self.numbers);
+		let (mut level, money, barred) = self.begin(hand, copies.len());
+		if barred {
+			return None;
+		}
+		let mut sum = self.sum(0.0, 0.0, paid);
+		self.before(copies, scoring, hand, &made, &mut level, numbers, &mut sum)?;
+		let (chips, mult) = self.start(&level);
+		let (mut none, mut large) = (self.sum(0.0, 0.0, sum.paid), self.sum(0.0, LARGE, sum.paid));
+		for sum in [&mut none, &mut large] {
+			self.count_held(held.clone(), copies.len(), sum)?;
+			let turn = Turn {
+				cards: copies,
+				scoring,
+				hand,
+				made,
+				level,
+				held: held.clone(),
+				hands: hands - 1.0,
+				discards,
+				money: money + self.g.run.dollar_buffer.unwrap_or(0.0) + sum.paid,
+			};
+			self.count_jokers(&turn, self.tallies, numbers, sum);
+		}
+		Some(Shell {
+			chips,
+			mult,
+			after: Effect::told(&none, &large),
+		})
+	}
+
+	/// The chips and the mult a play comes to within its `shell` whose cards do `each`.
+	pub fn within(&self, shell: &Shell, each: &[Effect]) -> (f64, f64) {
+		let all = each.iter().chain([&shell.after]);
+		self.level_off(all.fold((shell.chips, shell.mult), |(chips, mult), e| (chips + e.chips, mult * e.times + e.mult)))
+	}
+
+	/// The chips and the mult as the Plasma Deck has them in the end.
+	fn level_off(&self, (chips, mult): (f64, f64)) -> (f64, f64) {
+		if self.g.setup.back != Back::Plasma {
+			return (chips, mult);
+		}
+		let half = ((chips + mult) / 2.0).floor();
+		(half, half)
+	}
+
+	/// The level of `hand` as `n` cards are played for it, the money there is then, and whether a boss bars the play.
+	fn begin(&self, hand: HandType, n: usize) -> (HandLevel, f64, bool) {
+		let g = self.g;
+		let mut level = g.hands[hand];
+		level.played += 1.0;
+		level.played_this_round += 1.0;
+		let mut money = g.run.dollars;
+		if self.boss == Some(BlindKind::Tooth) {
+			money -= n as f64;
+		}
+		let barred = match self.boss {
+			Some(BlindKind::Psychic) => n < 5,
+			Some(BlindKind::Eye) => g.blind.eye_hands.contains(hand),
+			Some(BlindKind::Mouth) => g.blind.only_hand.is_some_and(|only| only != hand),
+			Some(BlindKind::Arm) if level.level > 1.0 => {
+				self.raise(&mut level, hand, -1.0);
+				false
+			}
+			Some(BlindKind::Ox) if hand == g.round.most_played_hand => {
+				money -= g.run.dollars;
+				false
+			}
+			_ => false,
+		};
+		(level, money, barred)
+	}
+
+	/// The chips and the mult a hand of this `level` begins with.
+	fn start(&self, level: &HandLevel) -> (f64, f64) {
+		if self.boss == Some(BlindKind::Flint) {
+			let half = |x: f64| (x * 0.5 + 0.5).floor();
+			return (half(level.chips).max(0.0), half(level.mult).max(1.0));
+		}
+		(level.chips, level.mult)
+	}
+
+	/// How many times the joker `j` is at work, copies among them.
+	pub fn at_work(&self, j: Joker) -> usize {
+		self.workers.iter().flatten().filter(|w| w.joker == j).count()
+	}
+
+	/// How likely a chance effect is that comes once in so many times.
+	fn once_in(&self, times: f64) -> f64 {
+		(self.odds / times).min(1.0)
+	}
+
+	pub fn face(&self, c: &PlayingCard) -> bool {
 		c.is_face(self.pareidolia)
 	}
 
@@ -315,48 +704,21 @@ impl<'a> Table<'a> {
 		let hand = top.hand;
 		let stones = cards.iter().enumerate().filter(|(_, c)| c.is_stone()).fold(0, |m, (i, _)| m | 1 << i);
 		let scoring = if self.splash { (1 << n) - 1 } else { u32::from(top.mask) | stones };
-		let mut level = g.hands[hand];
-		level.played += 1.0;
-		level.played_this_round += 1.0;
 		let tallies = self.tallies.map(|others| {
+			if self.average {
+				return others;
+			}
 			let (played, held) = (tally(cards.iter()), tally(held.clone()));
 			std::array::from_fn(|k| others[k] + played[k] + held[k])
 		});
 
-		let mut money = g.run.dollars;
-		if self.boss == Some(BlindKind::Tooth) {
-			money -= n as f64;
-		}
-		let barred = match self.boss {
-			Some(BlindKind::Psychic) => n < 5,
-			Some(BlindKind::Eye) => g.blind.eye_hands.contains(hand),
-			Some(BlindKind::Mouth) => g.blind.only_hand.is_some_and(|only| only != hand),
-			Some(BlindKind::Arm) if level.level > 1.0 => {
-				self.raise(&mut level, hand, -1.0);
-				false
-			}
-			Some(BlindKind::Ox) if hand == g.round.most_played_hand => {
-				money -= g.run.dollars;
-				false
-			}
-			_ => false,
-		};
-		let mut sum = Sum {
-			chips: 0.0,
-			mult: 0.0,
-			paid: 0.0,
-			drawn: [0; STREAMS.len()],
-			steamodded: g.setup.steamodded,
-		};
+		let (mut level, money, barred) = self.begin(hand, n);
+		let mut sum = self.sum(0.0, 0.0, 0.0);
 		if !barred {
 			self.before(cards, scoring, hand, &made, &mut level, numbers, &mut sum)?;
-			(sum.chips, sum.mult) = (level.chips, level.mult);
-			if self.boss == Some(BlindKind::Flint) {
-				sum.mult = (sum.mult * 0.5 + 0.5).floor().max(1.0);
-				sum.chips = (sum.chips * 0.5 + 0.5).floor().max(0.0);
-			}
+			(sum.chips, sum.mult) = self.start(&level);
 			self.count_played(cards, scoring, hands - 1.0, numbers, &mut sum)?;
-			self.count_held(held.clone(), &mut sum)?;
+			self.count_held(held.clone(), n, &mut sum)?;
 			let turn = Turn {
 				cards,
 				scoring,
@@ -369,10 +731,7 @@ impl<'a> Table<'a> {
 				money: money + g.run.dollar_buffer.unwrap_or(0.0) + sum.paid,
 			};
 			self.count_jokers(&turn, tallies, numbers, &mut sum);
-			if g.setup.back == Back::Plasma {
-				let half = ((sum.chips + sum.mult) / 2.0).floor();
-				(sum.chips, sum.mult) = (half, half);
-			}
+			(sum.chips, sum.mult) = self.level_off((sum.chips, sum.mult));
 		}
 		let mut gone = false;
 		for (place, w) in self.workers.iter().enumerate() {
@@ -428,10 +787,13 @@ impl<'a> Table<'a> {
 			if w.joker == J::TodoList && self.jokers[w.at].ability.to_do == Some(hand) {
 				sum.paid += 4.0;
 			}
-			if w.joker == J::Space && self.odds > 0.0 && self.luck.draw(Chance::Space, sum) < self.odds / 4.0 {
+			if w.joker == J::Space && self.average {
+				self.raise(level, hand, self.once_in(4.0));
+			} else if w.joker == J::Space && self.odds > 0.0 && self.luck.draw(Chance::Space, sum) < self.odds / 4.0 {
 				self.raise(level, hand, 1.0);
 			}
-			if w.joker == J::Dna && self.g.round.hands_played == 0.0 && cards.len() == 1 {
+			// The copy it makes of the card does not score.
+			if w.joker == J::Dna && self.g.round.hands_played == 0.0 && cards.len() == 1 && !self.average {
 				return None;
 			}
 			if w.copied {
@@ -503,60 +865,67 @@ impl<'a> Table<'a> {
 		numbers: &mut [Numbers],
 		sum: &mut Sum,
 	) -> Option<()> {
-		use Joker as J;
 		let first = bits(scoring).next();
 		let first_face = bits(scoring).find(|&i| self.face(&cards[i]));
 		for i in bits(scoring) {
-			if cards[i].core.debuff {
-				continue;
+			self.count_one(&mut cards[i], first == Some(i), first_face == Some(i), hands, numbers, sum)?;
+		}
+		Some(())
+	}
+
+	/// The scoring card `c`, as often as it counts: whether it is the `first` one, or the first `face` card.
+	fn count_one(&self, c: &mut PlayingCard, first: bool, face: bool, hands: f64, numbers: &mut [Numbers], sum: &mut Sum) -> Option<()> {
+		use Joker as J;
+		if c.core.debuff {
+			return Some(());
+		}
+		let again = |w: &Worker| match w.joker {
+			J::SockAndBuskin if self.face(c) => 1,
+			J::HangingChad if first => 2,
+			J::Dusk if hands == 0.0 => 1,
+			J::Selzer => 1,
+			J::Hack if c.effective_rank().is_some_and(|r| r <= Rank::Five) => 1,
+			_ => 0,
+		};
+		let times = 1 + u32::from(c.seal == Some(Seal::Red)) + self.workers.iter().flatten().map(again).sum::<u32>();
+		for _ in 0..times {
+			let chips = c.chip_bonus();
+			if chips > 0.0 {
+				sum.chips += chips;
 			}
-			let c = &cards[i];
-			let again = |w: &Worker| match w.joker {
-				J::SockAndBuskin if self.face(c) => 1,
-				J::HangingChad if first == Some(i) => 2,
-				J::Dusk if hands == 0.0 => 1,
-				J::Selzer => 1,
-				J::Hack if c.effective_rank().is_some_and(|r| r <= Rank::Five) => 1,
-				_ => 0,
-			};
-			let times = 1 + u32::from(c.seal == Some(Seal::Red)) + self.workers.iter().flatten().map(again).sum::<u32>();
-			for _ in 0..times {
-				let c = &cards[i];
-				let chips = c.chip_bonus();
-				if chips > 0.0 {
-					sum.chips += chips;
-				}
-				let (mut coins, mut hit) = (if c.seal == Some(Seal::Gold) { 3.0 } else { 0.0 }, false);
-				if c.enhancement == Enhancement::Lucky && self.odds > 0.0 {
-					if self.luck.draw(Chance::LuckyMult, sum) < self.odds / 5.0 {
-						sum.mult += c.enhancement.mult();
-						hit = true;
-					}
-					if self.luck.draw(Chance::LuckyMoney, sum) < self.odds / 15.0 {
-						coins += c.enhancement.p_dollars();
-						hit = true;
-					}
-				}
-				sum.paid += coins;
-				if c.enhancement == Enhancement::Mult {
+			let (mut coins, mut hit) = (if c.seal == Some(Seal::Gold) { 3.0 } else { 0.0 }, false);
+			if c.enhancement == Enhancement::Lucky && self.average {
+				sum.mult += c.enhancement.mult() * self.once_in(5.0);
+				coins += c.enhancement.p_dollars() * self.once_in(15.0);
+			} else if c.enhancement == Enhancement::Lucky && self.odds > 0.0 {
+				if self.luck.draw(Chance::LuckyMult, sum) < self.odds / 5.0 {
 					sum.mult += c.enhancement.mult();
+					hit = true;
 				}
-				if c.enhancement.x_mult() > 1.0 {
-					sum.times(c.enhancement.x_mult());
+				if self.luck.draw(Chance::LuckyMoney, sum) < self.odds / 15.0 {
+					coins += c.enhancement.p_dollars();
+					hit = true;
 				}
-				if let Some(edition) = c.core.edition {
-					sum.chips += edition.chips().unwrap_or(0.0);
-					sum.mult += edition.mult().unwrap_or(0.0);
-					sum.times(edition.x_mult().unwrap_or(1.0));
-				}
-				for w in self.workers.iter().flatten() {
-					match w.joker {
-						J::Hiker => cards[i].perma_bonus += 5.0,
-						J::Wee if cards[i].has_rank(Rank::Two) && !w.copied => numbers[w.at].chips += 8.0,
-						J::LuckyCat if hit && !w.copied => numbers[w.at].x_mult += 0.25,
-						J::Photograph if first_face == Some(i) => sum.times(2.0),
-						_ => self.count_card(&cards[i], w.joker, sum)?,
-					}
+			}
+			sum.paid += coins;
+			if c.enhancement == Enhancement::Mult {
+				sum.mult += c.enhancement.mult();
+			}
+			if c.enhancement.x_mult() > 1.0 {
+				sum.times(c.enhancement.x_mult());
+			}
+			if let Some(edition) = c.core.edition {
+				sum.chips += edition.chips().unwrap_or(0.0);
+				sum.mult += edition.mult().unwrap_or(0.0);
+				sum.times(edition.x_mult().unwrap_or(1.0));
+			}
+			for w in self.workers.iter().flatten() {
+				match w.joker {
+					J::Hiker => c.perma_bonus += 5.0,
+					J::Wee if c.has_rank(Rank::Two) && !w.copied => numbers[w.at].chips += 8.0,
+					J::LuckyCat if hit && !w.copied => numbers[w.at].x_mult += 0.25,
+					J::Photograph if face => sum.times(2.0),
+					_ => self.count_card(c, w.joker, sum)?,
 				}
 			}
 		}
@@ -574,6 +943,7 @@ impl<'a> Table<'a> {
 			J::ScaryFace if self.face(c) => sum.chips += 30.0,
 			J::Smiley if self.face(c) => sum.mult += 5.0,
 			J::Ticket if c.enhancement == Enhancement::Gold => sum.paid += 4.0,
+			J::Business if self.average && self.face(c) => sum.paid += 2.0 * self.once_in(2.0),
 			J::Business if self.odds > 0.0 && self.rich && self.face(c) => return None,
 			J::Scholar if c.has_rank(Rank::Ace) => {
 				sum.chips += 20.0;
@@ -602,7 +972,9 @@ impl<'a> Table<'a> {
 			J::OnyxAgate if suit(Suit::Clubs) => sum.mult += 7.0,
 			J::Arrowhead if suit(Suit::Spades) => sum.chips += 50.0,
 			J::Bloodstone if self.odds > 0.0 && suit(Suit::Hearts) => {
-				if self.luck.draw(Chance::Bloodstone, sum) < self.odds / 2.0 {
+				if self.average {
+					sum.times(1.0 + 0.5 * self.once_in(2.0));
+				} else if self.luck.draw(Chance::Bloodstone, sum) < self.odds / 2.0 {
 					sum.times(1.5);
 				}
 			}
@@ -612,9 +984,16 @@ impl<'a> Table<'a> {
 		Some(())
 	}
 
-	/// The cards held in hand.
-	fn count_held<'c>(&self, held: impl Iterator<Item = &'c PlayingCard> + Clone, sum: &mut Sum) -> Option<()> {
+	/// The cards held in hand with so many `played`.
+	fn count_held<'c>(&self, held: impl Iterator<Item = &'c PlayingCard> + Clone, played: usize, sum: &mut Sum) -> Option<()> {
 		use Joker as J;
+		if let Some(stays) = &self.stays {
+			let stay = &stays[played];
+			sum.times(stay.times);
+			sum.mult += stay.mult * stay.after;
+			sum.paid += stay.paid;
+			return Some(());
+		}
 		// The last of the lowest cards.
 		let ranked = held.clone().enumerate().filter(|(_, c)| !c.is_stone());
 		let lowest = if self.looks { ranked.min_by_key(|&(i, c)| (c.rank, std::cmp::Reverse(i))).map(|l| l.0) } else { None };
@@ -630,15 +1009,16 @@ impl<'a> Table<'a> {
 				_ => false,
 			};
 			let workers = || self.workers.iter().flatten();
-			if self.odds > 0.0 && self.rich && self.face(c) && workers().any(|w| w.joker == J::ReservedParking) {
+			let parks = if self.odds > 0.0 && self.rich && self.face(c) { self.at_work(J::ReservedParking) } else { 0 };
+			if parks > 0 && !self.average {
 				return None;
 			}
 			// A debuffed card that a joker looks for adds nothing.
-			if c.core.debuff || !(steel || workers().any(counts)) {
+			if c.core.debuff || !(steel || parks > 0 || workers().any(counts)) {
 				continue;
 			}
-			let mimes = workers().filter(|w| w.joker == J::Mime).count();
-			for _ in 0..1 + usize::from(c.seal == Some(Seal::Red)) + mimes {
+			for _ in 0..1 + usize::from(c.seal == Some(Seal::Red)) + self.at_work(J::Mime) {
+				sum.paid += parks as f64 * self.once_in(2.0);
 				if steel {
 					sum.times(c.enhancement.h_x_mult());
 				}
@@ -727,6 +1107,7 @@ impl<'a> Table<'a> {
 			}
 			J::Acrobat => when(turn.hands == 0.0, Gain::Times(3.0)),
 			J::MysticSummit => when(turn.discards == 0.0, Gain::Mult(15.0)),
+			J::Misprint if self.average => Gain::Mult(11.5),
 			J::Misprint => Gain::Mult((self.luck.draw(Chance::Misprint, sum) * 24.0).floor()),
 			J::Banner => when(turn.discards > 0.0, Gain::Chips(turn.discards * 30.0)),
 			J::Stuntman => Gain::Chips(250.0),
@@ -736,16 +1117,22 @@ impl<'a> Table<'a> {
 			J::BlueJoker => Gain::Chips(2.0 * g.areas.deck.len() as f64),
 			J::Erosion => {
 				let rest = g.areas.deck.len() + g.areas.play.len() + g.areas.discard.len();
-				let all = rest + turn.cards.len() + turn.held.clone().count();
-				let missing = g.run.starting_deck_size - all as f64;
+				// On average the cards come from anywhere, and what The Hook takes is still in the deck.
+				let shown = if self.average { g.areas.hand.cards.len() } else { turn.cards.len() + turn.held.clone().count() };
+				let missing = g.run.starting_deck_size - (rest + shown) as f64;
 				when(missing > 0.0, Gain::Mult(4.0 * missing))
 			}
 			J::Bull => when(turn.money > 0.0, Gain::Chips(2.0 * turn.money)),
-			J::Blackboard => {
-				let smeared = self.flags.smeared;
-				let black = |c: &PlayingCard| [Suit::Clubs, Suit::Spades].iter().any(|&s| c.is_suit(s, SuitTest::Flush, smeared));
-				when(turn.held.clone().all(black), Gain::Times(3.0))
-			}
+			J::Blackboard => match &self.blacks {
+				// All that are at work look at the same cards: each brings its share of what they come to together.
+				Some(blacks) => {
+					let n = self.at_work(J::Blackboard) as i32;
+					// Those that are played and do not score went along.
+					let all = 1.0 + (3f64.powi(n) - 1.0) * blacks[turn.scoring.count_ones() as usize];
+					Gain::Times(all.powf(1.0 / f64::from(n)))
+				}
+				None => when(turn.held.clone().all(|c| black(c, self.flags.smeared)), Gain::Times(3.0)),
+			},
 			J::Stencil => when(g.areas.joker_room(), Gain::Times(n.x_mult)),
 			J::FortuneTeller => when(g.history.consumable_usage_tarot > 0.0, Gain::Mult(g.history.consumable_usage_tarot)),
 			J::GrosMichel => Gain::Mult(15.0),
@@ -774,11 +1161,11 @@ impl<'a> Table<'a> {
 	}
 
 	/// Whether the scoring cards are of all four suits, Wild cards where the others leave a gap.
-	fn all_suits(&self, cards: &[PlayingCard], scoring: u32) -> bool {
+	fn all_suits<C: Borrow<PlayingCard>>(&self, cards: &[C], scoring: u32) -> bool {
 		let mut seen = [false; 4];
 		for wild in [false, true] {
 			let test = if wild { SuitTest::Scoring } else { SuitTest::IgnoreDebuff };
-			for c in bits(scoring).map(|i| &cards[i]).filter(|c| (c.enhancement == Enhancement::Wild) == wild) {
+			for c in bits(scoring).map(|i| cards[i].borrow()).filter(|c| (c.enhancement == Enhancement::Wild) == wild) {
 				let free = |s: &&Suit| c.is_suit(**s, test, self.flags.smeared) && !seen[**s as usize];
 				if let Some(&s) = [Suit::Hearts, Suit::Diamonds, Suit::Spades, Suit::Clubs].iter().find(free) {
 					seen[s as usize] = true;
@@ -789,9 +1176,9 @@ impl<'a> Table<'a> {
 	}
 
 	/// Whether a Club scores and a card of another suit, Wild cards where the others leave a gap.
-	fn club_and_other(&self, cards: &[PlayingCard], scoring: u32) -> bool {
+	fn club_and_other<C: Borrow<PlayingCard>>(&self, cards: &[C], scoring: u32) -> bool {
 		let mut seen = [false; 4];
-		let of = |wild: bool| bits(scoring).map(|i| &cards[i]).filter(move |c| (c.enhancement == Enhancement::Wild) == wild);
+		let of = |wild: bool| bits(scoring).map(|i| cards[i].borrow()).filter(move |c| (c.enhancement == Enhancement::Wild) == wild);
 		for c in of(false) {
 			for s in Suit::ALL {
 				seen[s as usize] |= c.is_suit(s, SuitTest::Scoring, self.flags.smeared);
@@ -940,6 +1327,145 @@ mod tests {
 		assert!(told * 10 > asked * 9, "{told} of {asked}");
 		let left: Vec<Joker> = ALL_JOKERS.into_iter().filter(|j| !seen.contains(j)).collect();
 		assert_eq!(left, [Joker::Matador]);
+	}
+
+	/// What each card does within what all such plays have in common is the play as a whole.
+	#[test]
+	fn a_play_is_what_its_parts_make_of_it() {
+		let (mut slate, mut told, mut off) = (Slate::default(), 0, 0);
+		let mut seen = std::collections::HashSet::new();
+		for (seed, g) in (30_000..42_000).filter_map(|seed| round(seed).map(|g| (seed, g))) {
+			let mut r = Xorshift::new(splitmix64(seed));
+			let table = Table::new(&g, &[], &g.rng, true).on_average(r.chance(0.5));
+			if !table.in_parts() {
+				continue;
+			}
+			let (hands, discards) = (g.round.hands_left, g.round.discards_left);
+			for _ in 0..3 {
+				let mask = choose(&g, &mut r);
+				let (played, held): (Vec<_>, Vec<_>) = g.areas.hand.cards.iter().enumerate().partition(|(i, _)| mask >> i & 1 == 1);
+				let [played, held] = [played, held].map(|cards| cards.into_iter().map(|x| x.1).collect::<Vec<&PlayingCard>>());
+				let Some(whole) = table.play(played.iter().copied(), held.iter().copied(), hands, discards, &mut slate) else { continue };
+				let made = hand_eval::evaluate(&played, table.flags);
+				let stones = played.iter().enumerate().filter(|(_, c)| c.is_stone()).fold(0, |m, (i, _)| m | 1 << i);
+				let scoring = u32::from(made.top.unwrap().mask) | stones;
+				let (mut each, mut paid, mut faces) = (Vec::new(), 0.0, false);
+				for (n, i) in bits(scoring).enumerate() {
+					let face = table.face(played[i]);
+					let (effect, pays) = table.effect(played[i], n == 0, face && !faces, hands, &mut slate).unwrap();
+					each.push(effect);
+					(paid, faces) = (paid + pays, faces || face);
+				}
+				let shell = table.shell(played.iter().copied(), made, scoring, paid, held.iter().copied(), hands, discards, &mut slate);
+				let (chips, mult) = shell.map_or((0.0, 0.0), |s| table.within(&s, &each));
+				let jokers = || g.areas.jokers.iter().map(|c| (c.kind, c.core.debuff)).collect::<Vec<_>>();
+				let near = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b.abs().max(1.0);
+				let same = near(chips, whole.chips) && near(mult, whole.mult);
+				assert!(same, "{seed} {:?} {:?}: {chips} x {mult}, not {} x {}", g.blind.kind, jokers(), whole.chips, whole.mult);
+				told += 1;
+				// The last bit can fall on the other side of a whole number.
+				off += usize::from((chips * mult).floor() != whole.score());
+				seen.extend(g.areas.jokers.iter().filter(|c| !c.core.debuff).filter_map(Card::joker));
+			}
+		}
+		assert!(told > 12_000 && off * 1000 < told, "{off} of {told}");
+		let left: Vec<Joker> = ALL_JOKERS.into_iter().filter(|j| !seen.contains(j)).collect();
+		assert_eq!(left, [Joker::Splash, Joker::Vampire, Joker::MidasMask]);
+	}
+
+	/// What cards that may be held do is what they do on average over all hands there can be.
+	#[test]
+	fn what_stays_in_hand_is_a_mean_over_hands() {
+		use Joker as J;
+		let sets: [&[Joker]; 6] = [&[], &[J::Baron, J::Mime], &[J::ShootTheMoon, J::Blueprint], &[J::RaisedFist], &[J::Blackboard], &[J::RaisedFist, J::Mime]];
+		let mut r = Xorshift::new(41);
+		for (k, jokers) in sets.into_iter().cycle().take(18).enumerate() {
+			let mut g = Game::new_run(&format!("STAY{k}"), Back::Red, sim::Stake::Gold);
+			// Blueprint copies its right neighbour.
+			jokers.iter().rev().for_each(|&j| g.inject(Inject::joker(j)));
+			g.areas.hand.limit.change([0.0, -2.0, 3.0][k % 3]);
+			for c in &mut g.areas.deck {
+				match r.below(14) {
+					0 => c.enhancement = Enhancement::Steel,
+					1 => c.enhancement = Enhancement::Stone,
+					2 => c.enhancement = Enhancement::Wild,
+					3 => c.seal = Some(Seal::Red),
+					4 => c.rank = Rank::King,
+					_ => {}
+				}
+			}
+			let cards = g.areas.deck.clone();
+			let table = Table::new(&g, &[], &g.rng, true).on_average(false).for_later();
+			let size = g.areas.hand.limit.limit as usize;
+			for played in [1, 2, 5] {
+				let (held, mut order) = (size - played, (0..cards.len()).collect::<Vec<_>>());
+				let (mut times, mut mult, mut blacks) = (0.0, 0.0, 0.0);
+				const HANDS: usize = 40_000;
+				for _ in 0..HANDS {
+					(0..held).for_each(|i| order.swap(i, i + r.below(cards.len() - i)));
+					let hand: Vec<PlayingCard> = order[..held].iter().map(|&i| cards[i]).collect();
+					// What they make of a mult when they are known, and what they add where none of them is steel.
+					let known = Table::new(&g, &[], &g.rng, true);
+					let count = |hand: &[PlayingCard], from: f64| {
+						let mut sum = known.sum(0.0, from, 0.0);
+						known.count_held(hand.iter(), played, &mut sum).unwrap();
+						sum.mult
+					};
+					times += count(&hand, 1.0) - count(&hand, 0.0);
+					blacks += f64::from(u8::from(hand.iter().filter(|c| !black(c, false)).count() <= LONGEST - played));
+					let mut plain = hand;
+					plain.iter_mut().filter(|c| c.enhancement == Enhancement::Steel).for_each(|c| c.enhancement = Enhancement::Base);
+					mult += count(&plain, 0.0);
+				}
+				let stay = &table.stays.as_ref().unwrap()[played];
+				let near = |told: f64, sum: f64| (told - sum / HANDS as f64).abs() < 0.04 * told.max(0.25);
+				assert!(near(stay.times, times) && near(stay.mult, mult), "{jokers:?} {played}: {} {} {} {}", stay.times, times, stay.mult, mult);
+				assert!(table.blacks.is_none_or(|told| near(told[played], blacks)), "{played}: {:?} {blacks}", table.blacks);
+			}
+		}
+	}
+
+	/// A play comes to what it does on average over all hands that can be left, those that Blackboard minds played along.
+	#[test]
+	fn a_play_is_rated_near_its_mean_over_hands() {
+		use Joker as J;
+		let sets: [(&[Joker], bool); 7] = [
+			(&[J::Baron, J::Mime, J::Half], true),
+			(&[J::ShootTheMoon], true),
+			(&[J::RaisedFist, J::Mime], true),
+			(&[J::Blackboard, J::Half], false),
+			(&[J::Blueprint, J::Blackboard], false),
+			(&[J::Blackboard, J::Half, J::Brainstorm], false),
+			(&[J::Half], true),
+		];
+		let mut r = Xorshift::new(43);
+		for (k, (jokers, steel)) in sets.into_iter().enumerate() {
+			let mut g = Game::new_run(&format!("MEAN{k}"), Back::Red, sim::Stake::Gold);
+			jokers.iter().for_each(|&j| g.inject(Inject::joker(j)));
+			g.flow.phase = Phase::Round;
+			for c in g.areas.deck.iter_mut().filter(|_| steel && r.below(6) == 0) {
+				c.enhancement = Enhancement::Steel;
+			}
+			let cards = g.areas.deck.clone();
+			let plain = |c: &&PlayingCard| c.enhancement == Enhancement::Base && c.has_rank(Rank::Five);
+			let played: Vec<PlayingCard> = cards.iter().filter(plain).take(2).copied().collect();
+			let mut others: Vec<PlayingCard> = cards.iter().filter(|c| played.iter().all(|p| p.core.id != c.core.id)).copied().collect();
+			let (known, mut slate) = (Table::new(&g, &[], &g.rng, true).on_average(true), Slate::default());
+			let table = Table::new(&g, &[], &g.rng, true).on_average(false).for_later();
+			let (mut sum, left) = (0.0, others.len());
+			const HANDS: usize = 40_000;
+			for _ in 0..HANDS {
+				(0..6).for_each(|i| others.swap(i, i + r.below(left - i)));
+				let along = others[..6].iter().filter(|c| !black(c, false)).count() <= LONGEST - played.len();
+				let stay = others[..6].iter().filter(|c| steel || !along || black(c, false));
+				let made = known.play(played.iter(), stay, 4.0, 3.0, &mut slate).unwrap();
+				sum += made.chips * made.mult;
+			}
+			let told = table.play(played.iter(), [].iter(), 4.0, 3.0, &mut slate).unwrap();
+			let (told, mean) = (told.chips * told.mult, sum / HANDS as f64);
+			// The cards played count among those that can be held, too.
+			assert!((told / mean - 1.0).abs() < 0.08, "{jokers:?}: {told} {mean}");
+		}
 	}
 
 	/// The jokers and the cards can be laid in another order than they are in.
