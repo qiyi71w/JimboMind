@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from own_client import bounded, decision, exact, look, same, table, vl
+from own_client import bounded, decision, exact, look, same, table, true_marks, vl
 
 from jimbomind.own.public_counts import _EXTRA, _edition
 
@@ -80,6 +80,14 @@ def test_a_copy_by_dna_is_marked_before_the_pillar_and_not_debuffed():
         play(c, sevens(c)[nth])
         bounded(c)
     exact(c)
+
+
+def test_a_copy_by_dna_is_marked_beside_a_twin_that_was_played_before():
+    c = table(7640000080002, [SEVEN, SEVEN], jokers=("dna",), boss="pillar")
+    mark(c, [1])
+    play(c, 0)
+    exact(c)
+    assert true_marks(c)[look(c.raw["hand"][sevens(c)[0]])] == 3
 
 
 @pytest.mark.parametrize("played", [0, 1])
