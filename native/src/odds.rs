@@ -1715,8 +1715,9 @@ fn at_worst(g: &Game) -> Option<Game> {
 }
 
 /// Hands the numbers of the cards in the copy `g` out again, in the order of their looks: what chance picks there by the
-/// numbers the game knows them by hangs no more on which is which. Of cards that look the same, those held go by their places,
-/// and the suit they came with tells them apart, by which the game sorts a hand, too.
+/// numbers the game knows them by hangs no more on which is which. Cards that look the same are told apart by the suit they came
+/// with, by which the game sorts a hand, too, then by how often they were played and how many hands had been when they were made,
+/// then by whether they are known; those held that are the same in all of it go by their places.
 pub(crate) fn renumber(g: &mut Game) {
 	let a = &mut g.areas;
 	let mut cards: Vec<_> = a.hand.cards.iter_mut().map(|c| (c.core.face_down, c))

@@ -2128,9 +2128,12 @@ impl Run {
 				Some(Kind::Tarot(Tarot::Judgement) | Kind::Spectral(Spectral::Soul | Spectral::Wraith))
 			)
 		};
-		// Where the pack cannot be skipped, room for Ankh can be the only way out of it.
+		// Where the pack cannot be skipped and no card of it be picked, room for Ankh can be the way out.
 		let ankh = |c: &AnyCard| c.as_card().is_some_and(|c| c.kind == Kind::Spectral(Spectral::Ankh));
-		let stranded = || !legal(Action::SkipPack) && !g.areas.joker_room() && g.areas.pack_cards.iter().any(ankh);
+		let stranded = || {
+			let cards = &g.areas.pack_cards;
+			!legal(Action::SkipPack) && cards.iter().any(ankh) && !(0..cards.len()).any(|i| legal(bare_pick(i)))
+		};
 		let buffoon = phase == Phase::Pack
 			&& (g.pack.open.is_some_and(|p| p.kind == PackKind::Buffoon) || g.areas.pack_cards.iter().any(makes_joker) || stranded());
 		let n = g.areas.jokers.len();
@@ -2432,7 +2435,7 @@ impl Run {
 			tell_round(g, round.turn, &mut view.global[SPARE..CARDS]);
 		}
 		if phase == Phase::Pack {
-			withhold(g, &luck, view);
+			withhold(g, view);
 		}
 		self.memo = std::mem::take(&mut desk.memo);
 	}
@@ -2444,24 +2447,46 @@ impl Run {
 }
 
 /// Takes back the acts of the `view` after which the pack that lies open in `g` could not be left any more, unless all of them
-/// are such. What they would have been done with stays on the table.
-fn withhold(g: &Game, luck: &PseudoRandom, view: &mut View) {
+/// are such. What they would have been done with stays on the table. Where chance has a say in it, as with the joker Ankh keeps,
+/// those stay that leave a way out most often.
+fn withhold(g: &Game, view: &mut View) {
 	// No card destroys more than five of the hand.
 	if g.areas.hand.cards.len() > 5 {
 		return;
 	}
 	let mut g = g.clone();
-	// Not the chance the run will meet.
-	g.rng.clone_from(luck);
-	let (kept, dead): (Vec<_>, Vec<_>) = view.acts.iter().copied().partition(|&(_, act)| leads_out(&g, act));
-	if kept.is_empty() {
+	// Chance counts only once the hand is gone.
+	let tries = if g.areas.hand.cards.is_empty() { 16 } else { 1 };
+	let mut ways = vec![0; view.acts.len()];
+	for k in 0..tries {
+		// Not the chance the run will meet.
+		g.rng = PseudoRandom::new_untraced(&format!("way{k}"));
+		for (n, &(_, act)) in ways.iter_mut().zip(&view.acts) {
+			*n += usize::from(leads_out(&g, act));
+		}
+	}
+	let most = ways.iter().copied().max().unwrap_or(0);
+	if most == 0 {
 		return;
 	}
-	view.acts = kept;
-	for (index, _) in dead {
-		// It is on a token: the one verb there is with a pack open is to skip it.
-		let k = usize::from(index) - VERBS;
-		view.tokens[k / 2].x[side(k % 2)].fill(0.0);
+	let View { tokens, acts, .. } = view;
+	let mut ways = ways.into_iter();
+	acts.retain(|&(index, _)| {
+		let kept = ways.next() == Some(most);
+		if !kept {
+			// It is on a token: the one verb there is with a pack open is to skip it.
+			let k = usize::from(index) - VERBS;
+			tokens[k / 2].x[side(k % 2)].fill(0.0);
+		}
+		kept
+	});
+}
+
+/// To pick the card `index` of a pack with no cards in hand.
+fn bare_pick(index: usize) -> Action {
+	Action::PickPackCard {
+		index: index as u8,
+		targets: CardMask::EMPTY,
 	}
 }
 
@@ -2481,8 +2506,8 @@ fn leads_out(g: &Game, act: Act) -> bool {
 	act.take(&mut after).is_ok() && can_leave(&after)
 }
 
-/// Whether the pack that lies open in `g` can be left. It cannot be skipped with no cards in hand, and none are drawn before it
-/// closes: the picks left must go to cards that ask for none, for which a joker or a consumable may have to make way.
+/// Whether the pack that lies open in `g` can be left. If it cannot be skipped there are no cards in hand, and none are drawn
+/// before it closes: the picks left must go to cards that ask for none, for which a joker or a consumable may have to be sold.
 fn can_leave(g: &Game) -> bool {
 	if g.check(Action::SkipPack).is_ok() {
 		return true;
@@ -2490,10 +2515,7 @@ fn can_leave(g: &Game) -> bool {
 	let a = &g.areas;
 	let makes_way = |c: &Card| c.core.edition != Some(Edition::Negative);
 	let crowded = !a.joker_room() && a.pack_cards.iter().filter_map(CardLike::as_card).any(|c| needs_joker_room(c.kind));
-	let picks = (0..a.pack_cards.len()).map(|i| Action::PickPackCard {
-		index: i as u8,
-		targets: CardMask::EMPTY,
-	});
+	let picks = (0..a.pack_cards.len()).map(bare_pick);
 	let jokers = a.jokers.iter().enumerate().filter(|(_, c)| crowded && makes_way(c));
 	let cramped = cramped(g);
 	let consumables = a.consumables.iter().enumerate().filter(|(_, c)| cramped && makes_way(c));
@@ -3997,6 +4019,32 @@ mod tests {
 				}
 				assert!(run.over.is_none(), "{card:?}");
 			}
+		}
+	}
+
+	/// While another card can be picked no sale is offered for Ankh: there is nothing to choose then.
+	#[test]
+	fn a_sale_for_ankh_is_offered_only_where_nothing_else_can_be_picked() {
+		let cards = [IMMOLATE, Consumable::Spectral(Spectral::Ankh), Consumable::Spectral(Spectral::Hex), AIMED[0]];
+		let mut run = opened(Booster::SpectralMega1, &cards, 5, &[], &[Joker::Joker; 5]);
+		run.act(usize::from(picks(&run, 0)[0].0), Again::default(), &player(), &mut Desk::default());
+		assert!(run.over.is_none() && run.game.flow.phase == Phase::Shop);
+	}
+
+	/// Ankh keeps any of the jokers: where the way out hangs on which, a pick that leaves one whatever comes goes first.
+	#[test]
+	fn a_way_out_of_a_pack_is_not_left_to_chance() {
+		let [a, b, _] = AIMED;
+		let cards = [Consumable::Spectral(Spectral::Ankh), Consumable::Spectral(Spectral::Wraith), a, b];
+		for free in 0..5 {
+			let mut run = opened(Booster::SpectralMega1, &cards, 0, &[], &[]);
+			for k in 0..5 {
+				let edition = (k == free).then_some(Edition::Negative);
+				run.game.inject(Inject::Joker { joker: Joker::Joker, edition, eternal: k != free });
+			}
+			run.look(&player(), &mut Desk::default());
+			assert!(run.game.areas.joker_room());
+			assert!(!picks(&run, 1).is_empty() && picks(&run, 0).is_empty(), "{free}");
 		}
 	}
 
