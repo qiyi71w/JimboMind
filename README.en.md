@@ -23,29 +23,31 @@ Gold Stake win rate of agent v2 in the simulator, as the average of the 15 decks
 
 | Mode | Games | Win rate | 95% lower bound | Weakest deck (Black) |
 | --- | ---: | ---: | ---: | ---: |
-| Plain | 45,000 | **86.37%** | 86.07% | 57.9% |
-| Thinking ahead when unsure | 4,590 | **88.28%** | 87.37% | 61.8% |
+| Plain | 45,000 | **86.28%** | 85.98% | 58.2% |
+| Thinking ahead when unsure (engine as released with v2) | 4,590 | **88.28%** | 87.37% | 61.8% |
+
+Both rows use the same weights, but different versions of the engine and different openings, so they cannot be subtracted from each other. The plain row was measured with the current engine. The other was measured with the engine released with v2 and has not been measured again with the current one.
 
 <details>
 <summary>Win rate of each deck</summary>
 
-| Deck | Blue | Yellow | Zodiac | Ghost | Magic | Red | Green | Checkered |
+| Deck | Blue | Yellow | Magic | Ghost | Zodiac | Red | Anaglyph | Checkered |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Plain | 95.2% | 94.0% | 91.9% | 91.8% | 91.3% | 89.4% | 88.3% | 88.0% |
-| Thinking | 96.1% | 96.4% | 93.1% | 93.1% | 91.8% | 95.1% | 86.6% | 90.2% |
+| Plain | 95.7% | 94.7% | 92.5% | 91.9% | 91.1% | 89.5% | 87.8% | 87.7% |
+| Thinking | 96.1% | 96.4% | 91.8% | 93.1% | 93.1% | 95.1% | 90.8% | 90.2% |
 
-| Deck | Abandoned | Anaglyph | Painted | Erratic | Plasma | Nebula | Black |
+| Deck | Green | Abandoned | Painted | Erratic | Plasma | Nebula | Black |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Plain | 87.4% | 87.2% | 85.6% | 85.6% | 82.1% | 79.8% | 57.9% |
-| Thinking | 88.2% | 90.8% | 87.3% | 89.5% | 82.4% | 81.7% | 61.8% |
+| Plain | 87.3% | 86.6% | 85.8% | 83.8% | 82.9% | 78.8% | 58.2% |
+| Thinking | 86.6% | 88.2% | 87.3% | 89.5% | 82.4% | 81.7% | 61.8% |
 
 3,000 games per deck in plain mode, 306 per deck when thinking ahead.
 
 </details>
 
-The seed range of this exam was not used for training or for choosing a version. Thinking ahead was tested only on the first 4,590 of these games; plain mode wins 86.19% of the same openings. On 14,400 other openings, with both in plain mode, v2 wins 10.5 percentage points more than v1.
+Each row has a seed range of its own, and neither was used for training or for choosing a version. On the 45,000 plain games the engine released with v2 wins and loses exactly the same games as the current one. On the 4,590 openings played with thinking ahead, that engine wins 86.19% in plain mode. On 14,400 other openings, with both in plain mode, v2 wins 10.5 percentage points more than v1.
 
-There were two further checks. In the first, things the player cannot see, such as the order of the deck, were changed to find out whether the agent's choice changed with them. In plain mode it never did in 847,152 changes. When thinking ahead it did in 10 of 63,221; the [record of checks](docs/agent.md#成绩) gives the cause and the control. In the second, the 73,724 commands of 150 games were replayed in the original Lua scripts, and the state after every step and the outcome of every game matched the simulator.
+There were two further checks. In the first, things the player cannot see, such as the order of the deck, were changed to find out whether the agent's choice changed with them. In plain mode it never did in 847,152 changes. When thinking ahead, the current engine's choice never did in 63,505 changes either; with the engine released with v2 it did in 10 of 63,221, and the [record of checks](docs/agent.md#成绩) gives the cause. In the second, the 73,724 commands of 150 games were replayed in the original Lua scripts, and the state after every step and the outcome of every game matched the simulator.
 
 > [!NOTE]
 > These numbers come from the agent's own exam program. It has not been through this repository's [formal evaluation](docs/formal.md) and has not played in the game client. The engine picks candidate plays for the network, and thinking ahead calls the network many times. The [glossary](GLOSSARY.md) counts both as inference aids, so neither row is a pure-model win rate.
