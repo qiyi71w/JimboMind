@@ -1719,12 +1719,22 @@ fn at_worst(g: &Game) -> Option<Game> {
 /// and the suit they came with tells them apart, by which the game sorts a hand, too.
 pub(crate) fn renumber(g: &mut Game) {
 	let a = &mut g.areas;
-	let mut cards: Vec<&mut PlayingCard> = a.hand.cards.iter_mut().chain(&mut a.deck).chain(&mut a.discard).chain(&mut a.play).collect();
-	let mut numbers: Vec<u32> = cards.iter().map(|c| c.core.id).collect();
+	let mut cards: Vec<_> = a.hand.cards.iter_mut().map(|c| (c.core.face_down, c))
+		.chain(a.deck.iter_mut().map(|c| (true, c)))
+		.chain(a.discard.iter_mut().map(|c| (c.wheel_flipped, c)))
+		.chain(a.play.iter_mut().map(|c| (false, c)))
+		.collect();
+	let mut numbers: Vec<u32> = cards.iter().map(|(_, c)| c.core.id).collect();
 	numbers.sort_unstable();
-	// The last bits of the looks are the number itself.
-	cards.sort_by_key(|c| (looks(c) >> 24, if c.is_stone() { 0 } else { 1 + c.orig_suit as u8 }));
-	cards.into_iter().zip(numbers).for_each(|(c, id)| c.core.id = id);
+	// Among otherwise equal copies, the known ones keep the first numbers wherever
+	// their unseen twins sit in the pool the simulator is about to deal anew.
+	cards.sort_by_key(|(hidden, c)| {
+		(looks(c) >> 24, if c.is_stone() { 0 } else { 1 + c.orig_suit as u8 }, c.times_played, c.core.hands_played_at_create.to_bits(), *hidden)
+	});
+	cards.into_iter().zip(numbers).for_each(|((_, c), id)| c.core.id = id);
+	// retarget samples deck, hand and discards as one sequence. Group the unseen
+	// discard slots and put the known ones in canonical order before redealing.
+	a.discard.sort_unstable_by_key(|c| (c.wheel_flipped, c.core.face_down, c.core.id));
 }
 
 /// The same for the cards held in `g`, by their places, where The Hook takes two of them: others may look them up by number.
@@ -3804,6 +3814,32 @@ mod tests {
 		let mut most = |g: &Game, seed: u64| InRound::new(seed, false).strongest(g, &mut w);
 		assert!((0..40).all(|seed| most(&other, seed) == most(&g, seed)));
 		assert!((0..40).any(|seed| most(&g, seed) != most(&g, 0)));
+	}
+
+	#[test]
+	fn seen_discard_keeps_number_when_its_unseen_twin_moves() {
+		let mut g = against(BlindKind::House, &[]);
+		let dark = g.areas.hand.cards[0];
+		let next = g.areas.deck.last_mut().unwrap();
+		(next.rank, next.suit, next.orig_suit) = (dark.rank, dark.suit, dark.orig_suit);
+		g.step(Action::Discard(CardMask::from_bits(1))).unwrap();
+		let shown = g.areas.hand.cards.iter().position(|c| !c.core.face_down).unwrap();
+		g.step(Action::Discard(CardMask::from_bits(1 << shown))).unwrap();
+		let d = &g.areas.discard;
+		assert_eq!(d.len(), 2);
+		assert!(d[0].wheel_flipped && !d[1].wheel_flipped);
+		assert_eq!(looks(&d[0]) >> 24, looks(&d[1]) >> 24);
+		let mut swapped = g.clone();
+		swapped.areas.discard.swap(0, 1);
+		let after = |g: &mut Game| {
+			renumber(g);
+			redeal(g, "duplicate");
+			(g.areas.discard[0].core.id, g.areas.deck.iter().map(|c| (c.rank, c.core.id)).collect::<Vec<_>>())
+		};
+		let (seen, deck) = after(&mut g);
+		let (other, cards) = after(&mut swapped);
+		assert_eq!(seen, other);
+		assert_eq!(deck, cards);
 	}
 
 	/// Numbers handed out anew do not hang on those before, not even between cards that look the same, nor on how the deck lies.
