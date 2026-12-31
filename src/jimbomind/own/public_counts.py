@@ -217,8 +217,8 @@ class Counts:
         return {k: x for k, x in told.items() if x is not None and x != []}
 
     @classmethod
-    def resume(cls, kept):
-        """The counts that kept() told of. ValueError if it cannot have told that."""
+    def resume(cls, kept, page):
+        """The counts that kept() told of. ValueError if it cannot have told that, or not of this page."""
         out = cls()
         try:
             _integer(kept["v"], "counts", VERSION, VERSION)
@@ -237,6 +237,11 @@ class Counts:
         # Fields nobody knows, rows twice or out of order.
         if out.kept() != kept:
             raise ValueError("invalid: counts")
+        groups = by_face(page)
+        for look, (estimate, least, most, now) in out.played.items():
+            unseen, gone, held = groups.get(look, ((), (), ()))
+            if not least <= estimate <= most <= len(unseen) + len(gone) + len(held) or now > min(most, len(gone)):
+                raise ValueError("invalid: counts")
         return out
 
     def see(self, page):

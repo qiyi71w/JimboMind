@@ -58,7 +58,7 @@ def register(last, m):
     if command is None:
         _demand(not turned, "turned")
         sent = _try("page", _supported, m["visible"])
-        counts = Counts() if kept is None else _try("counts", Counts.resume, kept)
+        counts = Counts() if kept is None else _try("counts", Counts.resume, kept, sent)
     else:
         _demand(last and last.game == m["game"] and m["n"] == last.n + 1, "order")
         _try("invalid", check_action, last.view, command)

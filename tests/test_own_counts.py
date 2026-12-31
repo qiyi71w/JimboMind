@@ -6,6 +6,7 @@ import pytest
 
 from own_client import bounded, decision, exact, look, same, table, true_marks, vl
 
+from jimbomind.own.pages import Refused, register
 from jimbomind.own.public_counts import _EXTRA, _edition
 
 SETS = dict(deja_vu=(2, 11), cryptid=(2, 15), hanged_man=(0, 12), strength=(0, 11), death=(0, 13), hermit=(0, 9), wheel=(0, 10),
@@ -102,6 +103,27 @@ def test_a_stone_laid_bare_does_not_take_the_place_of_its_twin(more):
     fives = [look(x) for x in c.raw["discard"]]
     assert fives[0][:3] == fives[1][:3] and fives[0][5] > fives[1][5]
     exact(c)
+
+
+@pytest.mark.parametrize("numbers", [[1, 1, 1, 2], [2, 1, 1, 1], [1, 2, 2, 1], [1, 1, 60, 1], [1, 1, 1, 0], None])
+def test_counts_that_cannot_be_those_of_the_page_are_not_taken(numbers):
+    c = table(7640000080021, [SEVEN, SEVEN])
+    play(c, 0)
+    kept = c.counts.kept()
+    [row] = [r for r in kept["played"] if r[0] == "m_mult" and r[1] == 7]
+    assert row[6:] == [1, 1, 1, 1]
+    if numbers == [1, 1, 1, 0]:
+        # Possible: it was played in an earlier round.
+        row[6:] = numbers
+        assert register(None, c.message(counts=kept)).counts.kept() == kept
+        return
+    if numbers:
+        row[6:] = numbers
+    else:
+        # Of cards that are nowhere.
+        row[5] = 995
+    with pytest.raises(Refused, match="counts"):
+        register(None, c.message(counts=kept))
 
 
 @pytest.mark.parametrize("played", [0, 1])
