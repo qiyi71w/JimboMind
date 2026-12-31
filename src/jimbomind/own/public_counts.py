@@ -156,8 +156,8 @@ def _looks(rows, size):
 
 def _changes(page, cards, name):
     """Midas Mask and Vampire give scoring cards a new enhancement or none, and with it a new ability: the mark is gone, even
-    where the card ends as it was. Returns the enhancements so given, by card, how often DNA copied a card before that, and the
-    cards Hiker added to, and which of them Hanging Chad had score again."""
+    where the card ends as it was. Returns the enhancements so given, by card, how often DNA copied a card before that, and how
+    much Hiker added to each card."""
     # Turned over, jokers act all the same, in an order nobody knows.
     jokers = [*(c for c in page["jokers"] if not c.get("unknown")), *page["hidden_jokers"]]
     acts = _acting(jokers)
@@ -165,12 +165,19 @@ def _changes(page, cards, name):
     blind = page["blind"]
     if not held & {"j_midas_mask", "j_vampire", "j_dna"} or not blind["disabled"] and (
             blind["name"] == "The Psychic" and len(cards) < 5 or name in blind["hands"] or blind["only_hand"] not in (None, name)):
-        return {}, 0, [], None
+        return {}, 0, {}
     given, copies = {}, 0
     scoring = _scoring(page, cards, name, held)
-    grown = [i for i in scoring if "j_hiker" in held and not cards[i]["debuff"]]
-    # Debuffed, the first card scores not even once, and no other takes its turn.
-    first = min(scoring) if "j_hanging_chad" in held and scoring and min(scoring) in grown else None
+    acting = Counter(key for key, _ in acts)
+    grown = {}
+    for i in scoring if acting["j_hiker"] else ():
+        c = cards[i]
+        # Debuffed, the first card scores not even once, and no other takes its turn.
+        if not c["debuff"]:
+            times = 1 + (c["seal"] == "Red") + acting["j_selzer"] + acting["j_dusk"] * (page["hands_left"] == 1)
+            times += acting["j_hack"] * (c.get("rank") in range(2, 6)) + 2 * acting["j_hanging_chad"] * (i == min(scoring))
+            times += acting["j_sock_and_buskin"] * ("j_pareidolia" in held or c.get("rank") in (11, 12, 13))
+            grown[i] = 5 * acting["j_hiker"] * times
     for i, c in enumerate(cards):
         key, drained = c["key"], False
         for joker, own in acts:
@@ -183,7 +190,7 @@ def _changes(page, cards, name):
             elif joker == "j_vampire" and key != "c_base" and not drained:
                 key, drained = "c_base", True
                 given[i] = key
-    return given, copies, grown, first
+    return given, copies, grown
 
 
 class Counts:
@@ -433,7 +440,7 @@ class Counts:
                 again = (2 * k * (row[0] - row[3]) + n - 1) // (2 * n)
                 row[:3] = [min(before[look], row[0] + k - again), max(row[1], row[3] + k), min(before[look], row[2] + k)]
             row[3] += k
-        given, copies, grown, first = _changes(page, shown, name)
+        given, copies, grown = _changes(page, shown, name)
         if copies:
             look = looks[0]
             now = now - Counter({look: copies})
@@ -443,15 +450,12 @@ class Counts:
         # What the cards played are now; the others are as they were. Hiker adds to those that score.
         became = sorted((now - (before - Counter(looks))).elements(), key=lambda look: -look[5])
         # A stone laid bare shows a rank and suit nobody knew: it is what the others leave.
-        for i in sorted(range(len(looks)), key=lambda i: (looks[i][0] == "m_stone" and i in given, i != first, -looks[i][5])):
+        for i in sorted(range(len(looks)), key=lambda i: (looks[i][0] == "m_stone" and i in given, -looks[i][5])):
             self._add(looks[i], [-1] * 4)
             key = given.get(i, looks[i][0])
             fits = [x for x in became if x[0] == key and x[1:5] == looks[i][1:5] and x[5] >= looks[i][5]]
-            new = next((x for x in fits if (x[5] > looks[i][5]) == (i in grown)), next(iter(fits), None))
-            if i == first:
-                # It scored three times at least; the smallest that much larger is its own.
-                new = next((x for x in reversed(fits) if x[5] >= looks[i][5] + 15), new)
-            if new:
+            # Among jokers turned over, whose order nobody knows, what Blueprint does may be off.
+            if new := next((x for x in fits if x[5] == looks[i][5] + grown.get(i, 0)), next(iter(fits), None)):
                 became.remove(new)
                 if i not in given:
                     self._add(new, [1] * 4)

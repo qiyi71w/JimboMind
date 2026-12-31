@@ -90,6 +90,20 @@ def test_a_copy_by_dna_is_marked_beside_a_twin_that_was_played_before():
     assert true_marks(c)[look(c.raw["hand"][sevens(c)[0]])] == 3
 
 
+@pytest.mark.parametrize("more", [(), ("hack",), ("selzer", "blueprint")])
+def test_a_stone_laid_bare_does_not_take_the_place_of_its_twin(more):
+    # Vampire takes its mark and shows it to be a five of clubs as well; Hanging Chad and Hiker leave it with the larger bonus.
+    c = table(7640000080020, [(2, 5, 6), (2, 5, 0)], jokers=("hanging_chad", "hiker", "vampire", *more))
+    for i in range(2):
+        c.raw["hand"][i]["ability"]["perma_bonus"] = 5
+    c.g.load_state(json.dumps(c.raw))
+    c.read()
+    c.step("play 3")
+    fives = [look(x) for x in c.raw["discard"]]
+    assert fives[0][:3] == fives[1][:3] and fives[0][5] > fives[1][5]
+    exact(c)
+
+
 @pytest.mark.parametrize("played", [0, 1])
 @pytest.mark.parametrize("name", ["death", "cryptid", "hanged_man", "strength"])
 def test_the_debuff_of_the_pillar_tells_which_of_two_alike_was_played(name, played):

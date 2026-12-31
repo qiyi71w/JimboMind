@@ -147,6 +147,6 @@ cp jimbomind-v2.pt ROOT/build/
 python package/build.py ROOT 01
 ```
 
-- 结果在 `ROOT/runs/01/jimbomind-v2-pilot1/<平台>/`，整个目录可以搬走。
+- 结果在 `ROOT/runs/01/jimbomind-v2-pilot1/<平台>/`，整个目录可以搬走。Linux 包里的引擎在构建机器上编译，不能在 glibc 更旧的系统上运行。
 - 源码必须来自一个提交：工作区没有改动，或者是 `git archive` 导出的目录，提交号随导出写入 `package/SOURCE`。两个平台用同一个提交，清单的 `source` 和 `engine` 应当相同。
 - 程序核对权重的 SHA-256，再用包自带的解释器导入包里的模块，清单里的版本、难度和引擎摘要取自这次导入。权重在服务启动时才加载。
