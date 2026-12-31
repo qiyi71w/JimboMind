@@ -21,6 +21,8 @@ use crate::odds::{
 };
 use crate::spoils::Spoils;
 
+mod live;
+
 /// The version of what a network is told and of what it answers with: the inputs, identities, areas and actions below, and the
 /// inputs of the in-round estimate. It goes up whenever one of them moves or comes to mean something else, also where their
 /// number stays the same: the weights of a checkpoint would still fit then, and nothing else would tell.
@@ -160,31 +162,44 @@ enum Act {
 }
 
 impl Act {
-	fn take(self, g: &mut Game) -> Result<(), ActionError> {
+	fn acting(self, g: &Game) -> Vec<Joker> {
+		if let Act::Game(action) = self { acting(g, action) } else { Vec::new() }
+	}
+
+	/// The first committing action, after any rearrangement needed for the targets.
+	fn first(self, g: &Game) -> (Option<Action>, Action) {
 		match self {
-			Act::Game(a) => g.step(a),
+			Act::Game(a) => (None, a),
 			Act::Copy { pack, index, from, to } => {
 				// A selection has no place for cards past its last one, however large the hand is.
 				let last = (g.areas.hand.cards.len().min(CardMask::CAPACITY) - 1) as u8;
-				if to != last {
-					g.step(Action::MoveHand { from: to, to: last })?;
-				}
+				let movement = (to != last).then_some(Action::MoveHand { from: to, to: last });
 				let from = if from > to { from - 1 } else { from };
 				let mut targets = CardMask::EMPTY;
 				targets.insert(usize::from(from));
 				targets.insert(usize::from(last));
-				g.step(if pack {
+				let action = if pack {
 					Action::PickPackCard { index, targets }
 				} else {
 					Action::UseConsumable { index, targets }
-				})
+				};
+				(movement, action)
 			}
-			Act::Swap { joker, then } => {
-				g.step(Action::SellJoker(joker))?;
-				g.step(then)
-			}
-			Act::Move(m) => g.step(m.action()),
+			Act::Swap { joker, .. } => (None, Action::SellJoker(joker)),
+			Act::Move(m) => (None, m.action()),
 		}
+	}
+
+	fn take(self, g: &mut Game) -> Result<(), ActionError> {
+		let (movement, action) = self.first(g);
+		if let Some(movement) = movement {
+			g.step(movement)?;
+		}
+		g.step(action)?;
+		if let Act::Swap { then, .. } = self {
+			g.step(then)?;
+		}
+		Ok(())
 	}
 }
 
@@ -1998,7 +2013,7 @@ impl Run {
 		let jokers = |g: &Game| g.areas.jokers.iter().map(|c| c.core.id).collect::<Vec<_>>();
 		let before = jokers(&self.game);
 		// Those that copy others copy what acts now.
-		let acts = if let Act::Game(action) = act { acting(&self.game, action) } else { Vec::new() };
+		let acts = act.acting(&self.game);
 		let posed = pose(&mut self.game, &acts).is_some();
 		let done = act.take(&mut self.game);
 		debug_assert!(done.is_ok(), "{act:?}: {done:?}");
@@ -2018,14 +2033,19 @@ impl Run {
 
 	/// Against Verdant Leaf, sells the joker it takes to end the debuff of all cards, if that helps.
 	fn shed(&mut self, player: &Player, desk: &mut Desk) {
-		if self.game.blind.active(BlindKind::FinalLeaf) {
-			let g = &self.game;
-			let luck = PseudoRandom::new_untraced("look");
-			let (_, sale, _) = against(g, BlindKind::FinalLeaf, 0, &upcoming(g), player, desk, &luck, &|_| None);
-			if let Some(k) = sale {
-				let _ = self.game.step(Action::SellJoker(k as u8));
-			}
+		if let Some(sale) = self.leaf_sale(player, desk) {
+			let _ = self.game.step(sale);
 		}
+	}
+
+	fn leaf_sale(&self, player: &Player, desk: &mut Desk) -> Option<Action> {
+		let g = &self.game;
+		if !g.blind.active(BlindKind::FinalLeaf) {
+			return None;
+		}
+		let luck = PseudoRandom::new_untraced("look");
+		let (_, sale, _) = against(g, BlindKind::FinalLeaf, 0, &upcoming(g), player, desk, &luck, &|_| None);
+		sale.map(|k| Action::SellJoker(k as u8))
 	}
 
 	/// Plays on to the next decision that offers a choice, or to the end of the run.
@@ -2912,6 +2932,74 @@ mod tests {
 			dollar: 0.004,
 			effort: None,
 		}
+	}
+
+	#[test]
+	fn live_moves_refer_to_the_cards_after_each_rearrangement() {
+		let mut g = Game::new_run("TARGETS", Back::Red, Stake::Gold);
+		g.inject(Inject::Consumable { card: Consumable::Tarot(Tarot::Death), edition: None });
+		g.inject(Inject::joker(Joker::Cavendish));
+		g.inject(Inject::joker(Joker::Joker));
+		g.step(Action::SelectBlind).unwrap();
+		g.areas.hand.cards[0].enhancement = Enhancement::Glass;
+		let dump = g.to_dump();
+		let (run, decision) = Run::live(&dump.to_string(), Some("select"), 1, &player(), &mut Desk::default()).unwrap();
+		let decision: serde_json::Value = serde_json::from_str(&decision).unwrap();
+		let mut copies = 0;
+		for candidate in decision["candidates"].as_array().unwrap() {
+			let index = candidate["index"].as_u64().unwrap() as usize;
+			let mut trial = Game::from_dump(&dump).unwrap();
+			let (last, moves) = candidate["steps"].as_array().unwrap().split_last().unwrap();
+			for command in moves {
+				let movement = command.as_str().unwrap().parse().unwrap();
+				assert!(matches!(movement, Action::MoveHand { .. } | Action::MoveJoker { .. }));
+				trial.step(movement).unwrap();
+			}
+			let action = last.as_str().unwrap().parse().unwrap();
+			trial.check(action).unwrap();
+			let ids = |g: &Game, mask: CardMask| mask.indices().map(|i| g.areas.hand.cards[i].core.id).collect::<Vec<_>>();
+			match (run.chosen(index).0, action) {
+				(Act::Copy { from, to, .. }, Action::UseConsumable { targets, .. }) => {
+					let hand = &run.game.areas.hand.cards;
+					assert_eq!(ids(&trial, targets), [hand[from as usize].core.id, hand[to as usize].core.id]);
+					copies += 1;
+				}
+				(Act::Move(m), Action::Play(mask) | Action::Discard(mask)) => {
+					let mut before = ids(&run.game, CardMask::from_bits(m.mask));
+					let mut after = ids(&trial, mask);
+					before.sort_unstable();
+					after.sort_unstable();
+					assert_eq!(before, after);
+				}
+				(Act::Game(a), _) => assert_eq!(a, action),
+				_ => panic!("unexpected command {action}"),
+			}
+		}
+		assert!(copies > 0);
+	}
+
+	#[test]
+	fn live_advice_stops_before_cash_out_and_before_a_swap_purchase() {
+		let (player, mut desk) = (player(), Desk::default());
+		let mut g = Game::new_run("BOUNDARY", Back::Red, Stake::Gold);
+		g.step(Action::SelectBlind).unwrap();
+		g.blind.chips = 1.0;
+		g.step(Action::Play(CardMask::first(1))).unwrap();
+		let (run, decision) = Run::live(&g.to_dump().to_string(), Some("play 1"), 1, &player, &mut desk).unwrap();
+		let decision: serde_json::Value = serde_json::from_str(&decision).unwrap();
+		assert_eq!(run.game.flow.phase, Phase::RoundEval);
+		assert_eq!(decision["candidates"][0]["steps"], serde_json::json!(["cash_out"]));
+		assert_eq!(decision["history"], false);
+
+		let mut g = shop("DEAR").game;
+		g.inject(Inject::joker(Joker::Cavendish));
+		g.areas.shop_jokers[0] = AnyCard::Card(g.areas.jokers.pop().unwrap());
+		g.inject(Inject::joker(Joker::Egg));
+		g.areas.limits.jokers.limit = 1.0;
+		let (_, decision) = Run::live(&g.to_dump().to_string(), Some("reroll"), 1, &player, &mut desk).unwrap();
+		let decision: serde_json::Value = serde_json::from_str(&decision).unwrap();
+		let swap = decision["candidates"].as_array().unwrap().iter().find(|c| c["reread"] == true).unwrap();
+		assert_eq!(swap["steps"], serde_json::json!(["sell_joker 0"]));
 	}
 
 	/// Plays random choices with a build strong and rich enough to see several antes.

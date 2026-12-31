@@ -1,0 +1,302 @@
+"""The public counts on small tables whose answer is certain, for what games hardly ever show."""
+
+import json
+
+import pytest
+
+from own_client import bounded, decision, exact, look, same, table, vl
+
+from jimbomind.own.public_counts import _EXTRA, _edition
+
+SETS = dict(deja_vu=(2, 11), cryptid=(2, 15), hanged_man=(0, 12), strength=(0, 11), death=(0, 13), hermit=(0, 9), wheel=(0, 10),
+            familiar=(2, 0), ectoplasm=(2, 8))
+KING, QUEEN = ("m_glass", 13, "Spades", "", "", 0), ("m_steel", 12, "Hearts", "", "", 0)
+SEVEN = (1, 7, 2)
+
+
+def hold(client, name):
+    client.g.inject("inject_cons {} {} 0".format(*SETS[name]))
+    client.read()
+
+
+def give(client, name, slots):
+    hold(client, name)
+    client.step(f"use {len(client.raw['consumables']) - 1} {sum(1 << i for i in slots)}")
+
+
+def sevens(client):
+    return [i for i, c in enumerate(client.raw["hand"]) if c["rank"] == 7 and c["key"] == "m_mult"]
+
+
+def play(client, slot):
+    client.step(f"play {1 << slot}")
+
+
+def mark(client, slots):
+    """Played before this round, and shown by The Pillar."""
+    s = client.raw
+    for i in slots:
+        s["hand"][i]["ability"]["played_this_ante"] = True
+        s["hand"][i]["debuff"] = s["blind"]["name"] == "The Pillar"
+    client.g.load_state(json.dumps(s))
+    client.read()
+
+
+def marks_fit(client):
+    """The very cards in hand that were played have the mark, not only as many of their look."""
+    ours = json.loads(client.page.table)["hand"]
+    assert [c["ability"]["played_this_ante"] for c in ours] == [c["ability"]["played_this_ante"] for c in client.raw["hand"]]
+
+
+@pytest.mark.parametrize("name", ["hanged_man", "cryptid", "strength", "death", "deja_vu"])
+def test_the_twin_in_hand_of_a_card_played_is_not_marked(name):
+    c = table(7640000080000, [SEVEN, SEVEN, (2, 9, 0)])
+    play(c, 0)
+    k = sevens(c)[0]
+    give(c, name, [k] if name != "death" else sorted([k, next(i for i in range(8) if i != k)]))
+    exact(c)
+    same(c)
+
+
+@pytest.mark.parametrize("boss", ["psychic", "eye", "mouth", "final_heart"])
+def test_loyalty_card_does_not_count_a_hand_that_is_not_allowed(boss):
+    c = table(7640000080001, [(0, 5, 0)], jokers=("loyalty_card",), boss=boss)
+    refused = 0
+    for code in ("play 1", "play 31", "play 3", "play 31"):
+        chips, stood = c.raw["chips"], c.raw["jokers"][0]["ability"]["loyalty_remaining"]
+        c.step(code)
+        refused += c.raw["chips"] == chips and c.raw["jokers"][0]["ability"]["loyalty_remaining"] == stood
+        ours, true = (s["jokers"][0]["ability"]["hands_played_at_create"] for s in (json.loads(c.page.table), c.raw))
+        assert (ours - true) % 6 == 0
+        same(c)
+    assert refused or boss == "final_heart"
+
+
+def test_a_copy_by_dna_is_marked_before_the_pillar_and_not_debuffed():
+    c = table(7640000080002, [SEVEN, SEVEN], jokers=("dna",), boss="pillar")
+    play(c, 0)
+    bounded(c)
+    for nth in (-1, 0):  # the copy, then the other
+        play(c, sevens(c)[nth])
+        bounded(c)
+    exact(c)
+
+
+@pytest.mark.parametrize("played", [0, 1])
+@pytest.mark.parametrize("name", ["death", "cryptid", "hanged_man", "strength"])
+def test_the_debuff_of_the_pillar_tells_which_of_two_alike_was_played(name, played):
+    c = table(7640000080005, [SEVEN, SEVEN], boss="pillar")
+    mark(c, [played])
+    give(c, name, [0, 1] if name == "death" else [0])
+    exact(c)
+    same(c)
+
+
+def test_a_card_played_gets_its_debuff_as_the_one_that_had_it_goes():
+    c = table(7640000080006, [SEVEN] * 3, boss="pillar")
+    mark(c, [0])
+    hold(c, "hanged_man")
+    play(c, 1)
+    c.step(f"use 0 {1 << next(i for i in sevens(c) if c.raw['hand'][i]['debuff'])}")
+    exact(c)
+    same(c)
+
+
+def test_which_of_three_alike_was_the_copy_shows_once_the_debuffs_are_gone_over():
+    c = table(7640000080007, [SEVEN] * 3, jokers=("dna",), boss="pillar")
+    hold(c, "hermit")
+    play(c, 0)
+    play(c, sevens(c)[-1])
+    bounded(c)
+    c.step("use 0 0")
+    exact(c)
+    same(c)
+
+
+def test_the_copy_and_not_the_twin_discarded_is_marked():
+    c = table(7640000080008, [SEVEN] * 2, jokers=("dna",), boss="pillar")
+    c.step("discard 1")
+    play(c, sevens(c)[0])
+    exact(c)
+    marks_fit(c)
+    same(c)
+
+
+def test_the_copy_stays_marked_when_one_debuffed_is_played_later():
+    c = table(7640000080011, [SEVEN] * 3, jokers=("dna",), boss="pillar")
+    mark(c, [0])
+
+    def at(debuffed):
+        return next(i for i in sevens(c) if c.raw["hand"][i]["debuff"] == debuffed)
+
+    c.step(f"discard {1 << at(False)}")
+    play(c, at(False))
+    play(c, at(True))
+    exact(c)
+    marks_fit(c)
+    same(c)
+
+
+def test_no_more_copies_were_played_than_there_are():
+    c = table(7640000080012, [SEVEN], jokers=("dna", "blueprint"), boss="pillar")
+    c.step("move_joker 1 0")
+    play(c, sevens(c)[0])
+    c.step(f"discard {1 << sevens(c)[0]}")
+    play(c, sevens(c)[0])
+    exact(c)
+    same(c)
+
+
+def test_one_that_was_marked_and_discarded_leaves_the_one_in_the_deck_alone():
+    c = table(7640000080010, [SEVEN] * 3, boss="pillar")
+    mark(c, [0])
+    s = c.raw
+    at = next(i for i in sevens(c) if i and not s["hand"][i]["debuff"])
+    s["hand"][at], s["deck"][0] = s["deck"][0], s["hand"][at]  # the far end of the deck
+    for x in s["hand"]:
+        x["facing"] = "front"
+    s["deck"][0]["facing"] = "back"
+    c.g.load_state(json.dumps(s))
+    c.read()
+    c.step(f"discard {1 << next(i for i in sevens(c) if c.raw['hand'][i]['debuff'])}")
+    play(c, sevens(c)[0])
+    exact(c)
+    assert not any(x["ability"]["played_this_ante"] for x in json.loads(c.page.table)["deck"] if x["key"] == "m_mult")
+    same(c)
+
+
+@pytest.mark.parametrize("boss", [None, "house"])
+def test_familiar_makes_again_the_very_card_it_destroyed(boss):
+    """The Queen went and came; the King that was played stays."""
+    for index in range(7640000081000, 7640000091000):
+        c = table(index, [(0, 13, 4), (1, 12, 5)], boss=boss)
+        looks = [look(x) for x in c.raw["hand"]]
+        for page in (c.page, c.whole):
+            page.counts.played = {KING: [1, 1, 1, 0]}
+        mark(c, [looks.index(KING)])
+        queen = c.raw["hand"][looks.index(QUEEN)]["sort_id"]
+        give(c, "familiar", [])
+        if queen not in {x["sort_id"] for x in c.raw["hand"]} and QUEEN in map(look, c.raw["hand"]):
+            return exact(c)
+    raise AssertionError("never happened")
+
+
+def test_the_card_the_hook_leaves_to_trading_card_is_the_twin_of_one_played():
+    c = table(7640000080009, [SEVEN] * 2, jokers=("trading",), boss="hook")
+    s = c.raw
+    s["deck"] += s["hand"][6:]
+    s["hand"] = s["hand"][:6]
+    s["hand"][1], s["hand"][5] = s["hand"][5], s["hand"][1]
+    c.g.load_state(json.dumps(s))
+    c.read()
+    c.step("play 31")
+    exact(c)
+
+
+def test_a_seal_does_not_turn_over_a_card_that_lies_face_down():
+    c = table(7640000080004, [SEVEN], boss="house")
+    for _ in range(2):
+        hold(c, "deja_vu")
+        code = f"use {len(c.raw['consumables']) - 1} 1"
+        assert c.turned(code) == []
+        c.step(code)
+        exact(c)
+        same(c)
+
+
+def told(client):
+    return client.page.view["hidden_jokers"]
+
+
+def kept(client):
+    """No joker and no edition is lost or made up."""
+    for k in ("key", "edition"):
+        assert sorted(str(j[k]) for j in told(client)) == sorted(str(j[k]) for j in vl.project(client.raw)["hidden_jokers"])
+
+
+def test_the_page_does_not_tell_which_joker_face_down_got_an_edition():
+    pages, got = {}, set()
+    for index in range(7640000092000, 7640000092400):
+        c = table(index, [], jokers=("joker", "mime", "egg"), boss="final_acorn")
+        give(c, "wheel", [])
+        for j in c.raw["jokers"]:
+            if j["edition"]:
+                got.add(j["key"])
+                pages.setdefault(j["edition"], set()).add(json.dumps(told(c), sort_keys=True))
+                card = next(x for x in vl.project(c.raw)["hidden_jokers"] if x["edition"])
+                extra, discount = _EXTRA[j["edition"]], c.page.view["discount_percent"]
+                assert _edition(_edition(card, None, -extra, discount), j["edition"], extra, discount) == card
+                decision(c.page.table, c.previous)
+    assert len(got) == 3 and all(len(p) == 1 for p in pages.values())
+
+
+@pytest.mark.parametrize("jokers, ways", [(("joker", "mime", "egg"), 6), (("joker", "joker", "mime"), 3)])
+def test_nor_do_two_such_editions_one_after_the_other(jokers, ways):
+    pages, got = {}, set()
+    for index in range(7640000093000, 7640000093600):
+        c = table(index, [], jokers=jokers, boss="final_acorn")
+        order = []
+        for _ in range(2):
+            had = {j["sort_id"] for j in c.raw["jokers"] if j["edition"]}
+            give(c, "wheel", [])
+            kept(c)
+            order += [(j["key"], j["edition"]) for j in c.raw["jokers"] if j["edition"] and j["sort_id"] not in had]
+        if len(order) == 2:
+            got.add(tuple(k for k, _ in order))
+            pages.setdefault(tuple(sorted(e for _, e in order)), set()).add(json.dumps(told(c), sort_keys=True))
+            decision(c.page.table, c.previous)
+    assert len(got) == ways and all(len(p) == 1 for p in pages.values())
+
+
+def test_a_joker_that_goes_takes_its_own_edition_with_it():
+    seen = set()
+    for index in range(7640000097000, 7640000097400):
+        c = table(index, [], jokers=("selzer", "stuntman", "joker"), boss="final_acorn")
+        s = c.raw
+        next(j for j in s["jokers"] if j["key"] == "j_selzer")["ability"]["extra"] = 1
+        c.g.load_state(json.dumps(s))
+        c.read()
+        give(c, "wheel", [])
+        seen.update(j["key"] for j in c.raw["jokers"] if j["edition"])
+        c.step("play 1")
+        assert len(c.raw["jokers"]) == 2
+        kept(c)
+        decision(c.page.table, c.previous)
+    assert len(seen) == 3
+
+
+def expire(client, key):
+    """The perishable joker has perished, and is debuffed."""
+    s = client.raw
+    j = next(j for j in s["jokers"] if j["key"] == key)
+    j["ability"].update(perishable=True, perish_tally=0)
+    j.update(debuff=True, added_to_deck=False)
+    client.g.load_state(json.dumps(s))
+    client.read()
+
+
+def test_foil_on_one_debuffed_and_then_negative_with_a_place_more_settle_both():
+    seen = 0
+    for index in range(7640000098000, 7640000098400):
+        c = table(index, [], jokers=("joker", "mime"), boss="final_acorn")
+        expire(c, "j_mime")
+        give(c, "wheel", [])
+        if any(j["key"] == "j_mime" and j["edition"] for j in c.raw["jokers"]):
+            give(c, "ectoplasm", [])
+            assert told(c) == vl.project(c.raw)["hidden_jokers"]
+            seen += 1
+            same(c)
+    assert seen > 5
+
+
+def test_a_place_more_tells_that_the_joker_not_debuffed_turned_negative():
+    seen = set()
+    for index in range(7640000096000, 7640000096040):
+        c = table(index, [], jokers=("mime", "joker"), boss="final_acorn")
+        expire(c, "j_joker")
+        give(c, "ectoplasm", [])
+        true = next(j["key"] for j in c.raw["jokers"] if j["edition"])
+        assert next(j["key"] for j in told(c) if j["edition"]) == true
+        seen.add(true)
+        same(c)
+    assert len(seen) == 2

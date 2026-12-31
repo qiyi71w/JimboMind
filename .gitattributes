@@ -1,0 +1,2 @@
+# `git archive` writes the commit into it, for package/build.py.
+package/SOURCE export-subst
