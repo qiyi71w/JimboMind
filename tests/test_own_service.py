@@ -101,7 +101,7 @@ def test_counts_that_were_never_handed_out_are_refused():
     kept = c.counts.kept()
     assert {"played", "loose", "op"} <= kept.keys() and pages.register(None, c.message(counts=kept)).counts.kept() == kept
     row = kept["played"][0]
-    for wrong in ({}, [], "", 1, dict(kept, v=2), dict(kept, more=1), dict(kept, played=[]), dict(kept, played=[row, row]), dict(kept, played=[row[:-1]]),
+    for wrong in ({}, [], "", 1, dict(kept, v=2), dict(kept, v=True), dict(kept, more=1), dict(kept, played=[]), dict(kept, played=[row, row]), dict(kept, played=[row[:-1]]),
                   dict(kept, played=[["c_none", *row[1:]]]), dict(kept, played=[[*row[:-1], -1]]), dict(kept, missed=None), dict(kept, op="jump"),
                   dict(kept, grew=[True]), dict(kept, choices=3)):
         assert refused(None, c.message(counts=wrong)) == "counts", wrong
@@ -211,6 +211,30 @@ def test_a_page_that_is_refused_leaves_none_to_ask_about(process):
     process.ask(c, visible=c.message()["visible"])
     m = process.read()
     assert (m["event"], m["code"]) == ("error", "invalid")
+    for unnamed in (dict(id=1e400), dict(point="\ud800")):
+        process.ask(c, **unnamed)
+        assert process.read() == dict(v=1, event="reject", code="invalid")
+    process.quit()
+
+
+@pytest.mark.parametrize("change, answer", [
+    (dict(v=None), dict(event="page-error", game="game", n=1, code="invalid")), (dict(v=2), dict(event="reject", game="game", n=1, code="protocol")),
+    (dict(n=1e400), dict(event="reject", code="invalid")), (dict(game="\ud800"), dict(event="reject", code="invalid")),
+])
+def test_a_page_sent_amiss_ends_the_one_before_it_all_the_same(process, change, answer):
+    c = table(7740000000010, [])
+    assert process.call(c.message())["event"] == "page"
+    process.ask(c, think=True)
+    assert [process.read()["event"] for _ in range(2)] == ["immediate", "thinking"]
+    m = dict(c.message(), n=1, command="discard 1") | change
+    process.send({k: x for k, x in m.items() if x is not None or k != "v"})
+    told = process.read()
+    while told["event"] == "update":
+        told = process.read()
+    assert (told["event"], told["reason"], told["action"]) == ("end", "superseded", None)
+    assert process.read() == dict(answer, v=1)
+    process.ask(c)
+    assert process.read()["code"] == "stale"
     process.quit()
 
 

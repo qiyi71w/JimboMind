@@ -214,6 +214,7 @@ class Counts:
         """The counts that kept() told of. ValueError if it cannot have told that."""
         out = cls()
         try:
+            _integer(kept["v"], "counts", VERSION, VERSION)
             out.choices = None if "choices" not in kept else _integer(kept["choices"], "counts", 1, 2)
             out.missed = _integer(kept["missed"], "counts")
             out.op = _optional(kept.get("op"), (*_PLAIN, *_SLOTS, "sort"), "counts")
@@ -226,7 +227,7 @@ class Counts:
                 out.grew = [_flag(x, "counts") for x in kept.get("grew", ())]
         except (KeyError, TypeError, AttributeError):
             raise ValueError("invalid: counts") from None
-        # Another version, fields nobody knows, rows twice or out of order.
+        # Fields nobody knows, rows twice or out of order.
         if out.kept() != kept:
             raise ValueError("invalid: counts")
         return out

@@ -25,8 +25,8 @@ SHA256 = "8b8206f8f4bdb519d3b7ea89da57dcb5052801a17a9a26edb33d6b521e11c5f3"
 MODULES = ("__init__", "own/__init__", "own/net", "own/pages", "own/public_counts", "own/thought", "own/value", "own/visible_live")
 ENTRY = ["runtime/python.exe" if WIN else "runtime/bin/python3.12", "-I", "-B", "-S", "service.py"]
 ASK = """import sys; sys.path[:0] = sys.argv[1:]
-import json, jimbomind_native as J, numpy, torch
-from jimbomind.own import pages, service
+import json, jimbomind_native as J, numpy, service, torch
+from jimbomind.own import pages
 print(json.dumps(dict(engine=J.DIGEST, inputs=J.INPUTS, torch=torch.__version__, numpy=numpy.__version__, stakes=list(pages.STAKES), protocol=service.PROTOCOL)))"""
 
 
@@ -92,7 +92,7 @@ def build(root, run):
         shutil.copy2(TREE / "src" / file, out / file)
     shutil.copy2(TREE / "src/jimbomind/own/service.py", out)
     # Of what the package itself loads.
-    told = json.loads(subprocess.check_output([str(out / ENTRY[0]), *ENTRY[1:-1], "-c", ASK, str(out), str(out / "site"), str(TREE / "src")], text=True))
+    told = json.loads(subprocess.check_output([str(out / ENTRY[0]), *ENTRY[1:-1], "-c", ASK, str(out), str(out / "site")], text=True))
     manifest = dict(package=NAME, protocol=told["protocol"], platform=kind, entry=ENTRY, python=platform.python_version(), extension=extension,
                     engine=told["engine"], inputs=told["inputs"], weights=WEIGHTS, sha256=SHA256, device="cpu", torch=told["torch"],
                     numpy=told["numpy"], threads=4, scope="standard rules, through ante 8", stakes=told["stakes"], source=commit)

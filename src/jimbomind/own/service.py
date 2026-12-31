@@ -95,6 +95,15 @@ def identifier(s):
     return isinstance(s, str) and 0 < len(s) <= 96 and s.isprintable()
 
 
+def address(req, op):
+    """What an answer to the message names, if all of it can be named."""
+    names, least = (("game", "n"), 0) if op == "page" else (("game", "point", "id"), 1)
+    key = {k: req[k] for k in names}
+    *words, number = key.values()
+    require(all(map(identifier, words)) and type(number) is int and least <= number < 2**53)
+    return key
+
+
 def validate(req, view):
     require(set(req) <= {"v", "op", "game", "point", "id", "page", "previous", "targets", "ready", "think", "budget_ms"})
     require(req["ready"] is True, "not_ready")
@@ -247,9 +256,13 @@ def serve(runtime, details):
                 req = json.loads(raw)
                 require(type(req) is dict)
                 op = req["op"]
-                if op in ("ask", "cancel"):
-                    key = {k: req[k] for k in ("game", "point", "id")}
-                    require(identifier(key["game"]) and identifier(key["point"]) and type(key["id"]) is int and 0 < key["id"] < 2**53)
+                if op == "page":
+                    # Whatever is wrong with it, the one before is no longer at hand.
+                    if active:
+                        active.end("superseded")
+                    last, page = page, None
+                if op in ("ask", "cancel", "page"):
+                    key = address(req, op)
                 require(type(req["v"]) is int and req["v"] == PROTOCOL, "protocol")
                 if op == "hello":
                     require(not agreed, "already_negotiated")
@@ -259,11 +272,7 @@ def serve(runtime, details):
                     continue
                 require(agreed, "handshake_required")
                 if op == "page":
-                    if active:
-                        active.end("superseded")
-                    last, page = page, None
-                    require(identifier(req["game"]) and type(req["n"]) is int and 0 <= req["n"] < 2**53)
-                    page = register(last, req, {k: req[k] for k in ("game", "n")})
+                    page = register(last, req, key)
                     continue
                 with LOCK:
                     if op == "quit":
@@ -283,7 +292,7 @@ def serve(runtime, details):
                         pool.submit(active.run, *runtime).add_done_callback(worker_done)
             except (KeyError, ValueError, TypeError, RecursionError) as e:
                 code = str(e) if str(e) in ("protocol", "capability", "handshake_required", "already_negotiated", "stale") else "invalid"
-                emit("reject", code=code, **key)
+                emit("page-error" if "n" in key and code == "invalid" else "reject", **key, code=code)
         if active:
             active.end("shutdown")
     emit("bye")
