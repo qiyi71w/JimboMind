@@ -2128,8 +2128,11 @@ impl Run {
 				Some(Kind::Tarot(Tarot::Judgement) | Kind::Spectral(Spectral::Soul | Spectral::Wraith))
 			)
 		};
+		// Where the pack cannot be skipped, room for Ankh can be the only way out of it.
+		let ankh = |c: &AnyCard| c.as_card().is_some_and(|c| c.kind == Kind::Spectral(Spectral::Ankh));
+		let stranded = || !legal(Action::SkipPack) && !g.areas.joker_room() && g.areas.pack_cards.iter().any(ankh);
 		let buffoon = phase == Phase::Pack
-			&& (g.pack.open.is_some_and(|p| p.kind == PackKind::Buffoon) || g.areas.pack_cards.iter().any(makes_joker));
+			&& (g.pack.open.is_some_and(|p| p.kind == PackKind::Buffoon) || g.areas.pack_cards.iter().any(makes_joker) || stranded());
 		let n = g.areas.jokers.len();
 		// Every card sold adds to what Campfire multiplies by, which can save a round in danger.
 		let burns = phase == Phase::Round && rated < OPEN && g.areas.jokers.iter().any(|c| c.is_active_joker(Joker::Campfire));
@@ -2428,6 +2431,9 @@ impl Run {
 		if let Some(round) = self.round.as_ref().filter(|_| phase == Phase::Round) {
 			tell_round(g, round.turn, &mut view.global[SPARE..CARDS]);
 		}
+		if phase == Phase::Pack {
+			withhold(g, &luck, view);
+		}
 		self.memo = std::mem::take(&mut desk.memo);
 	}
 
@@ -2435,6 +2441,74 @@ impl Run {
 	pub fn forget(&mut self) {
 		self.memo = Memo::default();
 	}
+}
+
+/// Takes back the acts of the `view` after which the pack that lies open in `g` could not be left any more, unless all of them
+/// are such. What they would have been done with stays on the table.
+fn withhold(g: &Game, luck: &PseudoRandom, view: &mut View) {
+	// No card destroys more than five of the hand.
+	if g.areas.hand.cards.len() > 5 {
+		return;
+	}
+	let mut g = g.clone();
+	// Not the chance the run will meet.
+	g.rng.clone_from(luck);
+	let (kept, dead): (Vec<_>, Vec<_>) = view.acts.iter().copied().partition(|&(_, act)| leads_out(&g, act));
+	if kept.is_empty() {
+		return;
+	}
+	view.acts = kept;
+	for (index, _) in dead {
+		// It is on a token: the one verb there is with a pack open is to skip it.
+		let k = usize::from(index) - VERBS;
+		view.tokens[k / 2].x[side(k % 2)].fill(0.0);
+	}
+}
+
+/// Whether the pack that lies open in `g` can still be left after `act`.
+fn leads_out(g: &Game, act: Act) -> bool {
+	let picks = match act {
+		Act::Game(Action::SkipPack) => return true,
+		Act::Game(action) | Act::Swap { then: action, .. } => matches!(action, Action::PickPackCard { .. }),
+		Act::Copy { pack, .. } => pack,
+		Act::Move(_) => false,
+	};
+	// The last pick closes the pack.
+	if picks && g.pack.choices.is_none_or(|n| n <= 1) {
+		return true;
+	}
+	let mut after = g.clone();
+	act.take(&mut after).is_ok() && can_leave(&after)
+}
+
+/// Whether the pack that lies open in `g` can be left. It cannot be skipped with no cards in hand, and none are drawn before it
+/// closes: the picks left must go to cards that ask for none, for which a joker or a consumable may have to make way.
+fn can_leave(g: &Game) -> bool {
+	if g.check(Action::SkipPack).is_ok() {
+		return true;
+	}
+	let a = &g.areas;
+	let makes_way = |c: &Card| c.core.edition != Some(Edition::Negative);
+	let crowded = !a.joker_room() && a.pack_cards.iter().filter_map(CardLike::as_card).any(|c| needs_joker_room(c.kind));
+	let picks = (0..a.pack_cards.len()).map(|i| Action::PickPackCard {
+		index: i as u8,
+		targets: CardMask::EMPTY,
+	});
+	let jokers = a.jokers.iter().enumerate().filter(|(_, c)| crowded && makes_way(c));
+	let cramped = cramped(g);
+	let consumables = a.consumables.iter().enumerate().filter(|(_, c)| cramped && makes_way(c));
+	picks
+		.chain(jokers.map(|(i, _)| Action::SellJoker(i as u8)))
+		.chain(consumables.map(|(i, _)| Action::SellConsumable(i as u8)))
+		.any(|action| g.check(action).is_ok() && leads_out(g, Act::Game(action)))
+}
+
+/// Whether a consumable of `kind` can only be used with room for another joker.
+fn needs_joker_room(kind: Kind) -> bool {
+	matches!(
+		kind,
+		Kind::Tarot(Tarot::Judgement) | Kind::Spectral(Spectral::Soul | Spectral::Wraith | Spectral::Ankh)
+	)
 }
 
 /// Whether the joker `c` costs rent at the end of the round, or is of no use after it.
@@ -3826,6 +3900,153 @@ mod tests {
 			run.act(usize::from(act.expect("offered").0), Again::default(), &player, &mut desk);
 		}
 		assert_eq!((run.game.flow.phase, cards(&run.game)), (Phase::Pack, before - 5));
+	}
+
+	/// A run with the pack `kind` open that shows `cards`, `hand` cards in hand, and some `held` consumables and jokers.
+	fn opened(kind: Booster, cards: &[Consumable], hand: usize, held: &[Consumable], jokers: &[Joker]) -> Run {
+		let (player, mut desk) = (player(), Desk::default());
+		let mut run = shop("PACK");
+		run.game.areas.shop_boosters[0].kind = Kind::Booster(kind);
+		run.look(&player, &mut desk);
+		let open = run.view.acts.iter().find(|(_, a)| matches!(a, Act::Game(Action::OpenBooster(0))));
+		run.act(usize::from(open.expect("offered").0), Again::default(), &player, &mut desk);
+		let hold = |g: &mut Game, card: Consumable| g.inject(Inject::Consumable { card, edition: None });
+		let g = &mut run.game;
+		g.areas.hand.cards.truncate(hand);
+		g.areas.pack_cards.clear();
+		for &card in cards {
+			hold(g, card);
+			let card = g.areas.consumables.pop().unwrap();
+			g.areas.pack_cards.push(AnyCard::Card(card));
+		}
+		held.iter().for_each(|&card| hold(g, card));
+		jokers.iter().for_each(|&j| g.inject(Inject::joker(j)));
+		run.look(&player, &mut desk);
+		run
+	}
+
+	/// The acts on offer that pick the pack's card `index`.
+	fn picks(run: &Run, index: u8) -> Vec<(u16, Act)> {
+		let on = |a: &Action| matches!(a, Action::PickPackCard { index: i, .. } if *i == index);
+		let picks = |act: &Act| match act {
+			Act::Game(a) | Act::Swap { then: a, .. } => on(a),
+			Act::Copy { pack, index: i, .. } => *pack && *i == index,
+			Act::Move(_) => false,
+		};
+		run.view.acts.iter().filter(|(_, act)| picks(act)).copied().collect()
+	}
+
+	const IMMOLATE: Consumable = Consumable::Spectral(Spectral::Immolate);
+	const HANGED: Consumable = Consumable::Tarot(Tarot::HangedMan);
+	/// Each of them is used on cards in hand.
+	const AIMED: [Consumable; 3] = [
+		Consumable::Spectral(Spectral::Cryptid),
+		Consumable::Spectral(Spectral::Talisman),
+		Consumable::Spectral(Spectral::Trance),
+	];
+
+	/// A card that destroys the whole hand is not offered while another pick is due that no card is left for. It stays in sight,
+	/// and nothing else of the view moves.
+	#[test]
+	fn no_pick_leaves_a_pack_without_a_way_out() {
+		let mega = |cards: &[Consumable], hand: usize, jokers: &[Joker]| opened(Booster::SpectralMega1, cards, hand, &[], jokers);
+		let [a, b, c] = AIMED;
+		let run = mega(&[IMMOLATE, a, b, c], 5, &[]);
+		assert_eq!(run.game.pack.choices, Some(2));
+		assert!(picks(&run, 0).is_empty() && !picks(&run, 1).is_empty());
+		let shown: Vec<&Token> = run.view.tokens.iter().filter(|t| t.area == Place::Pack as u8).collect();
+		assert_eq!(shown.iter().map(|t| t.id).collect::<Vec<_>>(), [IMMOLATE, a, b, c].map(|c| identity(c.into())));
+		assert!(shown[0].x[TOLD..].iter().all(|&x| x == 0.0));
+		// One card is left in hand, or a pick that needs none.
+		assert!(!picks(&mega(&[IMMOLATE, a, b, c], 6, &[]), 0).is_empty());
+		let hole = Consumable::Spectral(Spectral::BlackHole);
+		assert!(!picks(&mega(&[IMMOLATE, a, b, hole], 5, &[]), 0).is_empty());
+		// It can be the last pick.
+		let mut run = mega(&[IMMOLATE, a, b, c], 5, &[]);
+		let (first, _) = picks(&run, 2)[0];
+		run.act(usize::from(first), Again::default(), &player(), &mut Desk::default());
+		assert_eq!((run.game.flow.phase, run.game.pack.choices), (Phase::Pack, Some(1)));
+		let (last, _) = picks(&run, 0)[0];
+		run.act(usize::from(last), Again::default(), &player(), &mut Desk::default());
+		assert!(run.over.is_none() && run.game.flow.phase == Phase::Shop);
+	}
+
+	/// A pick that needs room for a joker is a way out where one can be sold, and the run gets there.
+	#[test]
+	fn a_joker_sold_can_be_the_way_out_of_a_pack() {
+		let (player, mut desk) = (player(), Desk::default());
+		let [a, b, _] = AIMED;
+		for card in [Spectral::Wraith, Spectral::Ankh] {
+			for eternal in [false, true] {
+				let mut run = opened(Booster::SpectralMega1, &[IMMOLATE, a, b, Consumable::Spectral(card)], 5, &[], &[Joker::Joker; 5]);
+				if eternal {
+					run.game.areas.jokers.iter_mut().for_each(|c| c.ability.sticker = Some(Sticker::Eternal));
+					run.look(&player, &mut desk);
+				}
+				assert!(!run.game.areas.joker_room());
+				assert_eq!(picks(&run, 0).is_empty(), eternal, "{card:?}");
+				if eternal {
+					continue;
+				}
+				run.act(usize::from(picks(&run, 0)[0].0), Again::default(), &player, &mut desk);
+				assert!(run.game.areas.hand.cards.is_empty());
+				let sale = |run: &Run| run.view.acts.iter().find(|(_, a)| matches!(a, Act::Game(Action::SellJoker(_)))).copied();
+				while run.over.is_none() && run.game.flow.phase == Phase::Pack {
+					let (next, _) = picks(&run, 2).first().copied().or_else(|| sale(&run)).expect("a way on");
+					run.act(usize::from(next), Again::default(), &player, &mut desk);
+				}
+				assert!(run.over.is_none(), "{card:?}");
+			}
+		}
+	}
+
+	/// Nor does a consumable held, which leaves all picks due: one is enough to be stuck, and with two both need a card.
+	#[test]
+	fn no_consumable_held_leaves_a_pack_without_a_way_out() {
+		let used = |run: &Run| {
+			let used = |act: &Act| match act {
+				Act::Game(Action::UseConsumable { targets, .. }) => Some(targets.len()),
+				_ => None,
+			};
+			run.view.acts.iter().filter_map(|(_, act)| used(act)).collect::<Vec<_>>()
+		};
+		let [a, b, c] = AIMED;
+		let hole = Consumable::Spectral(Spectral::BlackHole);
+		let soul = Consumable::Spectral(Spectral::Soul);
+		let with = |kind: Booster, cards: &[Consumable], hand: usize, held: Consumable| used(&opened(kind, cards, hand, &[held], &[]));
+		let (one, two) = (Booster::SpectralNormal1, Booster::SpectralMega1);
+		assert!(with(one, &[a, b], 5, IMMOLATE).is_empty());
+		assert_eq!(with(one, &[a, b], 6, IMMOLATE), [0]);
+		assert_eq!(with(one, &[a, hole], 5, IMMOLATE), [0]);
+		assert!(with(two, &[a, b, c, hole], 5, IMMOLATE).is_empty());
+		assert_eq!(with(two, &[a, b, soul, hole], 5, IMMOLATE), [0]);
+		// The Hanged Man takes two at most, and may still take one of two.
+		assert!(with(one, &[a, b], 1, HANGED).is_empty());
+		let some = with(one, &[a, b], 2, HANGED);
+		assert!(!some.is_empty() && some.iter().all(|&n| n == 1), "{some:?}");
+		assert!(with(one, &[a, hole], 2, HANGED).contains(&2));
+	}
+
+	/// As the last pick both are offered whatever they leave in hand.
+	#[test]
+	fn the_last_pick_can_take_the_whole_hand() {
+		let [a, ..] = AIMED;
+		assert!(!picks(&opened(Booster::SpectralNormal1, &[IMMOLATE, a], 5, &[], &[]), 0).is_empty());
+		let whole = |act: &Act| matches!(act, Act::Game(Action::PickPackCard { targets, .. }) if targets.len() == 2);
+		let run = opened(Booster::ArcanaNormal1, &[HANGED, Consumable::Tarot(Tarot::Devil)], 2, &[], &[]);
+		assert!(picks(&run, 0).iter().any(|(_, act)| whole(act)));
+		let run = opened(Booster::ArcanaMega1, &[HANGED, Consumable::Tarot(Tarot::Devil)], 2, &[], &[]);
+		assert!(!picks(&run, 0).iter().any(|(_, act)| whole(act)));
+	}
+
+	/// With no way out at all what there is to do is offered as ever.
+	#[test]
+	fn a_pack_without_a_way_out_still_offers_what_there_is() {
+		let [a, b, c] = AIMED;
+		let hole = Consumable::Spectral(Spectral::BlackHole);
+		let run = opened(Booster::SpectralMega1, &[a, b, c, hole], 0, &[], &[]);
+		assert_eq!(run.view.acts.len(), 1);
+		assert!(!picks(&run, 3).is_empty());
 	}
 
 	/// Other deals show what a step brought by luck: the cards of a round, the shop after it, a new one, the cards of a pack.
