@@ -104,6 +104,7 @@ curl -LO https://github.com/qiyi71w/JimboMind/releases/download/v2/jimbomind-v2.
 | 内容 | 文档 |
 | --- | --- |
 | 智能体的成绩、权重、训练和限制 | [JimboMind 智能体](docs/agent.md) |
+| 只用 CPU 的推理包：消息、支持范围与构建 | [本地推理服务](docs/service.md) |
 | 安装与版本更新 | [安装与更新](docs/install.md) |
 | 评测方法、统计口径与命令 | [评测](docs/evaluation.md) |
 | 智能体可见的字段 | [可见局面](docs/visible-state.md) |

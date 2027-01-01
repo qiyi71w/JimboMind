@@ -3008,11 +3008,13 @@ impl InRound {
 		(out.into_iter().map(|m| Choice { grown: grown(&m, &mut w.scratch), m }).collect(), rated)
 	}
 
-	/// Makes the move `m`, one of the options, in `g`. Returns whether the game took it.
-	pub fn make(&mut self, g: &mut Game, m: &Move, w: &mut Work) -> bool {
+	/// Only the rearrangements of a move, on a copy, without counting a turn or recording it.
+	pub(crate) fn preview(&self, g: &mut Game, m: &Move, w: &mut Work) -> Action {
+		InRound::new(self.seed, false).prepare(g, m, w).0
+	}
+
+	fn prepare(&mut self, g: &mut Game, m: &Move, w: &mut Work) -> (Action, bool, Option<Position<'_>>) {
 		let luck = Luck::new(self.seed);
-		// The jokers go where this play wants them, and back.
-		let before: Vec<u32> = g.areas.jokers.iter().map(|c| c.core.id).collect();
 		if let Some(k) = usize::from(m.order).checked_sub(1) {
 			let orders = copying(g);
 			put_in_order(g, &orders[k]);
@@ -3033,7 +3035,14 @@ impl InRound {
 		}
 		self.turn += 1;
 		let order = if m.play { line_up(view, m.mask, &[], &luck, &mut w.scratch) } else { None };
-		let action = laid(g, m, order);
+		(laid(g, m, order), posed, position)
+	}
+
+	/// Makes the move `m`, one of the options, in `g`. Returns whether the game took it.
+	pub fn make(&mut self, g: &mut Game, m: &Move, w: &mut Work) -> bool {
+		// The jokers go where this play wants them, and back.
+		let before: Vec<u32> = g.areas.jokers.iter().map(|c| c.core.id).collect();
+		let (action, posed, position) = self.prepare(g, m, w);
 		let done = match position {
 			Some(p) => p.make(g, m, action),
 			None => g.step(action).map(|()| None),

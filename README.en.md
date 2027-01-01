@@ -106,6 +106,7 @@ The documentation is in Chinese.
 | Topic | Page |
 | --- | --- |
 | The agent's results, weights, training and limits | [JimboMind agent](docs/agent.md) |
+| The CPU-only package: messages, what it supports, building it | [Local service](docs/service.md) |
 | Installing and updating | [Installation](docs/install.md) |
 | Evaluation, statistics and all commands | [Evaluation](docs/evaluation.md) |
 | The fields an agent can see | [Visible state](docs/visible-state.md) |

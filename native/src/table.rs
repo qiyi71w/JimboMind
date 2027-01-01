@@ -272,6 +272,47 @@ impl Table {
 		Ok(table)
 	}
 
+	/// One decision on the table `dump`, made of a page by `jimbomind.own.visible_live.restore`, and as JSON the commands of each
+	/// action offered, also where there is only one. `previous`: the command that led there, if known. `sample` picks the deals
+	/// that a thought is held on.
+	#[staticmethod]
+	#[pyo3(signature = (dump, weights, threads, previous, sample))]
+	fn live(
+		py: Python<'_>,
+		dump: &str,
+		weights: PyReadonlyArray1<'_, f32>,
+		threads: i64,
+		previous: Option<&str>,
+		sample: u64,
+	) -> PyResult<(Table, String)> {
+		if !(1..=rayon::max_num_threads() as i64).contains(&threads) {
+			return Err(PyValueError::new_err("invalid thread count"));
+		}
+		let player = Player {
+			estimate: estimate(&weights)?,
+			dollar: 0.004,
+			effort: None,
+		};
+		let pool = ThreadPoolBuilder::new().num_threads(threads as usize).build().map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+		let (run, decision) = py
+			.detach(|| pool.install(|| DESK.with_borrow_mut(|desk| Run::live(dump, previous, sample, &player, desk))))
+			.map_err(PyValueError::new_err)?;
+		let idle = run.view.offered().next().is_none();
+		let table = Table {
+			decks: vec![run.game.setup.back],
+			seats: vec![Seat { run, game: 0, idle }],
+			player,
+			first: 0,
+			games: Some(0),
+			next: 0,
+			record: 0.0,
+			pause: false,
+			deals: 0,
+			threads: Arc::new(pool),
+		};
+		Ok((table, decision))
+	}
+
 	/// Changes the in-round player's estimate from the next decision on.
 	fn set_estimate(&mut self, weights: PyReadonlyArray1<'_, f32>) -> PyResult<()> {
 		self.player.estimate = estimate(&weights)?;

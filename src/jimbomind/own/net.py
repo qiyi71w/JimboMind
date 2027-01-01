@@ -20,7 +20,9 @@ class Shape:
 
 
 def send(x: Tensor, device: torch.device) -> Tensor:
-    """To the GPU without waiting for what it is at."""
+    """Keep host tensors in place; only CUDA transfers need pinned storage."""
+    if device.type == "cpu":
+        return x.to(device)
     return x.pin_memory().to(device, non_blocking=True)
 
 
