@@ -167,11 +167,30 @@ def test_a_copy_in_the_place_of_a_glass_card_that_broke(more):
         before = sum(len(c.raw[a]) for a in ("deck", "hand", "discard"))
         copies = 2 if more and [j["key"] for j in c.raw["jokers"]] == ["j_blueprint", "j_dna"] else 1
         play(c, slot)
-        broke += sum(len(c.raw[a]) for a in ("deck", "hand", "discard")) == before + copies - 1
+        gone = sum(len(c.raw[a]) for a in ("deck", "hand", "discard")) == before + copies - 1
+        broke += gone
         bounded(c)
-        if not more:
+        [row] = [x for k, x in c.counts.played.items() if k[:2] == ("m_glass", 9)]
+        assert row[3] <= (not gone)
+        if not more or gone and copies == 1:
             exact(c)
     assert 0 < broke < 24
+
+
+def test_which_of_two_was_played_this_round_stays_open_for_the_next_hand():
+    fives = [(2, 5, 6), (2, 5, 0), (2, 5, 0), (2, 5, 0)]
+    for names in (("hanging_chad", "hiker", "vampire", "hack", "blueprint"), ("vampire", "hiker", "blueprint", "hanging_chad", "hack"),
+                  ("vampire", "hiker", "hanging_chad", "blueprint", "hack")):
+        for bonus in (25, 30):
+            c = table(7640000080028, fives, jokers=names, boss="final_acorn")
+            for i, x in enumerate((0, 15, 25, 30)):
+                c.raw["hand"][i]["ability"]["perma_bonus"] = x
+            turned_over(c, *names)
+            c.step("play 3")
+            bounded(c)
+            slot = next(i for i, x in enumerate(c.raw["hand"]) if x["rank"] == 5 and x["ability"]["perma_bonus"] == bonus)
+            play(c, slot)
+            bounded(c)
 
 
 def test_counts_of_a_boss_defeated_are_gone():

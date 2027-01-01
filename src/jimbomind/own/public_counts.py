@@ -486,15 +486,18 @@ class Counts:
                 row[:3] = [min(before[look], row[0] + k - again), max(row[1], row[3] + k), min(before[look], row[2] + k)]
             row[3] += k
         given, copies, grown = _changes(page, shown, name)
-        marked = [copies] * 3
+        marked, broken = [copies] * 3, False
         if copies is None:
-            # A copy made before the card changed is one more that looks as the card did.
+            # A copy made before the card changed is one more that looks as the card did. DNA itself makes one of a card that
+            # nothing changes.
             look = looks[0]
             turned = given.get(0, look[0]) != look[0]
-            copies = max(now[look] - before[look] + (turned or grown[0](0, look[1]) > 0), 0)
+            least = 0 if given else sum(c["key"] == "j_dna" and not c["debuff"] for c in page["hidden_jokers"])
+            copies = max(now[look] - before[look] + (turned or grown[0](0, look[1]) > 0), least)
             # If the card only got again what it had, one made after that looks the same, without the mark; and a Glass Card may
             # have broken, and a copy lie in its place.
-            marked = [copies, 0 if given and not turned else copies, copies + (not given and look[0] == "m_glass" and now[look] == before[look] + copies)]
+            broken = not given and look[0] == "m_glass" and now[look] == before[look] + copies
+            marked = [copies, 0 if given and not turned else copies, copies + broken]
         if marked[2]:
             look = looks[0]
             now = now - Counter({look: copies})
@@ -508,13 +511,13 @@ class Counts:
         for i, new in ways[0]:
             self._add(looks[i], [-1] * 4)
             if new and i not in given:
-                self._add(new, [1] * 4)
+                self._add(new, [1, 1, 1, not broken])
                 self.fresh[new] += known and not shown[i]["debuff"]
-        # Where several ways fit, the truth may be any of them.
+        # Where several ways fit, the truth may be any of them, and only what all of them have was surely played this round.
         kept = [Counter(new for i, new in way if new and i not in given) for way in ways]
         for look in {look for way in kept for look in way} if len(kept) > 1 else ():
             those = [way[look] - kept[0][look] for way in kept]
-            self._add(look, [0, min(those), max(those), 0])
+            self._add(look, [0, min(those), max(those), min(those)])
 
     def _add(self, look, counts):
         row = self.played.setdefault(look, [0, 0, 0, 0])
