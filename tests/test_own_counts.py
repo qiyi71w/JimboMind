@@ -105,7 +105,62 @@ def test_a_stone_laid_bare_does_not_take_the_place_of_its_twin(more):
     exact(c)
 
 
-@pytest.mark.parametrize("numbers", [[1, 1, 1, 2], [2, 1, 1, 1], [1, 2, 2, 1], [1, 1, 60, 1], [1, 1, 1, 0], None])
+@pytest.mark.parametrize("order", [(0, 1, 2, 3), (3, 0, 1, 2), (0, 3, 1, 2), (1, 0, 2, 3)])
+def test_which_bonus_is_whose_shows_though_the_jokers_lie_face_down(order):
+    # Nobody knows what Blueprint copies, if anything; but only one way fits all the cards.
+    c = table(7640000080022, [(2, 5, 0), (2, 5, 6)], jokers=("hanging_chad", "hiker", "vampire", "blueprint"), boss="final_acorn")
+    names = ["j_hanging_chad", "j_hiker", "j_vampire", "j_blueprint"]
+    c.raw["jokers"].sort(key=lambda j: order.index(names.index(j["key"])))
+    c.raw["hand"][1]["ability"]["perma_bonus"] = 15
+    c.g.load_state(json.dumps(c.raw))
+    c.read()
+    assert all(j.get("unknown") for j in c.page.view["jokers"])
+    c.step("play 3")
+    exact(c)
+
+
+@pytest.mark.parametrize("first", ["j_dna", "j_vampire"])
+def test_whether_dna_copied_the_card_before_vampire_changed_it_shows(first):
+    c = table(7640000080025, [SEVEN], jokers=("dna", "vampire"), boss="final_acorn")
+    c.raw["jokers"].sort(key=lambda j: j["key"] != first)
+    c.g.load_state(json.dumps(c.raw))
+    c.read()
+    play(c, 0)
+    assert sum(true_marks(c).values()) == (first == "j_dna")
+    exact(c)
+
+
+def test_counts_of_a_boss_defeated_are_gone():
+    c = table(7640000080023, [SEVEN], boss="hook")
+    play(c, 0)
+    kept = c.counts.kept()
+    s = c.raw
+    s["blind"]["chips"] = 1
+    c.g.load_state(json.dumps(s))
+    c.read()
+    c.step("play 1")
+    assert c.raw["state"] == "ROUND_EVAL" and "played" not in c.counts.kept()
+    for row in kept["played"]:
+        row[9] = 0
+    with pytest.raises(Refused, match="counts"):
+        register(None, c.message(counts=dict(c.counts.kept(), played=kept["played"])))
+
+
+def test_what_is_made_of_wrong_counts_before_the_pillar_can_be_resumed():
+    c = table(7640000080024, [SEVEN, SEVEN], boss="pillar")
+    play(c, 0)
+    c.step(f"discard {1 << sevens(c)[0]}")
+    give(c, "hermit", [])
+    kept = c.counts.kept()
+    assert register(None, c.message(counts=kept)).counts.kept() == kept
+    [row] = [r for r in kept["played"] if r[0] == "m_mult" and r[1] == 7]
+    assert row[6:] == [1, 1, 1, 1]
+    row[6:] = [2, 2, 2, 2]
+    told = register(None, c.message(counts=kept)).counts.kept()
+    assert register(None, c.message(counts=told)).counts.kept() == told == c.counts.kept()
+
+
+@pytest.mark.parametrize("numbers", [[1, 1, 1, 2], [2, 2, 2, 2], [0, 0, 1, 1], [2, 1, 1, 1], [1, 2, 2, 1], [1, 1, 60, 1], [1, 1, 1, 0], None])
 def test_counts_that_cannot_be_those_of_the_page_are_not_taken(numbers):
     c = table(7640000080021, [SEVEN, SEVEN])
     play(c, 0)

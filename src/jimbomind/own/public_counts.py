@@ -3,6 +3,7 @@ cards of every look were played this ante, and the hands Loyalty Card has not co
 actions between them. Standard library only."""
 
 from collections import Counter
+from itertools import combinations_with_replacement
 
 from jimbomind.own.visible_live import (
     _CENTERS, _JOKERS, _PACKS, _SUITS, _flag, _integer, _joker_key, _number, _one, _optional, by_face, face, part, pillar,
@@ -22,6 +23,11 @@ _PLAIN = ("select", "skip", "reroll_boss", "reroll", "end_shop", "cash_out", "sk
 _QUIET = {*_SEAL, "c_aura", "c_cryptid", "c_hanged_man"}
 # How many enhanced cards they make, of which ranks, for one of the hand destroyed.
 _MADE = {"c_familiar": (3, (11, 12, 13)), "c_grim": (2, (14,)), "c_incantation": (4, range(2, 11))}
+
+
+def _over(page):
+    """The boss was just defeated, and with that the ante is over."""
+    return page["state"] == "ROUND_EVAL" and page["blind_states"]["Boss"] == "Defeated"
 
 
 def _deck(page):
@@ -64,6 +70,9 @@ def acted_on(page, code):
 
 
 _EXTRA = dict(foil=2, holo=3, polychrome=5, negative=5)
+_COPYING = ("j_blueprint", "j_brainstorm")
+# Hiker, and what has a card score again.
+_GROWING = ("j_hiker", "j_hanging_chad", "j_hack", "j_selzer", "j_dusk", "j_sock_and_buskin")
 
 
 def _edition(card, edition, extra, discount):
@@ -132,7 +141,7 @@ def _acting(jokers):
                 at = 0
             else:
                 break
-        if at is not None and jokers[at]["key"] not in ("j_blueprint", "j_brainstorm"):
+        if at is not None and jokers[at]["key"] not in _COPYING:
             out.append((jokers[at]["key"], at == i))
     return out
 
@@ -156,8 +165,9 @@ def _looks(rows, size):
 
 def _changes(page, cards, name):
     """Midas Mask and Vampire give scoring cards a new enhancement or none, and with it a new ability: the mark is gone, even
-    where the card ends as it was. Returns the enhancements so given, by card, how often DNA copied a card before that, and how
-    much Hiker added to each card."""
+    where the card ends as it was. Returns the enhancements so given, by card, how often DNA copied a card before that, None if
+    the jokers lie in an order that nobody knows and it matters, and what tells how much Hiker added to a card, by its rank: one
+    for every way it can be, where nobody knows what Blueprint and Brainstorm copy."""
     # Turned over, jokers act all the same, in an order nobody knows.
     jokers = [*(c for c in page["jokers"] if not c.get("unknown")), *page["hidden_jokers"]]
     acts = _acting(jokers)
@@ -165,19 +175,25 @@ def _changes(page, cards, name):
     blind = page["blind"]
     if not held & {"j_midas_mask", "j_vampire", "j_dna"} or not blind["disabled"] and (
             blind["name"] == "The Psychic" and len(cards) < 5 or name in blind["hands"] or blind["only_hand"] not in (None, name)):
-        return {}, 0, {}
+        return {}, 0, [lambda i, rank: 0]
     given, copies = {}, 0
     scoring = _scoring(page, cards, name, held)
-    acting = Counter(key for key, _ in acts)
-    grown = {}
-    for i in scoring if acting["j_hiker"] else ():
-        c = cards[i]
-        # Debuffed, the first card scores not even once, and no other takes its turn.
-        if not c["debuff"]:
-            times = 1 + (c["seal"] == "Red") + acting["j_selzer"] + acting["j_dusk"] * (page["hands_left"] == 1)
-            times += acting["j_hack"] * (c.get("rank") in range(2, 6)) + 2 * acting["j_hanging_chad"] * (i == min(scoring))
-            times += acting["j_sock_and_buskin"] * ("j_pareidolia" in held or c.get("rank") in (11, 12, 13))
-            grown[i] = 5 * acting["j_hiker"] * times
+
+    def grow(acting):
+        def added(i, rank):
+            # Debuffed, the first card scores not even once, and no other takes its turn.
+            if i not in scoring or cards[i]["debuff"]:
+                return 0
+            times = 1 + (cards[i]["seal"] == "Red") + acting["j_selzer"] + acting["j_dusk"] * (page["hands_left"] == 1)
+            times += acting["j_hack"] * (rank in range(2, 6)) + 2 * acting["j_hanging_chad"] * (i == min(scoring))
+            times += acting["j_sock_and_buskin"] * ("j_pareidolia" in held or rank in (11, 12, 13))
+            return 5 * acting["j_hiker"] * times
+        return added
+
+    grown = [grow(Counter(key for key, _ in acts))]
+    if copying := sum(c["key"] in _COPYING and not c["debuff"] for c in page["hidden_jokers"]):
+        own = Counter(key for key, own in acts if own)
+        grown += [grow(own + Counter(copied)) for copied in combinations_with_replacement(("", *(k for k in _GROWING if own[k])), copying)]
     for i, c in enumerate(cards):
         key, drained = c["key"], False
         for joker, own in acts:
@@ -190,7 +206,25 @@ def _changes(page, cards, name):
             elif joker == "j_vampire" and key != "c_base" and not drained:
                 key, drained = "c_base", True
                 given[i] = key
+    if page["hidden_jokers"] and "j_dna" in held and len(cards) == 1 and not page["hands_played_round"]:
+        copies = None
     return given, copies, grown
+
+
+def _pair(looks, given, added, became):
+    """Which of `became` every card played is now, and of how many that shows no card that grew by just so much."""
+    left, out, off = list(became), {}, 0
+    bare = {i for i, look in enumerate(looks) if look[0] == "m_stone" and given.get(i, "m_stone") != "m_stone"}
+    # A stone laid bare shows a rank and suit nobody knew: it is what the others leave.
+    for i in sorted(range(len(looks)), key=lambda i: (i in bare, -looks[i][5])):
+        key, shows = given.get(i, looks[i][0]), slice(3, 5) if i in bare else slice(1, 5)
+        fits = [x for x in left if x[0] == key and x[shows] == looks[i][shows] and x[5] >= looks[i][5]]
+        new = next((x for x in fits if x[5] == looks[i][5] + added(i, x[1])), None)
+        off += new is None
+        if new := new or next(iter(fits), None):
+            left.remove(new)
+            out[i] = new
+    return off, out
 
 
 class Counts:
@@ -240,8 +274,10 @@ class Counts:
         groups = by_face(page)
         for look, (estimate, least, most, now) in out.played.items():
             unseen, gone, held = groups.get(look, ((), (), ()))
-            if not least <= estimate <= most <= len(unseen) + len(gone) + len(held) or now > min(most, len(gone)):
+            if not least <= estimate <= most <= len(unseen) + len(gone) + len(held) or now > min(estimate, len(gone)):
                 raise ValueError("invalid: counts")
+        if out.played and _over(page):
+            raise ValueError("invalid: counts")
         return out
 
     def see(self, page):
@@ -272,7 +308,7 @@ class Counts:
                 most = len(unseen) + len(gone) + len(held) if page["hands_played_round"] or page["discards_used"] else marks
                 row = self.played.get(look, [0, 0, 0, 0])
                 if exact:
-                    self.played[look] = [marks] * 3 + [row[3]]
+                    self.played[look] = [marks] * 3 + [min(row[3], marks)]
                     continue
                 # Those of this round all are, debuffed or not.
                 marks = max(marks, min(row[3], len(gone)) + sum(c["debuff"] for c in (*unseen, *held)))
@@ -338,7 +374,7 @@ class Counts:
         if op == "play":
             stood = _loyalty(page)
             self.missed = self.missed + 1 if stood is not None and stood == _loyalty(after) else 0
-        if after["state"] == "ROUND_EVAL" and after["blind_states"]["Boss"] == "Defeated":
+        if _over(after):
             self.played = {}
             return
         before, now = _deck(page), _deck(after)
@@ -446,6 +482,10 @@ class Counts:
                 row[:3] = [min(before[look], row[0] + k - again), max(row[1], row[3] + k), min(before[look], row[2] + k)]
             row[3] += k
         given, copies, grown = _changes(page, shown, name)
+        if copies is None:
+            # A copy made before the card changed is one more that looks as the card did.
+            look = looks[0]
+            copies = max(now[look] - before[look] + (given.get(0, look[0]) != look[0] or grown[0](0, look[1]) > 0), 0)
         if copies:
             look = looks[0]
             now = now - Counter({look: copies})
@@ -454,17 +494,12 @@ class Counts:
                 self.loose[look] = [x + copies for x in self.loose.get(look, (0, 0, 0))]
         # What the cards played are now; the others are as they were. Hiker adds to those that score.
         became = sorted((now - (before - Counter(looks))).elements(), key=lambda look: -look[5])
-        # A stone laid bare shows a rank and suit nobody knew: it is what the others leave.
-        for i in sorted(range(len(looks)), key=lambda i: (looks[i][0] == "m_stone" and i in given, -looks[i][5])):
-            self._add(looks[i], [-1] * 4)
-            key = given.get(i, looks[i][0])
-            fits = [x for x in became if x[0] == key and x[1:5] == looks[i][1:5] and x[5] >= looks[i][5]]
-            # Among jokers turned over, whose order nobody knows, what Blueprint does may be off.
-            if new := next((x for x in fits if x[5] == looks[i][5] + grown.get(i, 0)), next(iter(fits), None)):
-                became.remove(new)
-                if i not in given:
-                    self._add(new, [1] * 4)
-                    self.fresh[new] += known and not shown[i]["debuff"]
+        _, paired = min((_pair(looks, given, g, became) for g in grown), key=lambda p: p[0])
+        for i, look in enumerate(looks):
+            self._add(look, [-1] * 4)
+            if i in paired and i not in given:
+                self._add(paired[i], [1] * 4)
+                self.fresh[paired[i]] += known and not shown[i]["debuff"]
 
     def _add(self, look, counts):
         row = self.played.setdefault(look, [0, 0, 0, 0])
