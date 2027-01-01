@@ -191,9 +191,13 @@ def _changes(page, cards, name):
         return added
 
     grown = [grow(Counter(key for key, _ in acts))]
-    if copying := sum(c["key"] in _COPYING and not c["debuff"] for c in page["hidden_jokers"]):
+    blueprints, brainstorms = (sum(c["key"] == key and not c["debuff"] for c in page["hidden_jokers"]) for key in _COPYING)
+    if blueprints or brainstorms:
         own = Counter(key for key, own in acts if own)
-        grown += [grow(own + Counter(copied)) for copied in combinations_with_replacement(("", *(k for k in _GROWING if own[k])), copying)]
+        may = ("", *(k for k in _GROWING if own[k]))
+        # Every Brainstorm copies the same one, that on the left.
+        grown += [grow(own + Counter([left] * brainstorms) + Counter(copied))
+                  for left in (may if brainstorms else ("",)) for copied in combinations_with_replacement(may, blueprints)]
     for i, c in enumerate(cards):
         key, drained = c["key"], False
         for joker, own in acts:
@@ -206,14 +210,14 @@ def _changes(page, cards, name):
             elif joker == "j_vampire" and key != "c_base" and not drained:
                 key, drained = "c_base", True
                 given[i] = key
-    if page["hidden_jokers"] and "j_dna" in held and len(cards) == 1 and not page["hands_played_round"]:
+    if "j_dna" in held and len(cards) == 1 and not page["hands_played_round"] and page["hidden_jokers"] and (given or blueprints or brainstorms):
         copies = None
     return given, copies, grown
 
 
 def _pair(looks, given, added, became):
-    """Which of `became` every card played is now, and of how many that shows no card that grew by just so much."""
-    left, out, off = list(became), {}, 0
+    """Every card played, in order, and which of `became` it is now; and of how many that shows no card that grew by just so much."""
+    left, out, off = list(became), [], 0
     bare = {i for i, look in enumerate(looks) if look[0] == "m_stone" and given.get(i, "m_stone") != "m_stone"}
     # A stone laid bare shows a rank and suit nobody knew: it is what the others leave.
     for i in sorted(range(len(looks)), key=lambda i: (i in bare, -looks[i][5])):
@@ -223,7 +227,7 @@ def _pair(looks, given, added, became):
         off += new is None
         if new := new or next(iter(fits), None):
             left.remove(new)
-            out[i] = new
+        out.append((i, new))
     return off, out
 
 
@@ -482,24 +486,35 @@ class Counts:
                 row[:3] = [min(before[look], row[0] + k - again), max(row[1], row[3] + k), min(before[look], row[2] + k)]
             row[3] += k
         given, copies, grown = _changes(page, shown, name)
+        marked = [copies] * 3
         if copies is None:
             # A copy made before the card changed is one more that looks as the card did.
             look = looks[0]
-            copies = max(now[look] - before[look] + (given.get(0, look[0]) != look[0] or grown[0](0, look[1]) > 0), 0)
-        if copies:
+            turned = given.get(0, look[0]) != look[0]
+            copies = max(now[look] - before[look] + (turned or grown[0](0, look[1]) > 0), 0)
+            # If the card only got again what it had, one made after that looks the same, without the mark; and a Glass Card may
+            # have broken, and a copy lie in its place.
+            marked = [copies, 0 if given and not turned else copies, copies + (not given and look[0] == "m_glass" and now[look] == before[look] + copies)]
+        if marked[2]:
             look = looks[0]
             now = now - Counter({look: copies})
-            self._add(look, [copies] * 3 + [0])
+            self._add(look, [*marked, 0])
             if known and not shown[0]["debuff"]:
                 self.loose[look] = [x + copies for x in self.loose.get(look, (0, 0, 0))]
         # What the cards played are now; the others are as they were. Hiker adds to those that score.
         became = sorted((now - (before - Counter(looks))).elements(), key=lambda look: -look[5])
-        _, paired = min((_pair(looks, given, g, became) for g in grown), key=lambda p: p[0])
-        for i, look in enumerate(looks):
-            self._add(look, [-1] * 4)
-            if i in paired and i not in given:
-                self._add(paired[i], [1] * 4)
-                self.fresh[paired[i]] += known and not shown[i]["debuff"]
+        ways = [_pair(looks, given, added, became) for added in grown]
+        ways = [paired for off, paired in ways if off == min(ways, key=lambda way: way[0])[0]]
+        for i, new in ways[0]:
+            self._add(looks[i], [-1] * 4)
+            if new and i not in given:
+                self._add(new, [1] * 4)
+                self.fresh[new] += known and not shown[i]["debuff"]
+        # Where several ways fit, the truth may be any of them.
+        kept = [Counter(new for i, new in way if new and i not in given) for way in ways]
+        for look in {look for way in kept for look in way} if len(kept) > 1 else ():
+            those = [way[look] - kept[0][look] for way in kept]
+            self._add(look, [0, min(those), max(those), 0])
 
     def _add(self, look, counts):
         row = self.played.setdefault(look, [0, 0, 0, 0])

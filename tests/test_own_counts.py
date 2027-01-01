@@ -130,6 +130,50 @@ def test_whether_dna_copied_the_card_before_vampire_changed_it_shows(first):
     exact(c)
 
 
+def turned_over(client, *names):
+    """The jokers face down, in that order."""
+    order = [f"j_{name}" for name in names]
+    client.raw["jokers"].sort(key=lambda j: order.index(j["key"]))
+    client.g.load_state(json.dumps(client.raw))
+    client.read()
+    assert all(j.get("unknown") for j in client.page.view["jokers"])
+
+
+def test_every_brainstorm_copies_the_same_joker():
+    c = table(7640000080026, [(2, 5, 6), (2, 5, 0)], jokers=("hack", "hiker", "hanging_chad", "vampire", "brainstorm", "brainstorm"), boss="final_acorn")
+    c.raw["hand"][1]["ability"]["perma_bonus"] = 15
+    turned_over(c, "hack", "hiker", "hanging_chad", "vampire", "brainstorm")
+    c.step("play 3")
+    bounded(c)
+    assert c.counts.played[("c_base", 5, "Clubs", "", "", 35)][0] == 1
+
+
+@pytest.mark.parametrize("names", [("dna", "midas_mask"), ("midas_mask", "dna")])
+def test_gold_made_gold_again_leaves_open_whether_the_copy_is_marked(names):
+    c = table(7640000080027, [(2, 12, 7)], jokers=names, boss="final_acorn")
+    turned_over(c, *names)
+    c.step("play 1")
+    assert sum(true_marks(c).values()) == (names[0] == "dna")
+    bounded(c)
+
+
+@pytest.mark.parametrize("more", [(), ("blueprint",)])
+def test_a_copy_in_the_place_of_a_glass_card_that_broke(more):
+    broke = 0
+    for index in range(7640000080100, 7640000080124):
+        c = table(index, [(2, 9, 4), (2, 9, 4)], jokers=("dna", *more), boss="final_acorn")
+        c.step("discard 1")
+        slot = next(i for i, x in enumerate(c.raw["hand"]) if (x["key"], x["rank"], x["suit"]) == ("m_glass", 9, "Clubs"))
+        before = sum(len(c.raw[a]) for a in ("deck", "hand", "discard"))
+        copies = 2 if more and [j["key"] for j in c.raw["jokers"]] == ["j_blueprint", "j_dna"] else 1
+        play(c, slot)
+        broke += sum(len(c.raw[a]) for a in ("deck", "hand", "discard")) == before + copies - 1
+        bounded(c)
+        if not more:
+            exact(c)
+    assert 0 < broke < 24
+
+
 def test_counts_of_a_boss_defeated_are_gone():
     c = table(7640000080023, [SEVEN], boss="hook")
     play(c, 0)
