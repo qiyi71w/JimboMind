@@ -5,6 +5,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -13,13 +14,17 @@ from time import perf_counter as monotonic
 
 ROOT = Path(__file__).resolve().parent
 PROTOCOL = 1
-CAPS = ["visible-v2", "counts-v1", "targets", "immediate", "rollout", "cancel"]
+CAPS = ["visible-v2", "counts-v1", "targets", "immediate", "rollout", "cancel", "chances-v1"]
 ZONES = ("hand", "jokers", "consumables", "shop_jokers", "shop_vouchers", "shop_booster", "pack_cards")
 OBJECT = {"sell_joker": "jokers", "sell_consumable": "consumables", "use": "consumables",
           "buy": "shop_jokers", "buy_use": "shop_jokers", "open": "shop_booster", "redeem": "shop_vouchers", "pick": "pack_cards"}
 BUTTONS = {"select", "skip", "reroll_boss", "reroll", "end_shop", "cash_out", "skip_pack"}
 SAMPLE = 42  # which deals a thought is held on; never anything of the player's game
 STAGES = [8, 8, 8]
+LEAST = 0.001  # actions the network likes less than this are not told of
+# The weights only ever played the highest stake and think too little of the lower ones. By stake, what makes of their chance to
+# win what came of it there, fitted to these very weights; stakes that are not here need nothing.
+FITTED = {1: (1.18, 2.93), 2: (1.18, 2.93), 3: (1.18, 2.93), 4: (1.15, 1.39), 5: (1.15, 1.39)}
 LOCK = threading.RLock()
 
 
@@ -89,6 +94,21 @@ def plan(candidate, targets):
         steps.append(step)
     require(steps, "no_action")
     return dict(steps=steps, reread=True, sale_prefix=bool(candidate.get("reread")))
+
+
+def fitted(p, stake):
+    if stake not in FITTED:
+        return p
+    a, b = FITTED[stake]
+    p = min(max(p, 0.0001), 0.9999)
+    return 1 / (1 + math.exp(-a * math.log(p / (1 - p)) - b))
+
+
+def chances(logits, reached, stake, plans):
+    """What the network says of a decision before any thought: the chance to win, and how much it likes each action."""
+    scores, odds = logits.tolist(), logits.softmax(-1).tolist()
+    likes = [dict(p=round(odds[i], 6), steps=plans[i]["steps"]) for i in sorted(plans, key=lambda i: (-scores[i], i)) if odds[i] >= LEAST]
+    return dict(win=round(fitted(float(reached[-1]), stake), 6), likes=likes)
 
 
 def identifier(s):
@@ -203,18 +223,19 @@ class Job:
         forced = len(self.plans) == 1
         rows = np.array([0], dtype=np.int64)
         if forced:
-            best = next(iter(self.plans))
+            # The network never learnt what such a state is worth: nothing is told of it.
+            best, told = next(iter(self.plans)), {}
         else:
             view = table.observe()
             require(set(np.flatnonzero(view["offered"][0])) == self.plans.keys(), "invalid_candidates")
             logits, reached = thought.ask(model, view, rows)
-            best = int(logits.argmax())
+            best, told = int(logits.argmax()), chances(logits[0], reached[0], self.view["stake"], self.plans)
         with LOCK:
             if self.closed:
                 return
             self.action = self.plans[best]
             emit("immediate", **self.identity, action=self.action, phase=info["phase"], history=info["history"],
-                 restore_ms=round(restored, 3), ms=self.elapsed())
+                 restore_ms=round(restored, 3), ms=self.elapsed(), **told)
             if not req["think"] or forced:
                 return self.end("forced" if forced else "off")
             if "budget_ms" in req:

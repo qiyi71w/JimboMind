@@ -33,7 +33,7 @@
 ### 握手和退出
 
 ```text
-→ {"v":1,"op":"hello","need":["visible-v2","counts-v1","targets","immediate","rollout","cancel"]}
+→ {"v":1,"op":"hello","need":["visible-v2","counts-v1","targets","immediate","rollout","cancel","chances-v1"]}
 ← {"v":1,"event":"ready",…}
 → {"v":1,"op":"quit"}
 ← {"v":1,"event":"bye"}
@@ -97,7 +97,7 @@
 
 ```text
 → {"v":1,"op":"ask","game":"g1","point":"p3","id":12,"page":7,"targets":{…},"previous":"play 31","ready":true,"think":true,"budget_ms":1500}
-← {"v":1,"event":"immediate","game":"g1","point":"p3","id":12,"action":{…},"phase":"Round","history":false,"restore_ms":1.5,"ms":7.2}
+← {"v":1,"event":"immediate","game":"g1","point":"p3","id":12,"action":{…},"phase":"Round","history":false,"restore_ms":1.5,"ms":7.2,"win":0.871,"likes":[{"p":0.48,"steps":[…]},…]}
 ← {"v":1,"event":"thinking",…}
 ← {"v":1,"event":"update",…,"stage":1,"action":{…}}
 ← {"v":1,"event":"end",…,"reason":"complete","stage":3,"triggered":true,"action":{…},"ms":412.0}
@@ -116,6 +116,11 @@
 - 有对象的动作带 `zone` 和 `ref`，需要选手牌时另有 `cards`。其余动作只有 `op`。
 - `sale_prefix` 为 true 表示先卖后买，这里只给出卖的一步，卖完要重新登记和询问。
 
+`immediate` 另有两个字段（能力 `chances-v1`），说明网络在推演之前怎样看这个局面。有两个以上选项时都给出；只有一个选项时都不给，因为网络没有学过这类局面。`thinking`、`update` 和 `end` 不带这两个字段。
+
+- `win`：通关估计，即从当前局面起通过底注 8 的 Boss 盲注的概率，0～1。低难度的数字已经[换算](#通关估计的换算)。
+- `likes`：网络选择各个动作的概率 `p`，从高到低排列，省略低于 0.001 的动作，所以总和可能略小于 1。`steps` 的格式与 `action` 的 `steps` 相同。这是动作之间的取舍，不是各动作的胜率；推演可能改选其他动作。
+
 | `end` 的 `reason` | 含义 |
 | --- | --- |
 | `off`、`forced`、`not_triggered` | 没有要求推演；只有一种选择；有把握，不必推演 |
@@ -123,6 +128,18 @@
 | `cancelled`、`superseded`、`shutdown` | 被取消；被新的询问或页面取代；进程退出。`action` 为 null |
 
 `error` 表示这个局面没有建议，例如对局已经结束（`terminal`）或 `targets` 与页面对不上（`stale_target`）。`reject` 表示消息没有被受理，例如 `protocol`、`handshake_required`、`stale` 或 `invalid`。
+
+### 通关估计的换算
+
+权重只在金注上训练，会低估低难度的通关机会。设网络的估计为 `p`，先限制在 0.0001～0.9999，再取 `sigmoid(a · ln(p / (1 − p)) + b)`：
+
+| 难度 | a | b |
+| --- | ---: | ---: |
+| 1、2、3 | 1.18 | 2.93 |
+| 4、5 | 1.15 | 1.39 |
+| 6、7、8 | 不换算 | 不换算 |
+
+换算只用于 `win`，选择动作、推演和 `likes` 都用原值。系数由红牌组的对局求出，只适用于这份权重；更换权重时须重新计算，并修改 `service.py` 的 `FITTED`。
 
 ## 页面
 
@@ -147,6 +164,7 @@ cp jimbomind-v2.pt ROOT/build/
 python package/build.py ROOT 01
 ```
 
-- 结果在 `ROOT/runs/01/jimbomind-v2-pilot1/<平台>/`，整个目录可以搬走。Linux 包里的引擎在构建机器上编译，不能在 glibc 更旧的系统上运行。
+- 结果在 `ROOT/runs/01/jimbomind-v2-pilot2/<平台>/`，整个目录可以搬走。Linux 包里的引擎在构建机器上编译，不能在 glibc 更旧的系统上运行。
 - 源码必须来自一个提交：工作区没有改动，或者是 `git archive` 导出的目录，提交号随导出写入 `package/SOURCE`。两个平台用同一个提交，清单的 `source` 和 `engine` 应当相同。
+- 随包分发的第三方组件都附许可文本，`licenses/components.json` 列出每个组件的名称和许可文件。Python 包的许可取自包本身，Rust crate 和标准库的取自构建时的源码和工具链，其余的原文在仓库的 `package/licenses/`。那里的原文对应固定的 Python、torch 和 numpy 版本，版本不同或缺少任何一份时构建失败。
 - 程序核对权重的 SHA-256，再用包自带的解释器导入包里的模块，清单里的版本、难度和引擎摘要取自这次导入。权重在服务启动时才加载。
