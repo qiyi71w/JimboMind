@@ -9,13 +9,14 @@ import shutil
 import subprocess
 import sys
 
+import numpy as np
 import pytest
 
 from own_client import WEIGHTS, Client, J, opening, table, text, vl
 
 torch = pytest.importorskip("torch")
 
-from jimbomind.own import net, pages, service  # noqa: E402
+from jimbomind.own import net, pages, service, thought  # noqa: E402
 
 BOTH = {"v": 1, "missed": 0}
 
@@ -163,11 +164,61 @@ def package(tmp_path_factory):
 @pytest.fixture
 def process(package):
     p = Process(package)
-    ready = p.call(dict(v=1, op="hello", need=["visible-v2", "counts-v1", "targets", "immediate", "rollout", "cancel"]))
+    ready = p.call(dict(v=1, op="hello", need=["visible-v2", "counts-v1", "targets", "immediate", "rollout", "cancel", "chances-v1"]))
     assert ready["event"] == "ready" and ready["package"] == "test"
     yield p
     p.child.kill()
     p.child.wait()
+
+
+@pytest.mark.parametrize("p, stake, told", [
+    (0.5, 1, 0.949310), (0.5, 3, 0.949310), (0.5, 4, 0.800592), (0.5, 5, 0.800592), (0.873, 2, 0.994539),
+    (0.0, 1, 0.000357), (1.0, 1, 0.999999), (0.0, 5, 0.000101), (0.0, 6, 0.0), (0.5, 7, 0.5), (1.0, 8, 1.0),
+])
+def test_the_chance_to_win_is_fitted_on_the_lower_stakes(p, stake, told):
+    assert service.fitted(p, stake) == pytest.approx(told, abs=1e-6)
+
+
+@pytest.mark.parametrize("stake", (1, 8))
+def test_what_the_network_says_comes_with_the_immediate_advice_alone(process, package, stake):
+    c = Client(opening(7740000000011, stake=stake))
+    c.step("select")
+    assert process.call(c.message())["event"] == "page"
+    process.ask(c, think=True)
+    now = process.read()
+    assert now["event"] == "immediate", now
+    rest = [process.read()]
+    while rest[-1]["event"] in ("thinking", "update"):
+        rest.append(process.read())
+    assert {m["event"] for m in rest} == {"thinking", "update", "end"} and not any({"win", "likes"} & m.keys() for m in rest), rest
+    # The same from the network itself.
+    kept = net.load(package / "w.pt", torch.device("cpu"))
+    model = net.Net(net.Shape(**kept["shape"])).eval()
+    model.load_state_dict(kept["net_average"])
+    state, info = J.Table.live(c.page.table, WEIGHTS, 2, c.previous, service.SAMPLE)
+    logits, reached = (x[0] for x in thought.ask(model, state.observe(), np.array([0])))
+    names = {zone: [f"{zone}:{i}" for i in range(len(c.page.view[zone]))] for zone in service.ZONES}
+    steps = {x["index"]: service.plan(x, names)["steps"] for x in json.loads(info)["candidates"]}
+    odds = {text(steps[i]): float(p) for i, p in enumerate(logits.softmax(-1)) if p >= 0.001}
+    assert now["win"] == pytest.approx(service.fitted(float(reached[-1]), stake), abs=1e-5)
+    assert len(now["likes"]) == len(odds) > 1 and now["likes"][0]["steps"] == now["action"]["steps"]
+    assert {text(x["steps"]): x["p"] for x in now["likes"]} == pytest.approx(odds, abs=1e-5)
+    assert [x["p"] for x in now["likes"]] == sorted((x["p"] for x in now["likes"]), reverse=True)
+    process.quit()
+
+
+def test_of_the_only_option_nothing_is_said(process):
+    c = table(7740000000012, [])
+    c.raw["blind"]["chips"] = 1
+    c.g.load_state(json.dumps(c.raw))
+    c.read()
+    c.step("play 1")
+    assert c.raw["state"] == "ROUND_EVAL" and process.call(c.message())["event"] == "page"
+    process.ask(c, think=True)
+    now, end = process.read(), process.read()
+    assert now["event"] == "immediate" and not {"win", "likes"} & now.keys()
+    assert end["reason"] == "forced" and not {"win", "likes"} & end.keys()
+    process.quit()
 
 
 def test_the_process_goes_on_from_the_counts_another_one_gave(process, package):

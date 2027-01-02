@@ -1,0 +1,650 @@
+Notices in the sources of PyTorch 2.10.0 that are compiled into it, each with the files it stands in.
+
+
+aten/src/ATen/core/MT19937RNGEngine.h
+-------------------------------------
+
+Note [Mt19937 Engine implementation]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Originally implemented in:
+http://www.math.sci.hiroshima-u.ac.jp/~m-mat/MT/MT2002/CODES/MTARCOK/mt19937ar-cok.c
+and modified with C++ constructs. Moreover the state array of the engine
+has been modified to hold 32 bit uints instead of 64 bits.
+
+Note that we reimplemented mt19937 instead of using std::mt19937 because,
+at::mt19937 turns out to be faster in the pytorch codebase. PyTorch builds with -O2
+by default and following are the benchmark numbers (benchmark code can be found at
+https://github.com/syed-ahmed/benchmark-rngs):
+
+with -O2
+Time to get 100000000 philox randoms with at::uniform_real_distribution = 0.462759s
+Time to get 100000000 at::mt19937 randoms with at::uniform_real_distribution = 0.39628s
+Time to get 100000000 std::mt19937 randoms with std::uniform_real_distribution = 0.352087s
+Time to get 100000000 std::mt19937 randoms with at::uniform_real_distribution = 0.419454s
+
+std::mt19937 is faster when used in conjunction with std::uniform_real_distribution,
+however we can't use std::uniform_real_distribution because of this bug:
+http://open-std.org/JTC1/SC22/WG21/docs/lwg-active.html#2524. Plus, even if we used
+std::uniform_real_distribution and filtered out the 1's, it is a different algorithm
+than what's in pytorch currently and that messes up the tests in tests_distributions.py.
+The other option, using std::mt19937 with at::uniform_real_distribution is a tad bit slower
+than at::mt19937 with at::uniform_real_distribution and hence, we went with the latter.
+
+Copyright notice:
+A C-program for MT19937, with initialization improved 2002/2/10.
+Coded by Takuji Nishimura and Makoto Matsumoto.
+This is a faster version by taking Shawn Cokus's optimization,
+Matthe Bellew's simplification, Isaku Wada's real version.
+
+Before using, initialize the state by using init_genrand(seed)
+or init_by_array(init_key, key_length).
+
+Copyright (C) 1997 - 2002, Makoto Matsumoto and Takuji Nishimura,
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+  1. Redistributions of source code must retain the above copyright
+  notice, this list of conditions and the following disclaimer.
+
+  2. Redistributions in binary form must reproduce the above copyright
+  notice, this list of conditions and the following disclaimer in the
+  documentation and/or other materials provided with the distribution.
+
+  3. The names of its contributors may not be used to endorse or promote
+  products derived from this software without specific prior written
+  permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+Any feedback is very welcome.
+http://www.math.sci.hiroshima-u.ac.jp/~m-mat/MT/emt.html
+email: m-mat @ math.sci.hiroshima-u.ac.jp (remove space)
+
+
+aten/src/ATen/cpu/FlushDenormal.cpp
+-----------------------------------
+
+Imported from TensorFlow, tensorflow/third_party/xla/third_party/tsl/tsl/platform/denormal.cc
+Copyright 2015 The TensorFlow Authors. All Rights Reserved.
+
+
+aten/src/ATen/detail/MPSHooksInterface.cpp, aten/src/ATen/detail/MPSHooksInterface.h
+------------------------------------------------------------------------------------
+
+ Copyright © 2022 Apple Inc.
+
+
+aten/src/ATen/dlpack.h
+----------------------
+
+!
+ Copyright (c) 2017 -  by Contributors
+\file dlpack.h
+\brief The common header of DLPack.
+
+
+aten/src/ATen/native/Distributions.cpp
+--------------------------------------
+
+The function `sample_poisson`
+is adapted from Numpy's distributions.c implementation.
+It is MIT licensed, so here is the copyright:
+
+
+aten/src/ATen/native/Distributions.cpp, aten/src/ATen/native/Distributions.h
+----------------------------------------------------------------------------
+
+Copyright 2005 Robert Kern (robert.kern@gmail.com)
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+aten/src/ATen/native/Distributions.h
+------------------------------------
+
+The function `sample_gamma` is
+is adapted from Numpy's distributions.c implementation.
+It is MIT licensed, so here is the copyright:
+
+
+aten/src/ATen/native/Distributions.h
+------------------------------------
+
+the functions stirling_approx_tail, binomial_inversion, and btrs are adapted
+from TensorFlow's random_binomial_op.cc implementation. That code is under
+copyright: 2019 The TensorFlow Authors.
+
+It was released under the Apache License, Version 2.0 (the "License"), available at:
+   http://www.apache.org/licenses/LICENSE-2.0
+
+
+aten/src/ATen/native/LossCTC.cpp
+--------------------------------
+
+Copyright (c) 2018 MathInf GmbH, Thomas Viehmann
+Licensed under the BSD-3-Clause license
+This is the CPU implementation of the Connectionist Temporal Loss.
+We mostly follow Graves.
+1. Graves et al.: http://www.cs.toronto.edu/~graves/icml_2006.pdf
+We use the equations from above link, but note that [1] has 1-based indexing and we (of course) use 0-based.
+Graves et al. call the probabilities y, we use log_probs (also calling them inputs)
+
+
+aten/src/ATen/native/Math.h
+---------------------------
+
+The next function is taken from  https://github.com/antelopeusersgroup/antelope_contrib/blob/master/lib/location/libgenloc/erfinv.c.
+Below is the copyright.
+Output was modified to be inf or -inf when input is 1 or -1.
+
+
+aten/src/ATen/native/Math.h
+---------------------------
+
+    Copyright (c) 2014 Indiana University
+    All rights reserved.
+
+    Written by Prof. Gary L. Pavlis, Dept. of Geol. Sci.,
+            Indiana University, Bloomington, IN
+
+    This software is licensed under the New BSD license:
+
+    Redistribution and use in source and binary forms,
+    with or without modification, are permitted provided
+    that the following conditions are met:
+
+    Redistributions of source code must retain the above
+    copyright notice, this list of conditions and the
+    following disclaimer.
+
+    Redistributions in binary form must reproduce the
+    above copyright notice, this list of conditions and
+    the following disclaimer in the documentation and/or
+    other materials provided with the distribution.
+
+    Neither the name of Indiana University nor
+    the names of its contributors may be used to endorse
+    or promote products derived from this software without
+    specific prior written permission.
+
+    THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND
+    CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED
+    WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+    WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+    PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL
+    THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY
+    DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+    CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+    PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF
+    USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+    HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER
+    IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+    NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
+    USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+    POSSIBILITY OF SUCH DAMAGE.
+
+
+aten/src/ATen/native/Math.h
+---------------------------
+
+Note [3-Clause BSD License for the Cephes Math Library]
+Code derived from implementations in the Cephes Math Library should mention its derivation and reference
+this note (ex. 'This function is derived from the implementation of X in the Cephes Math Library. See note
+[3-Clause BSD License for the Cephes Math Library]. The license is:
+Copyright (c) 2018, Steven Moshier
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+* Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+* Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+* Neither the name of the nor the
+names of its contributors may be used to endorse or promote products
+derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL Steven Moshier BE LIABLE FOR ANY
+DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+aten/src/ATen/native/Math.h
+---------------------------
+
+(C) Copyright John Maddock 2006.
+Use, modification and distribution are subject to the
+Boost Software License, Version 1.0. See
+https://www.boost.org/LICENSE_1_0.txt or see NOTICE.
+
+
+aten/src/ATen/native/Math.h
+---------------------------
+
+Copyright (c) 2012 Massachusetts Institute of Technology
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+aten/src/ATen/native/cpu/ReducedPrecisionFloatGemvFastPathKernel.cpp
+--------------------------------------------------------------------
+
+NOTE [ GGML Copyright Notice ]
+The below reduce overload and fp16_dot_with_fp16_arith function is
+adapted from llama.cpp's ggml_vec_dot_f16 and surrounding utility
+functions, so here is the required copyright notice:
+
+MIT License
+
+Copyright (c) 2023-2024 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+aten/src/ATen/native/cpu/ReducedPrecisionFloatGemvFastPathKernel.cpp
+--------------------------------------------------------------------
+
+The below reduce overload and fp16_dot_with_fp32_arith are adapted
+from llama.cpp's ggml_vec_dot_f32 and surrounding utility
+functions. See NOTE [ GGML Copyright Notice ] above for the
+required notice.
+
+
+aten/src/ATen/native/cpu/UpSampleKernelAVXAntialias.h
+-----------------------------------------------------
+
+The Python Imaging Library (PIL) is
+
+    Copyright © 1997-2011 by Secret Labs AB
+    Copyright © 1995-2011 by Fredrik Lundh
+
+Pillow is the friendly PIL fork. It is
+
+    Copyright © 2010-2022 by Alex Clark and contributors
+
+Like PIL, Pillow is licensed under the open source HPND License
+
+
+aten/src/ATen/native/cpu/avx_mathfun.h
+--------------------------------------
+
+   AVX implementation of sin, cos, sincos, exp and log
+
+   Based on "sse_mathfun.h", by Julien Pommier
+   http://gruntthepeon.free.fr/ssemath/
+
+   Copyright (C) 2012 Giovanni Garberoglio
+   Interdisciplinary Laboratory for Computational Science (LISC)
+   Fondazione Bruno Kessler and University of Trento
+   via Sommarive, 18
+   I-38123 Trento (Italy)
+
+  This software is provided 'as-is', without any express or implied
+  warranty.  In no event will the authors be held liable for any damages
+  arising from the use of this software.
+
+  Permission is granted to anyone to use this software for any purpose,
+  including commercial applications, and to alter it and redistribute it
+  freely, subject to the following restrictions:
+
+  1. The origin of this software must not be misrepresented; you must not
+     claim that you wrote the original software. If you use this software
+     in a product, an acknowledgment in the product documentation would be
+     appreciated but is not required.
+  2. Altered source versions must be plainly marked as such, and must not be
+     misrepresented as being the original software.
+  3. This notice may not be removed or altered from any source distribution.
+
+  (this is the zlib license)
+
+
+aten/src/ATen/native/quantized/cpu/qnnpack/src/requantization/gemmlowp-neon.c, aten/src/ATen/native/quantized/cpu/qnnpack/src/requantization/gemmlowp-scalar.h, aten/src/ATen/native/quantized/cpu/qnnpack/src/requantization/gemmlowp-sse.h
+----------------------------------------------------------------------------------------------------
+
+Copyright 2015 Google Inc. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+
+aten/src/ATen/nnapi/NeuralNetworks.h
+------------------------------------
+
+Copyright (C) 2017 The Android Open Source Project
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+
+c10/util/BFloat16-math.h
+------------------------
+
+  The following function is inspired from the implementation in `musl`
+  Link to License: https://git.musl-libc.org/cgit/musl/tree/COPYRIGHT
+  ----------------------------------------------------------------------
+  Copyright © 2005-2020 Rich Felker, et al.
+
+  Permission is hereby granted, free of charge, to any person obtaining
+  a copy of this software and associated documentation files (the
+  "Software"), to deal in the Software without restriction, including
+  without limitation the rights to use, copy, modify, merge, publish,
+  distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to
+  the following conditions:
+
+  The above copyright notice and this permission notice shall be
+  included in all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+  IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+  CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+  TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+  SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+  ----------------------------------------------------------------------
+
+
+c10/util/flat_hash_map.h, c10/util/order_preserving_flat_hash_map.h
+-------------------------------------------------------------------
+
+         Copyright Malte Skarupke 2017.
+Distributed under the Boost Software License, Version 1.0.
+   (See http://www.boost.org/LICENSE_1_0.txt)
+
+
+c10/util/hash.h
+---------------
+
+NOTE: hash_combine and SHA1 hashing is based on implementation from Boost
+
+Boost Software License - Version 1.0 - August 17th, 2003
+
+Permission is hereby granted, free of charge, to any person or organization
+obtaining a copy of the software and accompanying documentation covered by
+this license (the "Software") to use, reproduce, display, distribute,
+execute, and transmit the Software, and to prepare derivative works of the
+Software, and to permit third-parties to whom the Software is furnished to
+do so, all subject to the following:
+
+The copyright notices in the Software and this entire statement, including
+the above license grant, this restriction and the following disclaimer,
+must be included in all copies of the Software, in whole or in part, and
+all derivative works of the Software, unless such copies or derivative
+works are solely in the form of machine-executable object code generated by
+a source language processor.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, TITLE AND NON-INFRINGEMENT. IN NO EVENT
+SHALL THE COPYRIGHT HOLDERS OR ANYONE DISTRIBUTING THE SOFTWARE BE LIABLE
+FOR ANY DAMAGES OR OTHER LIABILITY, WHETHER IN CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+c10/util/int128.cpp
+-------------------
+
+This file is based on the uint128 implementation of protobuf at
+https://github.com/protocolbuffers/protobuf/blob/1e88936fce10cf773cb72b44c6a7f48b38c7578b/src/google/protobuf/stubs/int128.cc
+
+Protocol Buffers - Google's data interchange format
+Copyright 2008 Google Inc.  All rights reserved.
+https://developers.google.com/protocol-buffers/
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+    * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+    * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+c10/util/int128.h
+-----------------
+
+This file is based on the uint128 implementation of protobuf at
+https://github.com/protocolbuffers/protobuf/blob/1e88936fce10cf773cb72b44c6a7f48b38c7578b/src/google/protobuf/stubs/int128.h
+
+Protocol Buffers - Google's data interchange format
+Copyright 2008 Google Inc.  All rights reserved.
+https://developers.google.com/protocol-buffers/
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+    * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+    * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+c10/util/strong_type.h
+----------------------
+
+strong_type C++14/17/20 strong typedef library
+
+Copyright (C) Björn Fahller
+
+ Use, modification and distribution is subject to the
+ Boost Software License, Version 1.0. (See accompanying
+ file LICENSE_1_0.txt or copy at
+ http://www.boost.org/LICENSE_1_0.txt)
+
+Project home: https://github.com/rollbear/strong_type
+
+
+caffe2/serialize/crc_alt.h
+--------------------------
+
+//////////////////////////////////////////////////////////
+Crc32.h
+Copyright (c) 2011-2019 Stephan Brumme. All rights reserved.
+Slicing-by-16 contributed by Bulat Ziganshin
+Tableless bytewise CRC contributed by Hagai Gold
+see http://create.stephan-brumme.com/disclaimer.html
+
+
+caffe2/serialize/crc_alt.h
+--------------------------
+
+//////////////////////////////////////////////////////////
+Crc32.cpp
+Copyright (c) 2011-2019 Stephan Brumme. All rights reserved.
+Slicing-by-16 contributed by Bulat Ziganshin
+Tableless bytewise CRC contributed by Hagai Gold
+see http://create.stephan-brumme.com/disclaimer.html
+
+
+torch/csrc/jit/frontend/strtod.cpp
+----------------------------------
+
+The following code is derived from the Python function _PyOS_ascii_strtod
+see http://hg.python.org/cpython/file/default/Python/pystrtod.c
+
+Copyright © 2001-2014 Python Software Foundation; All Rights Reserved
+
+The following modifications have been made:
+- Leading spaces are ignored
+- Parsing of hex floats is supported in the derived version
+- Python functions for tolower, isdigit and malloc have been replaced by the
+respective
+  C stdlib functions
+
+
+torch/csrc/jit/runtime/slice_indices_adjust.h
+---------------------------------------------
+
+Copyright (c) 2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 2010,
+2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018, 2019, 2020 Python Software
+Foundation; All Rights Reserved
+
+Stolen (with appropriate modifications) by @agolynski
+(https://github.com/pytorch/pytorch/pull/33019) from cpython repo
+Objects/sliceobject.c with comment: this is harder to get right than you
+might think
+
+This adjusts indexes according to python list semantics and returns number
+of elements in the resulting list.
+
+
+torch/csrc/utils/pythoncapi_compat.h
+------------------------------------
+
+Header file providing new C API functions to old Python versions.
+
+File distributed under the Zero Clause BSD (0BSD) license.
+Copyright Contributors to the pythoncapi_compat project.
+
+Homepage:
+https://github.com/python/pythoncapi_compat
+
+Latest version:
+https://raw.githubusercontent.com/python/pythoncapi-compat/main/pythoncapi_compat.h
+
+SPDX-License-Identifier: 0BSD
+
+
+torch/csrc/utils/structseq.cpp
+------------------------------
+
+Copyright Python Software Foundation
+
+This file is copy-pasted from CPython source code with modifications:
+https://github.com/python/cpython/blob/master/Objects/structseq.c
+https://github.com/python/cpython/blob/2.7/Objects/structseq.c
+
+The purpose of this file is to overwrite the default behavior
+of repr of structseq to provide better printing for returned
+structseq objects from operators, aka torch.return_types.*
+
+For more information on copyright of CPython, see:
+https://github.com/python/cpython#copyright-and-license-information
