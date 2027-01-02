@@ -1,0 +1,32 @@
+{
+  "versions": {"python": "3.12.13", "torch": "2.10.0+cpu", "numpy": "2.3.5"},
+  "components": [
+    {"name": "CPython", "version": "3.12.13", "texts": ["cpython.txt"], "within": ["runtime/**/LICENSE.txt"]},
+    {"name": "Berkeley DB", "platform": "linux-x64", "texts": ["bdb.txt"]},
+    {"name": "bzip2", "texts": ["bzip2.txt"]},
+    {"name": "Expat", "texts": ["expat.txt"]},
+    {"name": "libedit", "platform": "linux-x64", "texts": ["libedit.txt"]},
+    {"name": "libffi", "texts": ["libffi.txt"]},
+    {"name": "liblzma", "texts": ["liblzma.txt"]},
+    {"name": "libuuid", "platform": "linux-x64", "texts": ["libuuid.txt"]},
+    {"name": "mpdecimal", "texts": ["mpdecimal.txt"]},
+    {"name": "ncurses", "platform": "linux-x64", "texts": ["ncurses.txt"]},
+    {"name": "OpenSSL", "version": "3.5.7", "texts": ["openssl-3.txt"]},
+    {"name": "SQLite", "texts": ["sqlite.txt"]},
+    {"name": "Tcl/Tk", "platform": "windows-x64", "texts": ["tcl.txt"]},
+    {"name": "zlib", "texts": ["zlib.txt"]},
+    {"name": "Microsoft Visual C++ runtime", "platform": "windows-x64", "within": ["runtime/LICENSE.txt"]},
+    {"name": "GCC runtime libraries (libgomp, libgfortran, libquadmath)", "platform": "linux-x64", "within": ["site/numpy-*.dist-info/LICENSE.txt"]},
+    {"name": "Intel oneAPI Math Kernel Library", "version": "2024.2", "platform": "linux-x64", "texts": ["mkl.txt", "mkl-2024.2-third-party.txt", "safestring.txt"]},
+    {"name": "Intel oneAPI Math Kernel Library", "version": "2025.3", "platform": "windows-x64", "texts": ["mkl.txt", "mkl-2025.3-third-party.txt", "safestring.txt"]},
+    {"name": "Intel OpenMP runtime", "platform": "windows-x64", "texts": ["intel-openmp.txt", "intel-openmp-third-party.txt"]},
+    {"name": "Intel ITT API", "texts": ["ittapi.txt"]},
+    {"name": "moodycamel::ConcurrentQueue", "texts": ["concurrentqueue.txt"]},
+    {"name": "JSON for Modern C++", "texts": ["nlohmann-json.txt"]},
+    {"name": "PocketFFT", "texts": ["pocketfft.txt"]},
+    {"name": "Valgrind headers", "platform": "linux-x64", "texts": ["valgrind.txt"]},
+    {"name": "Preact", "texts": ["preact.txt"]},
+    {"name": "htm", "texts": ["htm.txt"]},
+    {"name": "packaging, as in torch/_vendor", "within": ["site/setuptools/_vendor/packaging-*.dist-info/licenses/LICENSE*"]}
+  ]
+}

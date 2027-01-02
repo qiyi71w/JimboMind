@@ -9,18 +9,20 @@ what `git archive` made of it.
 
 import argparse
 import hashlib
+from importlib.metadata import Distribution
 import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
 
 TREE = Path(__file__).resolve().parents[1]
 WIN = sys.platform == "win32"
-NAME = "jimbomind-v2-pilot1"
-WEIGHTS = "jimbomind-v2.pt"
+NAME = "jimbomind-v2-pilot2"
+WEIGHTS = "jimbomind-v2.pt"  # others need FITTED of the service fitted anew
 SHA256 = "8b8206f8f4bdb519d3b7ea89da57dcb5052801a17a9a26edb33d6b521e11c5f3"
 MODULES = ("__init__", "own/__init__", "own/net", "own/pages", "own/public_counts", "own/thought", "own/value", "own/visible_live")
 ENTRY = ["runtime/python.exe" if WIN else "runtime/bin/python3.12", "-I", "-B", "-S", "service.py"]
@@ -60,7 +62,65 @@ def prepare(path, crt):
         (path / "bin").mkdir()
         shutil.copy2(base / "bin/python3.12", path / "bin")
         lib = Path("lib/python3.12")
-    shutil.copytree(base / lib, path / lib, ignore=shutil.ignore_patterns("site-packages", "__pycache__", "*.pyc"))
+    # Nothing is ever installed into a package, and the pip that ensurepip has in it comes without the licenses of its own parts.
+    shutil.copytree(base / lib, path / lib, ignore=shutil.ignore_patterns("site-packages", "ensurepip", "__pycache__", "*.pyc"))
+
+
+def crates(kind):
+    """What is linked into the native module, by cargo: name, version, and the directory of the sources."""
+    target = "x86_64-pc-windows-msvc" if WIN else "x86_64-unknown-linux-gnu"
+    told = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", target,
+                                               "--manifest-path", str(TREE / "native/Cargo.toml")]))
+    packages, nodes = ({x["id"]: x for x in xs} for xs in (told["packages"], told["resolve"]["nodes"]))
+    root = told["resolve"]["root"]
+    found, left = set(), [root]
+    while left:
+        for d in nodes[left.pop()]["deps"]:
+            linked = any(k["kind"] is None for k in d["dep_kinds"]) and not any("proc-macro" in t["kind"] for t in packages[d["pkg"]]["targets"])
+            if linked and d["pkg"] not in found:
+                found.add(d["pkg"])
+                left.append(d["pkg"])
+    return [(p["name"], p["version"], Path(p["manifest_path"]).parent) for p in sorted((packages[i] for i in found), key=lambda p: (p["name"], p["version"]))]
+
+
+def texts(directory, pattern="**/*"):
+    return sorted(f for f in directory.glob(pattern) if f.is_file() and re.match("licen[cs]e|copying|copyright|notice|unlicense", f.name, re.I))
+
+
+def licenses(out, kind, versions):
+    """Puts in the licenses of all that is not the project's own, and components.json, which tells whose is where."""
+    here, known = TREE / "package/licenses", json.loads((TREE / "package/licenses/components.json").read_text(encoding="utf-8"))
+    if known["versions"] != versions:
+        raise SystemExit(f"package/licenses is for {known['versions']}, not {versions}")
+    listed = []
+
+    def note(name, version, files):
+        if not files or not all(f.stat().st_size for f in files):
+            raise SystemExit(f"no license of {name}")
+        listed.append(dict(name=name, **(dict(version=version) if version else {}), files=[f.relative_to(out).as_posix() for f in files]))
+
+    def put(file, to):
+        to.parent.mkdir(exist_ok=True, parents=True)
+        shutil.copyfile(file, to)
+        return to
+
+    for c in known["components"]:
+        if c.get("platform", kind) == kind:
+            within = [sorted(out.glob(pattern)) for pattern in c.get("within", ())]
+            if not all(within):
+                raise SystemExit(f"no license of {c['name']}")
+            note(c["name"], c.get("version"), [put(here / t, out / "licenses" / t) for t in c.get("texts", ())] + sum(within, []))
+    for info in sorted((out / "site").glob("**/*.dist-info")):
+        d = Distribution.at(info)
+        note(d.metadata["Name"], d.version, texts(info))
+    for name, version, at in crates(kind):
+        # Of a repository with more than one crate the license may be at its root.
+        files = texts(at) or texts(at.parent, "*")
+        root = at if files and files[0].is_relative_to(at) else at.parent
+        note(name, version, [put(f, out / "licenses/rust" / f"{name}-{version}" / f.relative_to(root)) for f in files])
+    rust = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()) / "share/doc/rust/COPYRIGHT-library.html"
+    note("Rust standard library", subprocess.check_output(["rustc", "--version"], text=True).split()[1], [put(rust, out / "licenses/rust" / rust.name)])
+    (out / "licenses/components.json").write_text(json.dumps(listed, indent=1, ensure_ascii=False), encoding="utf-8", newline="\n")
 
 
 def build(root, run):
@@ -93,6 +153,7 @@ def build(root, run):
     shutil.copy2(TREE / "src/jimbomind/own/service.py", out)
     # Of what the package itself loads.
     told = json.loads(subprocess.check_output([str(out / ENTRY[0]), *ENTRY[1:-1], "-c", ASK, str(out), str(out / "site")], text=True))
+    licenses(out, kind, dict(python=platform.python_version(), torch=told["torch"], numpy=told["numpy"]))
     manifest = dict(package=NAME, protocol=told["protocol"], platform=kind, entry=ENTRY, python=platform.python_version(), extension=extension,
                     engine=told["engine"], inputs=told["inputs"], weights=WEIGHTS, sha256=SHA256, device="cpu", torch=told["torch"],
                     numpy=told["numpy"], threads=4, scope="standard rules, through ante 8", stakes=told["stakes"], source=commit)
