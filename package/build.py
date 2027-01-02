@@ -53,7 +53,7 @@ def prepare(path, crt):
     if WIN:
         for name in ("python.exe", "python3.dll", "python312.dll", "LICENSE.txt"):
             shutil.copy2(base / name, path)
-        shutil.copytree(base / "DLLs", path / "DLLs", ignore=shutil.ignore_patterns(*UNUSED))
+        shutil.copytree(base / "DLLs", path / "DLLs")
         for dll in crt.glob("*.dll"):
             shutil.copy2(dll, path)
         if not (path / "msvcp140.dll").exists():
@@ -63,7 +63,7 @@ def prepare(path, crt):
         (path / "bin").mkdir()
         shutil.copy2(base / "bin/python3.12", path / "bin")
         lib = Path("lib/python3.12")
-    shutil.copytree(base / lib, path / lib, ignore=shutil.ignore_patterns("site-packages", "__pycache__", "*.pyc", *UNUSED))
+    shutil.copytree(base / lib, path / lib, ignore=shutil.ignore_patterns("site-packages", "__pycache__", "*.pyc"))
 
 
 def crates(kind):
@@ -137,7 +137,7 @@ def build(root, run):
     subprocess.run(["cargo", "build", "--locked", "--release", "--manifest-path", str(TREE / "native/Cargo.toml")], env=env, check=True)
     extension = "jimbomind_native.pyd" if WIN else "jimbomind_native.so"
     shutil.copy2(made / "target/release" / ("jimbomind_native.dll" if WIN else "libjimbomind_native.so"), out / extension)
-    shutil.copytree(made / "runtime", out / "runtime")
+    shutil.copytree(made / "runtime", out / "runtime", ignore=shutil.ignore_patterns(*UNUSED))
     shutil.copytree(made / "site", out / "site", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "bin", "Scripts"))
     if not WIN:
         # torch looks for it as it is imported.

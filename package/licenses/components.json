@@ -16,7 +16,7 @@
     {"name": "SQLite", "texts": ["sqlite.txt"]},
     {"name": "zlib", "texts": ["zlib.txt"]},
     {"name": "Microsoft Visual C++ runtime", "platform": "windows-x64", "texts": ["msvc-runtime.txt"], "within": ["runtime/LICENSE.txt"]},
-    {"name": "GCC runtime libraries (libgomp, libgfortran, libquadmath)", "platform": "linux-x64", "within": ["site/numpy-*.dist-info/LICENSE.txt"]},
+    {"name": "GCC runtime libraries", "within": ["site/numpy-*.dist-info/LICENSE.txt"]},
     {"name": "OpenBLAS and LAPACK, in numpy", "within": ["site/numpy-*.dist-info/LICENSE.txt"]},
     {"name": "Code of others in the sources of numpy", "texts": ["numpy-sources.txt"]},
     {"name": "Dragon4, in numpy", "texts": ["numpy-sources.txt"]},
