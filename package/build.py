@@ -13,7 +13,6 @@ from importlib.metadata import Distribution
 import json
 import os
 from pathlib import Path
-import platform
 import re
 import shutil
 import subprocess
@@ -26,10 +25,12 @@ WEIGHTS = "jimbomind-v2.pt"  # others need FITTED of the service fitted anew
 SHA256 = "8b8206f8f4bdb519d3b7ea89da57dcb5052801a17a9a26edb33d6b521e11c5f3"
 MODULES = ("__init__", "own/__init__", "own/net", "own/pages", "own/public_counts", "own/thought", "own/value", "own/visible_live")
 ENTRY = ["runtime/python.exe" if WIN else "runtime/bin/python3.12", "-I", "-B", "-S", "service.py"]
+# Of the interpreter's library. The service uses none of it, and it brings in more of others: Berkeley DB, Tcl/Tk, pip and all pip is made of.
+UNUSED = ("ensurepip", "tkinter", "idlelib", "turtledemo", "turtle.py", "_dbm.*", "_tkinter.*", "tcl86t.dll", "tk86t.dll")
 ASK = """import sys; sys.path[:0] = sys.argv[1:]
-import json, jimbomind_native as J, numpy, service, torch
+import json, platform, jimbomind_native as J, numpy, service, torch
 from jimbomind.own import pages
-print(json.dumps(dict(engine=J.DIGEST, inputs=J.INPUTS, torch=torch.__version__, numpy=numpy.__version__, stakes=list(pages.STAKES), protocol=service.PROTOCOL)))"""
+print(json.dumps(dict(engine=J.DIGEST, inputs=J.INPUTS, python=platform.python_version(), torch=torch.__version__, numpy=numpy.__version__, stakes=list(pages.STAKES), protocol=service.PROTOCOL)))"""
 
 
 def source():
@@ -52,7 +53,7 @@ def prepare(path, crt):
     if WIN:
         for name in ("python.exe", "python3.dll", "python312.dll", "LICENSE.txt"):
             shutil.copy2(base / name, path)
-        shutil.copytree(base / "DLLs", path / "DLLs")
+        shutil.copytree(base / "DLLs", path / "DLLs", ignore=shutil.ignore_patterns(*UNUSED))
         for dll in crt.glob("*.dll"):
             shutil.copy2(dll, path)
         if not (path / "msvcp140.dll").exists():
@@ -62,8 +63,7 @@ def prepare(path, crt):
         (path / "bin").mkdir()
         shutil.copy2(base / "bin/python3.12", path / "bin")
         lib = Path("lib/python3.12")
-    # Nothing is ever installed into a package, and the pip that ensurepip has in it comes without the licenses of its own parts.
-    shutil.copytree(base / lib, path / lib, ignore=shutil.ignore_patterns("site-packages", "ensurepip", "__pycache__", "*.pyc"))
+    shutil.copytree(base / lib, path / lib, ignore=shutil.ignore_patterns("site-packages", "__pycache__", "*.pyc", *UNUSED))
 
 
 def crates(kind):
@@ -118,7 +118,7 @@ def licenses(out, kind, versions):
         files = texts(at) or texts(at.parent, "*")
         root = at if files and files[0].is_relative_to(at) else at.parent
         note(name, version, [put(f, out / "licenses/rust" / f"{name}-{version}" / f.relative_to(root)) for f in files])
-    rust = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()) / "share/doc/rust/COPYRIGHT-library.html"
+    rust = Path(subprocess.check_output(["rustc", "--print", "sysroot"], encoding="utf-8").strip()) / "share/doc/rust/COPYRIGHT-library.html"
     note("Rust standard library", subprocess.check_output(["rustc", "--version"], text=True).split()[1], [put(rust, out / "licenses/rust" / rust.name)])
     (out / "licenses/components.json").write_text(json.dumps(listed, indent=1, ensure_ascii=False), encoding="utf-8", newline="\n")
 
@@ -153,8 +153,8 @@ def build(root, run):
     shutil.copy2(TREE / "src/jimbomind/own/service.py", out)
     # Of what the package itself loads.
     told = json.loads(subprocess.check_output([str(out / ENTRY[0]), *ENTRY[1:-1], "-c", ASK, str(out), str(out / "site")], text=True))
-    licenses(out, kind, dict(python=platform.python_version(), torch=told["torch"], numpy=told["numpy"]))
-    manifest = dict(package=NAME, protocol=told["protocol"], platform=kind, entry=ENTRY, python=platform.python_version(), extension=extension,
+    licenses(out, kind, {k: told[k] for k in ("python", "torch", "numpy")})
+    manifest = dict(package=NAME, protocol=told["protocol"], platform=kind, entry=ENTRY, python=told["python"], extension=extension,
                     engine=told["engine"], inputs=told["inputs"], weights=WEIGHTS, sha256=SHA256, device="cpu", torch=told["torch"],
                     numpy=told["numpy"], threads=4, scope="standard rules, through ante 8", stakes=told["stakes"], source=commit)
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8", newline="\n")

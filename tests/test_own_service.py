@@ -186,10 +186,11 @@ def test_what_the_network_says_comes_with_the_immediate_advice_alone(process, pa
     assert process.call(c.message())["event"] == "page"
     process.ask(c, think=True)
     now = process.read()
+    assert now["event"] == "immediate", now
     rest = [process.read()]
-    while rest[-1]["event"] != "end":
+    while rest[-1]["event"] in ("thinking", "update"):
         rest.append(process.read())
-    assert {m["event"] for m in rest} == {"thinking", "update", "end"} and not any({"win", "likes"} & m.keys() for m in rest)
+    assert {m["event"] for m in rest} == {"thinking", "update", "end"} and not any({"win", "likes"} & m.keys() for m in rest), rest
     # The same from the network itself.
     kept = net.load(package / "w.pt", torch.device("cpu"))
     model = net.Net(net.Shape(**kept["shape"])).eval()
@@ -198,11 +199,11 @@ def test_what_the_network_says_comes_with_the_immediate_advice_alone(process, pa
     logits, reached = (x[0] for x in thought.ask(model, state.observe(), np.array([0])))
     names = {zone: [f"{zone}:{i}" for i in range(len(c.page.view[zone]))] for zone in service.ZONES}
     steps = {x["index"]: service.plan(x, names)["steps"] for x in json.loads(info)["candidates"]}
-    odds = {i: float(p) for i, p in enumerate(logits.softmax(-1)) if p >= 0.001}
+    odds = {text(steps[i]): float(p) for i, p in enumerate(logits.softmax(-1)) if p >= 0.001}
     assert now["win"] == pytest.approx(service.fitted(float(reached[-1]), stake), abs=1e-5)
     assert len(now["likes"]) == len(odds) > 1 and now["likes"][0]["steps"] == now["action"]["steps"]
-    assert [x["p"] for x in now["likes"]] == pytest.approx(sorted(odds.values(), reverse=True), abs=1e-5)
-    assert sorted(map(text, (x["steps"] for x in now["likes"]))) == sorted(text(steps[i]) for i in odds)
+    assert {text(x["steps"]): x["p"] for x in now["likes"]} == pytest.approx(odds, abs=1e-5)
+    assert [x["p"] for x in now["likes"]] == sorted((x["p"] for x in now["likes"]), reverse=True)
     process.quit()
 
 

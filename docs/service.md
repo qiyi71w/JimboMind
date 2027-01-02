@@ -153,7 +153,7 @@
 
 ## 构建
 
-`package/build.py` 在目标平台上构建，需要独立发行的 CPython 3.12（例如 uv 安装的）和[编译原生模块](install.md#jimbomind-智能体)的工具链；Windows 使用 MSVC 工具链。下面的 `ROOT` 是仓库外的一个目录。
+`package/build.py` 在目标平台上构建，需要独立发行的 CPython 3.12.13（例如 uv 安装的）和[编译原生模块](install.md#jimbomind-智能体)的工具链；Windows 使用 MSVC 工具链。下面的 `ROOT` 是仓库外的一个目录。
 
 ```bash
 # 每个平台准备一次；Windows 另加 --crt <Visual Studio>\VC\Redist\MSVC\<版本>\x64\Microsoft.VC145.CRT
@@ -166,5 +166,6 @@ python package/build.py ROOT 01
 
 - 结果在 `ROOT/runs/01/jimbomind-v2-pilot2/<平台>/`，整个目录可以搬走。Linux 包里的引擎在构建机器上编译，不能在 glibc 更旧的系统上运行。
 - 源码必须来自一个提交：工作区没有改动，或者是 `git archive` 导出的目录，提交号随导出写入 `package/SOURCE`。两个平台用同一个提交，清单的 `source` 和 `engine` 应当相同。
-- 随包分发的第三方组件都附许可文本，`licenses/components.json` 列出每个组件的名称和许可文件。Python 包的许可取自包本身，Rust crate 和标准库的取自构建时的源码和工具链，其余的原文在仓库的 `package/licenses/`。那里的原文对应固定的 Python、torch 和 numpy 版本，版本不同或缺少任何一份时构建失败。
+- 随包分发的第三方组件都附许可文本，`licenses/components.json` 列出每个组件的名称和许可文件。Python 包的许可取自包本身，Rust crate 和标准库的取自构建时的源码和工具链，其余的原文在仓库的 `package/licenses/`，包括 CPython、numpy 和 torch 源码里其他作者的声明。那里的原文对应固定的 Python、torch 和 numpy 版本，版本不同或缺少任何一份时构建失败。
+- 解释器里服务用不到的 tkinter、`_dbm` 和 ensurepip 不随包分发，它们会另外带入 Tcl/Tk、Berkeley DB 和 pip。
 - 程序核对权重的 SHA-256，再用包自带的解释器导入包里的模块，清单里的版本、难度和引擎摘要取自这次导入。权重在服务启动时才加载。

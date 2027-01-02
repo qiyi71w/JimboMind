@@ -1,0 +1,730 @@
+Notices in the sources of numpy 2.3.5 that are compiled into it, each with the files it stands in.
+
+
+numpy/_core/src/common/array_assign.c
+-------------------------------------
+
+This file implements some helper functions for the array assignment
+routines. The actual assignment routines are in array_assign_*.c
+
+Written by Mark Wiebe (mwwiebe@gmail.com)
+Copyright (c) 2011 by Enthought, Inc.
+
+See LICENSE.txt for the license.
+
+
+numpy/_core/src/common/dlpack/dlpack.h
+--------------------------------------
+
+!
+ Copyright (c) 2017 by Contributors
+\file dlpack.h
+\brief The common header of DLPack.
+
+
+numpy/_core/src/common/mem_overlap.c
+------------------------------------
+
+  Copyright (c) 2015 Pauli Virtanen
+  All rights reserved.
+  Licensed under 3-clause BSD license, see LICENSE.txt.
+
+
+numpy/_core/src/common/npy_cpuinfo_parser.h
+-------------------------------------------
+
+Copyright (C) 2010 The Android Open Source Project
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+ * Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+ * Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in
+   the documentation and/or other materials provided with the
+   distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
+FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
+COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
+INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
+BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
+OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
+AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
+OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+
+numpy/_core/src/multiarray/array_assign_array.c
+-----------------------------------------------
+
+This file implements assignment from an ndarray to another ndarray.
+
+Written by Mark Wiebe (mwwiebe@gmail.com)
+Copyright (c) 2011 by Enthought, Inc.
+
+See LICENSE.txt for the license.
+
+
+numpy/_core/src/multiarray/array_assign_scalar.c
+------------------------------------------------
+
+This file implements assignment from a scalar to an ndarray.
+
+Written by Mark Wiebe (mwwiebe@gmail.com)
+Copyright (c) 2011 by Enthought, Inc.
+
+See LICENSE.txt for the license.
+
+
+numpy/_core/src/multiarray/arrayobject.c, numpy/_core/src/multiarray/usertypes.c
+--------------------------------------------------------------------------------
+
+  Provide multidimensional arrays as a basic object type in python.
+
+  Based on Original Numeric implementation
+  Copyright (c) 1995, 1996, 1997 Jim Hugunin, hugunin@mit.edu
+
+  with contributions from many Numeric Python developers 1995-2004
+
+  Heavily modified in 2005 with inspiration from Numarray
+
+  by
+
+  Travis Oliphant,  oliphant@ee.byu.edu
+  Brigham Young University
+
+
+maintainer email:  oliphant.travis@ieee.org
+
+  Numarray design (which provided guidance) by
+  Space Science Telescope Institute
+  (J. Todd Miller, Perry Greenfield, Rick White)
+
+
+numpy/_core/src/multiarray/datetime.c
+-------------------------------------
+
+This file implements core functionality for NumPy datetime.
+
+Written by Mark Wiebe (mwwiebe@gmail.com)
+Copyright (c) 2011 by Enthought, Inc.
+
+See LICENSE.txt for the license.
+
+
+numpy/_core/src/multiarray/datetime_busday.c
+--------------------------------------------
+
+This file implements business day functionality for NumPy datetime.
+
+Written by Mark Wiebe (mwwiebe@gmail.com)
+Copyright (c) 2011 by Enthought, Inc.
+
+See LICENSE.txt for the license.
+
+
+numpy/_core/src/multiarray/datetime_busdaycal.c
+-----------------------------------------------
+
+This file implements an object encapsulating a business day
+calendar object for accelerating NumPy datetime business day functions.
+
+Written by Mark Wiebe (mwwiebe@gmail.com)
+Copyright (c) 2011 by Enthought, Inc.
+
+See LICENSE.txt for the license.
+
+
+numpy/_core/src/multiarray/datetime_strings.c
+---------------------------------------------
+
+This file implements string parsing and creation for NumPy datetime.
+
+Written by Mark Wiebe (mwwiebe@gmail.com)
+Copyright (c) 2011 by Enthought, Inc.
+
+See LICENSE.txt for the license.
+
+
+numpy/_core/src/multiarray/dragon4.c, numpy/_core/src/multiarray/dragon4.h
+--------------------------------------------------------------------------
+
+Copyright (c) 2014 Ryan Juckett
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to
+deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.
+
+
+numpy/_core/src/multiarray/dtype_transfer.c
+-------------------------------------------
+
+This file contains low-level loops for data type transfers.
+In particular the function PyArray_GetDTypeTransferFunction is
+implemented here.
+
+Copyright (c) 2010 by Mark Wiebe (mwwiebe@gmail.com)
+The University of British Columbia
+
+See LICENSE.txt for the license.
+
+
+numpy/_core/src/multiarray/einsum.c.src
+---------------------------------------
+
+This file contains the implementation of the 'einsum' function,
+which provides an einstein-summation operation.
+
+Copyright (c) 2011 by Mark Wiebe (mwwiebe@gmail.com)
+The University of British Columbia
+
+See LICENSE.txt for the license.
+
+
+numpy/_core/src/multiarray/einsum_debug.h
+-----------------------------------------
+
+This file provides debug macros used by the other einsum files.
+
+Copyright (c) 2011 by Mark Wiebe (mwwiebe@gmail.com)
+The University of British Columbia
+
+See LICENSE.txt for the license.
+
+
+numpy/_core/src/multiarray/einsum_sumprod.c.src
+-----------------------------------------------
+
+This file provides optimized sum of product implementations used internally
+by einsum.
+
+Copyright (c) 2011 by Mark Wiebe (mwwiebe@gmail.com)
+The University of British Columbia
+
+See LICENSE.txt for the license.
+
+
+numpy/_core/src/multiarray/lowlevel_strided_loops.c.src
+-------------------------------------------------------
+
+This file contains low-level loops for copying and byte-swapping
+strided data.
+
+Copyright (c) 2010 by Mark Wiebe (mwwiebe@gmail.com)
+The University of British Columbia
+
+See LICENSE.txt for the license.
+
+
+numpy/_core/src/multiarray/multiarraymodule.c
+---------------------------------------------
+
+  Python Multiarray Module -- A useful collection of functions for creating and
+  using ndarrays
+
+  Original file
+  Copyright (c) 1995, 1996, 1997 Jim Hugunin, hugunin@mit.edu
+
+  Modified for numpy in 2005
+
+  Travis E. Oliphant
+  oliphant@ee.byu.edu
+  Brigham Young University
+
+
+numpy/_core/src/multiarray/nditer_api.c
+---------------------------------------
+
+This file implements most of the main API functions of NumPy's nditer.
+This excludes functions specialized using the templating system.
+
+Copyright (c) 2010-2011 by Mark Wiebe (mwwiebe@gmail.com)
+The University of British Columbia
+
+Copyright (c) 2011 Enthought, Inc
+
+See LICENSE.txt for the license.
+
+
+numpy/_core/src/multiarray/nditer_constr.c
+------------------------------------------
+
+This file implements the construction, copying, and destruction
+aspects of NumPy's nditer.
+
+Copyright (c) 2010-2011 by Mark Wiebe (mwwiebe@gmail.com)
+The University of British Columbia
+
+Copyright (c) 2011 Enthought, Inc
+
+See LICENSE.txt for the license.
+
+
+numpy/_core/src/multiarray/nditer_pywrap.c
+------------------------------------------
+
+This file implements the CPython wrapper of NpyIter
+
+Copyright (c) 2010 by Mark Wiebe (mwwiebe@gmail.com)
+The University of British Columbia
+
+See LICENSE.txt for the license.
+
+
+numpy/_core/src/multiarray/nditer_templ.c.src
+---------------------------------------------
+
+This file implements the API functions for NumPy's nditer that
+are specialized using the templating system.
+
+Copyright (c) 2010-2011 by Mark Wiebe (mwwiebe@gmail.com)
+The University of British Columbia
+
+See LICENSE.txt for the license.
+
+
+numpy/_core/src/multiarray/stringdtype/utf8_utils.c
+---------------------------------------------------
+
+Everything until the closing /***/ block below is a copy of the
+Bjoern Hoerhmann DFA UTF-8 validator
+License: MIT
+Copyright (c) 2008-2009 Bjoern Hoehrmann <bjoern@hoehrmann.de>
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+
+numpy/_core/src/multiarray/stringdtype/utf8_utils.c
+---------------------------------------------------
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+See http://bjoern.hoehrmann.de/utf-8/decoder/dfa/ for details.
+
+in principle could use something like simdutf to accelerate this
+
+
+numpy/_core/src/npymath/npy_math_complex.c.src
+----------------------------------------------
+
+vim: syntax=c
+
+Implement some C99-compatible complex math functions
+
+Most of the code is taken from the msun library in FreeBSD (HEAD @ 4th
+October 2013), under the following license:
+
+Copyright (c) 2007, 2011 David Schultz <das@FreeBSD.ORG>
+Copyright (c) 2012 Stephen Montgomery-Smith <stephen@FreeBSD.ORG>
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+
+numpy/_core/src/npymath/npy_math_internal.h.src
+-----------------------------------------------
+
+vim:syntax=c
+A small module to implement missing C99 math capabilities required by numpy
+
+Please keep this independent of python ! Only basic types (npy_longdouble)
+can be used, otherwise, pure C, without any use of Python facilities
+
+How to add a function to this section
+-------------------------------------
+
+Say you want to add `foo`, these are the steps and the reasons for them.
+
+1) Add foo to the appropriate list in the configuration system. The
+   lists can be found in numpy/_core/setup.py lines 63-105. Read the
+   comments that come with them, they are very helpful.
+
+2) The configuration system will define a macro HAVE_FOO if your function
+   can be linked from the math library. The result can depend on the
+   optimization flags as well as the compiler, so can't be known ahead of
+   time. If the function can't be linked, then either it is absent, defined
+   as a macro, or is an intrinsic (hardware) function.
+
+   i) Undefine any possible macros:
+
+   #ifdef foo
+   #undef foo
+   #endif
+
+   ii) Avoid as much as possible to declare any function here. Declaring
+   functions is not portable: some platforms define some function inline
+   with a non standard identifier, for example, or may put another
+   identifier which changes the calling convention of the function. If you
+   really have to, ALWAYS declare it for the one platform you are dealing
+   with:
+
+   Not ok:
+       double exp(double a);
+
+   Ok:
+       #ifdef SYMBOL_DEFINED_WEIRD_PLATFORM
+       double exp(double);
+       #endif
+
+Some of the code is taken from msun library in FreeBSD, with the following
+notice:
+
+====================================================
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+Developed at SunPro, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+====================================================
+
+
+numpy/_core/src/npymath/npy_math_private.h
+------------------------------------------
+
+====================================================
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+Developed at SunPro, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+====================================================
+
+
+numpy/_core/src/npysort/selection.cpp
+-------------------------------------
+
+The code is loosely based on the quickselect from
+Nicolas Devillard - 1998 public domain
+http://ndevilla.free.fr/median/median/
+
+Quick select with median of 3 pivot is usually the fastest,
+but the worst case scenario can be quadratic complexity,
+e.g. np.roll(np.arange(x), x / 2)
+To avoid this if it recurses too much it falls back to the
+worst case linear median of median of group 5 pivot strategy.
+
+
+numpy/_core/src/umath/reduction.c
+---------------------------------
+
+This file implements generic methods for computing reductions on arrays.
+
+Written by Mark Wiebe (mwwiebe@gmail.com)
+Copyright (c) 2011 by Enthought, Inc.
+
+See LICENSE.txt for the license.
+
+
+numpy/_core/src/umath/ufunc_object.c
+------------------------------------
+
+Python Universal Functions Object -- Math for all types, plus fast
+arrays math
+
+Full description
+
+This supports mathematical (and Boolean) functions on arrays and other python
+objects.  Math on large arrays of basic C types is rather efficient.
+
+Travis E. Oliphant  2005, 2006 oliphant@ee.byu.edu (oliphant.travis@ieee.org)
+Brigham Young University
+
+based on the
+
+Original Implementation:
+Copyright (c) 1995, 1996, 1997 Jim Hugunin, hugunin@mit.edu
+
+with inspiration and code from
+Numarray
+Space Science Telescope Institute
+J. Todd Miller
+Perry Greenfield
+Rick White
+
+
+numpy/_core/src/umath/ufunc_type_resolution.c
+---------------------------------------------
+
+NOTE: The type resolution defined in this file is considered legacy.
+
+The new mechanism separates type resolution and promotion into two
+distinct steps, as per NEP 43.
+Further, the functions in this file rely on the operands rather than
+only the DTypes/descriptors.  They are still called and at this point
+vital (NumPy ~1.21), but should hopefully become largely irrelevant very
+quickly.
+
+At that point, this file should be deletable in its entirety.
+
+
+This file implements type resolution for NumPy element-wise ufuncs.
+This mechanism is still backwards-compatible with the pre-existing
+legacy mechanism, so performs much slower than is necessary.
+
+Written by Mark Wiebe (mwwiebe@gmail.com)
+Copyright (c) 2011 by Enthought, Inc.
+
+See LICENSE.txt for the license.
+
+
+numpy/fft/_pocketfft_umath.cpp
+------------------------------
+
+This file is part of pocketfft.
+Licensed under a 3-clause BSD style license - see LICENSE.md
+
+
+numpy/fft/_pocketfft_umath.cpp
+------------------------------
+
+ Main implementation file.
+
+ Copyright (C) 2004-2018 Max-Planck-Society
+ \author Martin Reinecke
+
+
+numpy/random/src/mt19937/randomkit.c
+------------------------------------
+
+Copyright (c) 2003-2005, Jean-Sebastien Roy (js@jeannot.org)
+
+The rk_random and rk_seed functions algorithms and the original design of
+the Mersenne Twister RNG:
+
+  Copyright (C) 1997 - 2002, Makoto Matsumoto and Takuji Nishimura,
+  All rights reserved.
+
+  Redistribution and use in source and binary forms, with or without
+  modification, are permitted provided that the following conditions
+  are met:
+
+  1. Redistributions of source code must retain the above copyright
+  notice, this list of conditions and the following disclaimer.
+
+  2. Redistributions in binary form must reproduce the above copyright
+  notice, this list of conditions and the following disclaimer in the
+  documentation and/or other materials provided with the distribution.
+
+  3. The names of its contributors may not be used to endorse or promote
+  products derived from this software without specific prior written
+  permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+  "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+  LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+  A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER
+OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+  EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+  PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+  PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+  LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+  NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+  SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Original algorithm for the implementation of rk_interval function from
+Richard J. Wagner's implementation of the Mersenne Twister RNG, optimised by
+Magnus Jonsson.
+
+Constants used in the rk_double implementation by Isaku Wada.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+numpy/random/src/mt19937/randomkit.h
+------------------------------------
+
+Copyright (c) 2003-2005, Jean-Sebastien Roy (js@jeannot.org)
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+numpy/random/src/pcg64/pcg64.c, numpy/random/src/pcg64/pcg64.h
+--------------------------------------------------------------
+
+PCG64 Random Number Generation for C.
+
+Copyright 2014 Melissa O'Neill <oneill@pcg-random.org>
+Copyright 2015 Robert Kern <robert.kern@gmail.com>
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+For additional information about the PCG random number generation scheme,
+including its license and other licensing options, visit
+
+    https://www.pcg-random.org
+
+Relicensed MIT in May 2019
+
+The MIT License
+
+PCG Random Number Generation for C.
+
+Copyright 2014 Melissa O'Neill <oneill@pcg-random.org>
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+numpy/random/src/pcg64/pcg64.orig.h
+-----------------------------------
+
+PCG Random Number Generation for C.
+
+Copyright 2014 Melissa O'Neill <oneill@pcg-random.org>
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+For additional information about the PCG random number generation scheme,
+including its license and other licensing options, visit
+
+    http://www.pcg-random.org
+
+
+numpy/random/src/splitmix64/splitmix64.c
+----------------------------------------
+
+ Written in 2015 by Sebastiano Vigna (vigna@acm.org)
+
+To the extent possible under law, the author has dedicated all copyright
+and related and neighboring rights to this software to the public domain
+worldwide. This software is distributed without any warranty.
+
+See <http://creativecommons.org/publicdomain/zero/1.0/>.
+
+Modified 2018 by Kevin Sheppard.  Modifications licensed under the NCSA
+license.
+
+
+numpy/random/src/splitmix64/splitmix64.orig.c
+---------------------------------------------
+
+ Written in 2015 by Sebastiano Vigna (vigna@acm.org)
+
+To the extent possible under law, the author has dedicated all copyright
+and related and neighboring rights to this software to the public domain
+worldwide. This software is distributed without any warranty.
+
+See <http://creativecommons.org/publicdomain/zero/1.0/>.
